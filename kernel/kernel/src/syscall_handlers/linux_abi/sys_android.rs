@@ -528,7 +528,8 @@ pub mod sys_epoll_pwait {
         } else {
             (timeout_ms as u64).min(1000)
         };
-        let mut waited = 0u64;
+        let start_us = time::Tick::now().as_micros() as u64;
+        let max_us = max_wait_ms.saturating_mul(1000);
         loop {
             let watched = EPOLL_WATCHES
                 .irqsave_lock()
@@ -558,14 +559,10 @@ pub mod sys_epoll_pwait {
                     }
                 }
             }
-            if ready > 0 || waited >= max_wait_ms {
+            if ready > 0 || (time::Tick::now().as_micros() as u64).saturating_sub(start_us) >= max_us {
                 return ready;
             }
-            let step = (max_wait_ms - waited).min(5);
-            let ticks = ((step * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000)
-                .max(1) as usize;
-            scheduler::suspend_me_for::<()>(time::Tick(ticks), None);
-            waited += step;
+            scheduler::yield_me();
         }
     }
 }

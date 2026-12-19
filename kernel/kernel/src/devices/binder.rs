@@ -943,10 +943,12 @@ impl Device for BinderDevice {
                             .and_then(|q| q.pop_front())
                     };
                     let mut next_msg = pop_next();
-                    // If expecting a reply or reading with an empty queue, wait briefly for peer.
+                    // If expecting a reply or reading with an empty queue, wait briefly for peer
+                    // using cooperative yield_me() to avoid hammering the global timer iheap.
                     if next_msg.is_none() && rsize > 0 && (waiting_reply || rcons == 0) {
-                        for _ in 0..50 {
-                            crate::scheduler::suspend_me_for::<()>(crate::time::Tick(2), None);
+                        let start_us = crate::time::Tick::now().as_micros() as u64;
+                        while (crate::time::Tick::now().as_micros() as u64).saturating_sub(start_us) < 100_000 {
+                            crate::scheduler::yield_me();
                             next_msg = pop_next();
                             if next_msg.is_some() {
                                 break;
