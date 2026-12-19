@@ -537,11 +537,17 @@ pub mod sys_pipe2 {
 pub mod sys_mkdirat {
     use super::*;
 
+    const LINUX_EEXIST: isize = -17;
+
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, _dirfd, i32, pathname, *const c_char, mode, u32);
         let r = crate::syscall_handlers::vfs_syscalls::mkdir(pathname, mode as libc::mode_t);
         if r < 0 {
+            let mut st = core::mem::MaybeUninit::<crate::syscall_handlers::Stat>::uninit();
+            if crate::syscall_handlers::vfs_syscalls::stat(pathname, st.as_mut_ptr()) == 0 {
+                return LINUX_EEXIST as usize;
+            }
             return LINUX_ENOENT as usize;
         }
         0
