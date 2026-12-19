@@ -244,6 +244,17 @@ pub mod sys_fstat {
             return LINUX_EBADF as usize;
         }
         let linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+        if let Some(p) = lookup_fd_path(fd) {
+            if p.contains("ld.config") {
+                log::info!(
+                    "linux_abi: fstat({}) -> size={} mode={:#o} uid={}",
+                    p,
+                    linux_stat.st_size,
+                    linux_stat.st_mode,
+                    linux_stat.st_uid
+                );
+            }
+        }
         unsafe {
             core::ptr::write(statbuf, linux_stat);
         }
@@ -293,6 +304,15 @@ pub mod sys_newfstatat {
             }
         }
         let linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+        if path_str.contains("ld.config") {
+            log::info!(
+                "linux_abi: fstatat({}) -> size={} mode={:#o} uid={}",
+                path_str,
+                linux_stat.st_size,
+                linux_stat.st_mode,
+                linux_stat.st_uid
+            );
+        }
         unsafe {
             core::ptr::write(statbuf, linux_stat);
         }

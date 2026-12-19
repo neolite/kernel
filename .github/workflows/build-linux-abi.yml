@@ -192,9 +192,16 @@ jobs:
           symlink /apex/com.android.runtime/lib64/bionic/libc.so /system/lib64/bootstrap/libc.so
           symlink /apex/com.android.runtime/lib64/bionic/libm.so /system/lib64/bootstrap/libm.so
           symlink /apex/com.android.runtime/lib64/bionic/libdl.so /system/lib64/bootstrap/libdl.so
+          symlink /apex/com.android.runtime/lib64/bionic/libdl_android.so /system/lib64/bootstrap/libdl_android.so
+          symlink /system/lib64/libdl_android.so /system/lib64/bootstrap/libdl_android.so
           symlink /apex/com.android.art /system/apex/com.android.art
+          symlink /apex/com.android.i18n /system/apex/com.android.i18n
+          symlink /apex/com.android.tzdata /system/apex/com.android.tzdata
+          symlink /apex/com.android.conscrypt /system/apex/com.android.conscrypt
+          symlink /apex/com.android.os.statsd /system/apex/com.android.os.statsd
           symlink /apex/com.android.vndk.current /system/apex/com.android.vndk.current
           EOF
+          debugfs -R "stat /linkerconfig/ld.config.txt" /tmp/aosp_work/system.img 2>&1 || true
           # Auto-symlink ALL .so files from ALL /system/apex/*/lib64 (art, i18n, conscrypt, statsd, etc.) into /system/lib64
           {
             for apex_dir in /system/apex/com.android.art/lib64 /system/apex/com.android.i18n/lib64 /system/apex/com.android.conscrypt/lib64 /system/apex/com.android.os.statsd/lib64 /system/apex/com.android.runtime/lib64/bionic; do
