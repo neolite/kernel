@@ -520,6 +520,30 @@ jobs:
             EGL_DRV=$(basename $(ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_*.so | head -n1) | sed 's/^libEGL_//;s/\.so$//')
           fi
           echo "Selected ro.hardware.egl=$EGL_DRV"
+          ls -la /tmp/aosp_work/vendor_fs/lib64/hw/ /tmp/aosp_work/vendor_fs/lib64/egl/ || true
+          python3 - <<'SYMPY'
+          import subprocess, os
+          for p in ["/tmp/aosp_work/vendor_fs/lib64/hw/vulkan.pastel.so", "/tmp/aosp_work/vendor_fs/lib64/egl/libGLESv2_angle.so"]:
+              if os.path.exists(p):
+                  print(f"=== {p} size={os.path.getsize(p)} ===")
+                  r = subprocess.run(["readelf", "-sW", p], capture_output=True, text=True)
+                  best = None
+                  for line in r.stdout.splitlines():
+                      parts = line.split()
+                      if len(parts) >= 8 and parts[3] == "FUNC":
+                          try:
+                              addr = int(parts[1], 16)
+                              sz = int(parts[2], 0)
+                              if addr <= 0x687dc8 < addr + max(sz, 4):
+                                  print("EXACT MATCH:", line)
+                              if addr <= 0x687dc8 and (best is None or addr > best[0]):
+                                  best = (addr, line)
+                          except Exception:
+                              pass
+                  if best:
+                      print("NEAREST FUNC:", best[1])
+                  subprocess.run(["aarch64-linux-gnu-objdump", "-d", "--start-address=0x687da8", "--stop-address=0x687de8", p])
+          SYMPY
           export EGL_DRV
           python3 - <<'PROPPY'
           import os, struct
@@ -1033,6 +1057,37 @@ jobs:
             -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
+
+          if [ -f /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_mesa.so ]; then
+            echo "=== Stage 5b: Trying Mesa software EGL (ro.hardware.egl=mesa) + hwcomposer.blueos.so ==="
+            sed -i 's/"angle"/"mesa"/g' /tmp/aosp_work/android_properties.bin 2>/dev/null || true
+            EGL_DRV=mesa python3 - <<'MESAPY'
+          import os, struct
+          # Patch ro.hardware.egl from angle -> mesa in-place (wait: len 5 -> len 4, rebuild cleanly)
+          p = "/tmp/aosp_work/android_properties.bin"
+          data = bytearray(open(p, "rb").read())
+          idx = data.find(b"angle\x00")
+          if idx > 4:
+              data[idx:idx+6] = b"mesa\x00\x00"
+              # Update prop_info serial length byte (bits 24..31) at idx-4
+              serial = struct.unpack_from("<I", data, idx - 4)[0]
+              serial = (serial & 0x00ffffff) | (4 << 24)
+              struct.pack_into("<I", data, idx - 4, serial)
+              open(p, "wb").write(data)
+              print(f"Patched ro.hardware.egl=mesa at offset {idx}")
+          MESAPY
+            printf 'rm /system/etc/android_properties.bin\nwrite /tmp/aosp_work/android_properties.bin /system/etc/android_properties.bin\n' | debugfs -w /tmp/aosp_work/system.img || true
+            timeout 60 qemu-system-aarch64 \
+              -M virt,virtualization=on,gic-version=3 -m 1024M \
+              -cpu cortex-a53 -smp 8 \
+              -display none -monitor none -serial stdio \
+              -global virtio-mmio.force-legacy=false \
+              -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+              -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
+              -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+              -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
+              -kernel "$OUT_DIR/bin/linux_app" || true
+          fi
 
           echo "=== Phase 4: Native EL0 Android Bootanimation (/dev/fb0 + /dev/binder) ==="
           cat > /tmp/aosp_work/bootanim.c <<'ANIMC'
