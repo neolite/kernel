@@ -23,7 +23,16 @@ pub fn do_mmap(
     fd: i32,
     offset: isize,
 ) -> isize {
-    todo!()
+    log::warn!(
+        "linux_abi: mmap(addr={:#x}, len={:#x}, prot={:#x}, flags={:#x}, fd={}, off={:#x}) -> -ENOSYS",
+        addr,
+        length,
+        prot,
+        flags,
+        fd,
+        offset
+    );
+    -(libc::ENOSYS as isize)
 }
 
 #[inline]

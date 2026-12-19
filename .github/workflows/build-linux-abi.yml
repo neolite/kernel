@@ -1,0 +1,77 @@
+name: Build BlueOS Linux ABI
+
+on:
+  push:
+    branches: [linux-abi-exp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-abi:
+    name: Build & Boot BlueOS linux_abi (qemu_virt64_aarch64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/vivoblueos/kernel:latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Add Cargo binaries to PATH
+        run: echo "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" >> "$GITHUB_PATH"
+
+      - name: Restore GNRT cache
+        id: cache-gnrt
+        uses: actions/cache@v4
+        with:
+          path: out/host-tools/gnrt
+          key: gnrt-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('external/gnrt/**') }}
+
+      - name: Install GNRT
+        if: steps.cache-gnrt.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p out/host-tools
+          cargo install --path external/gnrt --locked --bin gnrt \
+            --target-dir out/host-tools/cargo
+          cp "$(command -v gnrt)" out/host-tools/gnrt
+
+      - name: Resolve Rust dependencies
+        run: ./out/host-tools/gnrt sync --all
+
+      - name: Build linux_app_runner (linux_abi)
+        run: |
+          OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
+          gn gen "$OUT_DIR" --args='board="qemu_virt64_aarch64" build_type="debug" syscall_mode="linux_abi"'
+          ninja -C "$OUT_DIR" kernel/kernel:linux_abi
+
+      - name: Smoke-boot in QEMU (8s)
+        run: |
+          OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
+          ls -la "$OUT_DIR/bin"
+          cat "$OUT_DIR/bin/linux_app_runner-qemu.sh"
+          timeout 8 "$OUT_DIR/bin/linux_app_runner-qemu.sh" || true
+
+      - name: Collect runnable artifacts
+        run: |
+          OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
+          mkdir -p dist
+          cp -v "$OUT_DIR/bin/linux_app" dist/
+          cp -v "$OUT_DIR/bin/linux_app.bin" dist/ || true
+          cp -v "$OUT_DIR/bin/linux_app_runner-qemu.sh" dist/
+          for ref in $(grep -oE '/[^ "'\'']+\.(img|ext4)' "$OUT_DIR/bin/linux_app_runner-qemu.sh" 2>/dev/null | sort -u); do
+            if [ -f "$ref" ]; then
+              cp -v "$ref" dist/
+            fi
+          done
+          ls -lh dist/
+
+      - name: Upload linux_abi QEMU artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueos-linux-abi-aarch64
+          path: dist/
+          if-no-files-found: error

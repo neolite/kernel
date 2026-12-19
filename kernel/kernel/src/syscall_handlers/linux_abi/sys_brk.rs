@@ -16,7 +16,8 @@ use crate::syscall_handlers::Context;
 
 #[inline]
 pub fn do_brk(heap_end: usize) -> isize {
-    todo!()
+    log::warn!("linux_abi: brk({:#x}) -> -ENOSYS", heap_end);
+    -(libc::ENOSYS as isize)
 }
 
 #[inline]

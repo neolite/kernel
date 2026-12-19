@@ -301,7 +301,19 @@ macro_rules! syscall_table {
             match ctx.nr {
                 $(val if val == LinuxSysno::$nr as usize =>
                     return $crate::syscalls::$mod::handle_context(ctx) as usize,)*
-                _ => return usize::MAX,
+                _ => {
+                    log::warn!(
+                        "linux_abi: unimplemented syscall nr={} args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
+                        ctx.nr,
+                        ctx.args[0],
+                        ctx.args[1],
+                        ctx.args[2],
+                        ctx.args[3],
+                        ctx.args[4],
+                        ctx.args[5]
+                    );
+                    return (-(libc::ENOSYS as isize)) as usize;
+                }
             }
         }
     };
@@ -1243,6 +1255,23 @@ syscall_table! {
     (Mmap, sys_mmap),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
+    (Write, sys_write),
+    (Writev, sys_writev),
+    (Read, read),
+    (Close, close),
+    (Lseek, lseek),
+    (Ioctl, ioctl),
+    (Exit, sys_exit),
+    (ExitGroup, sys_exit),
+    (SetTidAddress, sys_set_tid_address),
+    (Getpid, sys_getpid),
+    (Getppid, sys_getppid),
+    (Gettid, sys_gettid),
+    (ClockGettime, clock_gettime),
+    (Getcwd, getcwd),
+    (Chdir, chdir),
+    (Execve, execve),
+    (SchedYield, sched_yield),
 }
 
 #[cfg(not(enable_syscall))]

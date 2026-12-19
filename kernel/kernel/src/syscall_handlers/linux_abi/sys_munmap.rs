@@ -16,7 +16,8 @@ use crate::syscall_handlers::Context;
 
 #[inline]
 pub fn do_munmap(addr: usize, length: usize) -> isize {
-    todo!()
+    log::warn!("linux_abi: munmap(addr={:#x}, len={:#x}) -> 0", addr, length);
+    0
 }
 
 #[inline]

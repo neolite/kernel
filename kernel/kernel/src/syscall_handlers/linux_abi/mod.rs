@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod sys_basic;
 pub(super) mod sys_brk;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
+
+pub(super) use sys_basic::{
+    sys_exit, sys_getpid, sys_getppid, sys_gettid, sys_set_tid_address, sys_write, sys_writev,
+};
