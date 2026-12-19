@@ -85,9 +85,17 @@ jobs:
 
           cat > /tmp/aosp_work/ld.config.txt <<'LDCFG'
           dir.system = /sbin/
+          dir.art = /system/apex/com.android.art/bin/
+          dir.sysbin = /system/bin/
           [system]
           namespace.default.isolated = false
           namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64
+          [art]
+          namespace.default.isolated = false
+          namespace.default.search.paths = /system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.i18n/lib64
+          [sysbin]
+          namespace.default.isolated = false
+          namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
           LDCFG
 
           # Wire bootstrap Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
