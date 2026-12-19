@@ -324,6 +324,8 @@ pub mod sys_rt_sigtimedwait {
         );
         if !timeout.is_null() {
             let _ = sleep_timespec(timeout);
+        } else {
+            scheduler::suspend_me_for::<()>(time::Tick(500), None);
         }
         LINUX_EAGAIN as usize
     }

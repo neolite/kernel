@@ -440,7 +440,7 @@ jobs:
           fi
 
           echo "=== Stage 2 ART Verification: Running Java Hello.dex inside Android 13 dalvikvm64 ==="
-          timeout 110 qemu-system-aarch64 \
+          timeout 65 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
@@ -484,9 +484,11 @@ jobs:
           void _start(void) {
               puts_con("[gfx-init] Starting Android 13 servicemanager + hwservicemanager + surfaceflinger...\n");
               spawn("/system/bin/servicemanager");
+              struct { long s; long ns; } ts2 = { 2, 0 };
+              sc5(101, (long)&ts2, 0, 0, 0, 0);
               spawn("/system/bin/hwservicemanager");
-              struct { long s; long ns; } ts = { 3, 0 };
-              sc5(101, (long)&ts, 0, 0, 0, 0);
+              struct { long s; long ns; } ts3 = { 3, 0 };
+              sc5(101, (long)&ts3, 0, 0, 0, 0);
               puts_con("[gfx-init] Launching real Android 13 /system/bin/surfaceflinger!\n");
               const char *sf = "/system/bin/surfaceflinger";
               const char *argv[] = { sf, 0 };
@@ -504,7 +506,7 @@ jobs:
             aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -Wl,-z,max-page-size=4096 -O2 -o /tmp/aosp_work/gfx_init /tmp/aosp_work/gfx_init.c
             printf 'rm /sbin/init\nrm /system/bin/gfx_init\nwrite /tmp/aosp_work/gfx_init /system/bin/gfx_init\nsymlink /sbin/init /system/bin/gfx_init\n' | debugfs -w /tmp/aosp_work/system.img || true
           fi
-          timeout 30 qemu-system-aarch64 \
+          timeout 35 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
