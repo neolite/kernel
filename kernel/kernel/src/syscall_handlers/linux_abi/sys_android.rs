@@ -113,6 +113,15 @@ pub mod sys_clock_getres {
     }
 }
 
+static CURRENT_EXE_PATH: crate::sync::SpinLock<alloc::string::String> =
+    crate::sync::SpinLock::new(alloc::string::String::new());
+
+pub fn set_current_exe_path(path: &str) {
+    let mut exe = CURRENT_EXE_PATH.irqsave_lock();
+    exe.clear();
+    exe.push_str(path);
+}
+
 pub mod sys_readlinkat {
     use super::*;
 
@@ -138,7 +147,12 @@ pub mod sys_readlinkat {
             Err(_) => return LINUX_EINVAL as usize,
         };
         if path_str == "/proc/self/exe" {
-            let target = b"/sbin/init";
+            let exe = CURRENT_EXE_PATH.irqsave_lock();
+            let target = if exe.is_empty() {
+                b"/sbin/init".as_slice()
+            } else {
+                exe.as_bytes()
+            };
             let n = target.len().min(bufsiz);
             unsafe {
                 core::ptr::copy_nonoverlapping(target.as_ptr(), buf, n);

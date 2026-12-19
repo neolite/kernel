@@ -171,6 +171,9 @@ pub mod sys_openat {
         let bk_flags = translate_linux_open_flags(flags);
         let fd = vfs_syscalls::open(pathname, bk_flags, mode);
         if fd < 0 {
+            if path_str.ends_with(".so") && !path_str.contains("libld_preload") {
+                log::info!("linux_abi: missing .so: {}", path_str);
+            }
             return LINUX_ENOENT as usize;
         }
         fd as usize

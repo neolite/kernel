@@ -849,6 +849,8 @@ fn execve_impl(
             Err(_) => return -(libc::EINVAL as c_long),
         };
         log::info!("execve: replacing image with {}", path_str);
+        #[cfg(syscall_mode = "linux_abi")]
+        linux_abi::sys_android::set_current_exe_path(&path_str);
 
         let collect = |mut ptrs: *const *const c_char| -> Result<Vec<Vec<u8>>, c_long> {
             if ptrs.is_null() {
