@@ -139,24 +139,41 @@ pub fn do_mmap(
                 }
                 // Subrange remap inside an existing image reservation (e.g. ld.so mapping .so segments).
                 if aspace.protect_image(addr, aligned_len, rw_flags).is_err() {
+                    log::warn!(
+                        "linux_abi: mmap ENOMEM(fixed-protect) addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={}",
+                        addr, aligned_len, prot, flags, fd
+                    );
                     return LINUX_ENOMEM;
                 }
                 flush_tlb_and_icache(false);
                 if aspace.zero_image(addr, aligned_len).is_err() {
+                    log::warn!(
+                        "linux_abi: mmap ENOMEM(fixed-zero) addr={:#x} len={:#x}",
+                        addr, aligned_len
+                    );
                     return LINUX_ENOMEM;
                 }
             } else if aspace.load_image_range(addr, aligned_len, rw_flags).is_err() {
+                log::warn!(
+                    "linux_abi: mmap ENOMEM(fixed-load) addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={}",
+                    addr, aligned_len, prot, flags, fd
+                );
                 return LINUX_ENOMEM;
             }
             addr
         } else {
             let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
+                log::warn!("linux_abi: mmap ENOMEM(no-free-range) len={:#x}", aligned_len);
                 return LINUX_ENOMEM;
             };
             if aspace
                 .load_image_range(free_start, aligned_len, rw_flags)
                 .is_err()
             {
+                log::warn!(
+                    "linux_abi: mmap ENOMEM(alloc-load) start={:#x} len={:#x}",
+                    free_start, aligned_len
+                );
                 return LINUX_ENOMEM;
             }
             free_start
@@ -166,41 +183,51 @@ pub fn do_mmap(
             if fd < 0 {
                 return LINUX_EBADF;
             }
-            let saved_pos = vfs_syscalls::lseek(fd, 0, libc::SEEK_CUR);
-            if vfs_syscalls::lseek(fd, offset as i64, libc::SEEK_SET) < 0 {
-                // Character devices such as /dev/binder do not support lseek;
-                // for offset == 0, expose the zero-initialized ring buffer directly.
-                if offset != 0 {
-                    return LINUX_EINVAL;
-                }
-                if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
-                    if p == "/dev/binder" || p == "/dev/hwbinder" || p == "/dev/vndbinder" {
-                        let pid = crate::process::current_process()
-                            .map(|pr| pr.pid().0 as u32)
-                            .unwrap_or(1);
-                        crate::devices::binder::register_binder_mmap(pid, &p, start, aligned_len);
-                    }
+            let is_binder_dev = if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
+                if p == "/dev/binder" || p == "/dev/hwbinder" || p == "/dev/vndbinder" {
+                    let pid = crate::process::current_process()
+                        .map(|pr| pr.pid().0 as u32)
+                        .unwrap_or(1);
+                    crate::devices::binder::register_binder_mmap(pid, &p, start, aligned_len);
+                    true
+                } else {
+                    false
                 }
             } else {
-                let mut kbuf = vec![0u8; PAGE_SIZE];
-                let mut copied = 0usize;
-                while copied < length {
-                    let chunk = (length - copied).min(PAGE_SIZE);
-                    let n = vfs_syscalls::read(fd, kbuf.as_mut_ptr(), chunk);
-                    if n <= 0 {
-                        break;
+                false
+            };
+            if !is_binder_dev {
+                let saved_pos = vfs_syscalls::lseek(fd, 0, libc::SEEK_CUR);
+                if vfs_syscalls::lseek(fd, offset as i64, libc::SEEK_SET) < 0 {
+                    // Character devices do not support lseek; for offset == 0, expose zeroed buffer.
+                    if offset != 0 {
+                        return LINUX_EINVAL;
                     }
-                    let n_usize = n as usize;
-                    if aspace.write_image(start + copied, &kbuf[..n_usize]).is_err() {
-                        if saved_pos >= 0 {
-                            let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                } else {
+                    let mut kbuf = vec![0u8; PAGE_SIZE];
+                    let mut copied = 0usize;
+                    while copied < length {
+                        let chunk = (length - copied).min(PAGE_SIZE);
+                        let n = vfs_syscalls::read(fd, kbuf.as_mut_ptr(), chunk);
+                        if n <= 0 {
+                            break;
                         }
-                        return LINUX_ENOMEM;
+                        let n_usize = n as usize;
+                        if aspace.write_image(start + copied, &kbuf[..n_usize]).is_err() {
+                            log::warn!(
+                                "linux_abi: mmap ENOMEM(write-image) start={:#x} copied={:#x} n={:#x}",
+                                start, copied, n_usize
+                            );
+                            if saved_pos >= 0 {
+                                let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                            }
+                            return LINUX_ENOMEM;
+                        }
+                        copied += n_usize;
                     }
-                    copied += n_usize;
-                }
-                if saved_pos >= 0 {
-                    let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                    if saved_pos >= 0 {
+                        let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                    }
                 }
             }
         }
