@@ -61,6 +61,9 @@ fn write_fd(fd: i32, buf: *const u8, len: usize) -> isize {
     if buf.is_null() {
         return LINUX_EFAULT;
     }
+    if super::sys_unix_sock::is_unix_fd(fd) {
+        return super::sys_unix_sock::unix_write(fd, buf, len);
+    }
     let ret = vfs_syscalls::write(fd, buf, len);
     if ret < 0 && (fd == 1 || fd == 2) {
         let bytes = unsafe { core::slice::from_raw_parts(buf, len) };
@@ -72,6 +75,32 @@ fn write_fd(fd: i32, buf: *const u8, len: usize) -> isize {
         return len as isize;
     }
     ret
+}
+
+pub mod sys_read_linux {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, buf, *mut u8, count, usize);
+        if super::sys_unix_sock::is_unix_fd(fd) {
+            return super::sys_unix_sock::unix_read(fd, buf, count) as usize;
+        }
+        vfs_syscalls::read(fd, buf, count) as usize
+    }
+}
+
+pub mod sys_close_linux {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32);
+        if super::sys_unix_sock::is_unix_fd(fd) {
+            return super::sys_unix_sock::unix_close(fd) as usize;
+        }
+        vfs_syscalls::close(fd) as usize
+    }
 }
 
 pub mod sys_write {

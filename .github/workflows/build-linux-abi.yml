@@ -215,7 +215,24 @@ jobs:
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
 
-          # Build a tiny zero-.bss EL0 launcher that execs dalvikvm64 -XXlib:libart.so -Xnoimage-dex2oat -Xusejit:false -showversion!
+          # Quick Win: Compile a real Java Hello.java -> /data/hello.dex and execute it in Android 13 dalvikvm64!
+          cat > /tmp/aosp_work/Hello.java <<'JSRC'
+          public class Hello {
+              public static void main(String[] args) {
+                  System.out.println("=== HELLO FROM ANDROID 13 ART JAVA ON BLUEOS KERNEL! ===");
+              }
+          }
+          JSRC
+          if ! command -v dx >/dev/null 2>&1; then
+            apt-get update -qq && apt-get install -y -qq default-jdk-headless dalvik-exchange >/dev/null || true
+          fi
+          if command -v javac >/dev/null 2>&1 && command -v dx >/dev/null 2>&1; then
+            javac --release 8 /tmp/aosp_work/Hello.java -d /tmp/aosp_work
+            dx --dex --output=/tmp/aosp_work/hello.dex /tmp/aosp_work/Hello.class
+            printf 'rm /data/hello.dex\nwrite /tmp/aosp_work/hello.dex /data/hello.dex\n' | debugfs -w /tmp/aosp_work/system.img || true
+          fi
+
+          # Build a tiny zero-.bss EL0 launcher that execs dalvikvm64 -XXlib:libart.so -cp /data/hello.dex Hello!
           cat > /tmp/aosp_work/run_art.c <<'RUNARTC'
           static inline long sc3(long n, long a0, long a1, long a2) {
               register long x8 __asm__("x8") = n;
@@ -233,7 +250,9 @@ jobs:
                   "-Xnoimage-dex2oat",
                   "-Xusejit:false",
                   "-Xbootclasspath:/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar",
-                  "-showversion",
+                  "-cp",
+                  "/data/hello.dex",
+                  "Hello",
                   0
               };
               const char *envp[] = {
@@ -254,8 +273,8 @@ jobs:
             printf 'rm /sbin/init\nrm /system/bin/run_art\nwrite /tmp/aosp_work/run_art /system/bin/run_art\nsymlink /sbin/init /system/bin/run_art\n' | debugfs -w /tmp/aosp_work/system.img || true
           fi
 
-          echo "=== Stage 2 ART Verification: Booting Android 13 dalvikvm64 -XXlib:libart.so -showversion ==="
-          timeout 25 qemu-system-aarch64 \
+          echo "=== Stage 2 ART Verification: Running Java Hello.dex inside Android 13 dalvikvm64 ==="
+          timeout 35 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
