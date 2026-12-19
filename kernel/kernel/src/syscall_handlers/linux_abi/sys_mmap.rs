@@ -173,6 +173,14 @@ pub fn do_mmap(
                 if offset != 0 {
                     return LINUX_EINVAL;
                 }
+                if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
+                    if p == "/dev/binder" || p == "/dev/hwbinder" || p == "/dev/vndbinder" {
+                        let pid = crate::process::current_process()
+                            .map(|pr| pr.pid().0 as u32)
+                            .unwrap_or(1);
+                        crate::devices::binder::register_binder_mmap(pid, &p, start, aligned_len);
+                    }
+                }
             } else {
                 let mut kbuf = vec![0u8; PAGE_SIZE];
                 let mut copied = 0usize;

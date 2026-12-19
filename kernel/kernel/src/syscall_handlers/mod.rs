@@ -692,7 +692,7 @@ pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
             return -(libc::EPERM as c_long);
         }
 
-        let parent_ctx: &ArchContext = unsafe { &*(current.saved_sp() as *const ArchContext) };
+        let parent_ctx: &ArchContext = unsafe { &*crate::arch::Context::current_el0_svc_frame() };
 
         // Create the child process
         let child = match ProcessManager::get().fork_process(&parent) {
@@ -767,7 +767,7 @@ pub(crate) fn clone_thread(
             return -(libc::EPERM as c_long);
         }
 
-        let parent_ctx: &ArchContext = unsafe { &*(current.saved_sp() as *const ArchContext) };
+        let parent_ctx: &ArchContext = unsafe { &*crate::arch::Context::current_el0_svc_frame() };
         let mut child_ctx: ArchContext = unsafe { core::ptr::read(parent_ctx) };
         child_ctx.x0 = 0;
         let sp = if child_stack != 0 {

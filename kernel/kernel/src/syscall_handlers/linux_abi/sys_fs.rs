@@ -7,20 +7,35 @@ use alloc::string::String;
 use core::ffi::CStr;
 use libc::{c_char, c_int, mode_t};
 
-static FD_PATHS: SpinLock<BTreeMap<i32, String>> = SpinLock::new(BTreeMap::new());
+static FD_PATHS: SpinLock<BTreeMap<(u32, i32), String>> = SpinLock::new(BTreeMap::new());
+
+fn current_fs_pid() -> u32 {
+    #[cfg(enable_process)]
+    {
+        crate::process::current_process()
+            .map(|p| p.pid().0 as u32)
+            .unwrap_or(1)
+    }
+    #[cfg(not(enable_process))]
+    {
+        1
+    }
+}
 
 pub fn record_fd_path(fd: i32, path: &str) {
     if fd >= 0 && path.starts_with('/') {
-        FD_PATHS.irqsave_lock().insert(fd, String::from(path));
+        FD_PATHS
+            .irqsave_lock()
+            .insert((current_fs_pid(), fd), String::from(path));
     }
 }
 
 pub fn lookup_fd_path(fd: i32) -> Option<String> {
-    FD_PATHS.irqsave_lock().get(&fd).cloned()
+    FD_PATHS.irqsave_lock().get(&(current_fs_pid(), fd)).cloned()
 }
 
 pub fn remove_fd_path(fd: i32) {
-    FD_PATHS.irqsave_lock().remove(&fd);
+    FD_PATHS.irqsave_lock().remove(&(current_fs_pid(), fd));
 }
 
 const AT_FDCWD: i32 = -100;

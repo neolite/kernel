@@ -123,22 +123,34 @@ pub mod sys_clock_getres {
     }
 }
 
-static CURRENT_EXE_PATH: crate::sync::SpinLock<alloc::string::String> =
-    crate::sync::SpinLock::new(alloc::string::String::new());
+static EXE_PATHS: crate::sync::SpinLock<alloc::collections::BTreeMap<u32, alloc::string::String>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+fn current_android_pid() -> u32 {
+    #[cfg(enable_process)]
+    {
+        crate::process::current_process()
+            .map(|p| p.pid().0 as u32)
+            .unwrap_or(1)
+    }
+    #[cfg(not(enable_process))]
+    {
+        1
+    }
+}
 
 pub fn set_current_exe_path(path: &str) {
-    let mut exe = CURRENT_EXE_PATH.irqsave_lock();
-    exe.clear();
-    exe.push_str(path);
+    EXE_PATHS
+        .irqsave_lock()
+        .insert(current_android_pid(), alloc::string::String::from(path));
 }
 
 pub fn get_current_exe_path() -> alloc::string::String {
-    let exe = CURRENT_EXE_PATH.irqsave_lock();
-    if exe.is_empty() {
-        alloc::string::String::from("/sbin/init")
-    } else {
-        exe.clone()
-    }
+    EXE_PATHS
+        .irqsave_lock()
+        .get(&current_android_pid())
+        .cloned()
+        .unwrap_or_else(|| alloc::string::String::from("/sbin/init"))
 }
 
 pub mod sys_readlinkat {
@@ -166,12 +178,8 @@ pub mod sys_readlinkat {
             Err(_) => return LINUX_EINVAL as usize,
         };
         if path_str == "/proc/self/exe" || path_str == "/init" {
-            let exe = CURRENT_EXE_PATH.irqsave_lock();
-            let target = if exe.is_empty() {
-                b"/sbin/init".as_slice()
-            } else {
-                exe.as_bytes()
-            };
+            let exe = get_current_exe_path();
+            let target = exe.as_bytes();
             let n = target.len().min(bufsiz);
             unsafe {
                 core::ptr::copy_nonoverlapping(target.as_ptr(), buf, n);
@@ -430,11 +438,43 @@ pub mod sys_epoll_create1 {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxEpollEvent {
+    events: u32,
+    _pad: u32,
+    data: u64,
+}
+
+static EPOLL_WATCHES: crate::sync::SpinLock<
+    alloc::collections::BTreeMap<(u32, i32), alloc::vec::Vec<(i32, u32, u64)>>,
+> = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
 pub mod sys_epoll_ctl {
     use super::*;
 
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, epfd, i32, op, i32, fd, i32, event, *const LinuxEpollEvent);
+        let pid = current_android_pid();
+        let mut map = EPOLL_WATCHES.irqsave_lock();
+        let list = map.entry((pid, epfd)).or_default();
+        const EPOLL_CTL_ADD: i32 = 1;
+        const EPOLL_CTL_DEL: i32 = 2;
+        const EPOLL_CTL_MOD: i32 = 3;
+        match op {
+            EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
+                if !event.is_null() {
+                    let ev = unsafe { core::ptr::read_unaligned(event) };
+                    list.retain(|e| e.0 != fd);
+                    list.push((fd, ev.events, ev.data));
+                }
+            }
+            EPOLL_CTL_DEL => {
+                list.retain(|e| e.0 != fd);
+            }
+            _ => {}
+        }
         0
     }
 }
@@ -444,18 +484,63 @@ pub mod sys_epoll_pwait {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _epfd, i32, _events, *mut u8, _maxevents, i32, timeout_ms, i32);
-        let sleep_ms = if timeout_ms < 0 {
+        map_args!(
+            ctx.args,
+            0,
+            epfd,
+            i32,
+            events,
+            *mut LinuxEpollEvent,
+            maxevents,
+            i32,
+            timeout_ms,
+            i32
+        );
+        let pid = current_android_pid();
+        let max_wait_ms = if timeout_ms < 0 {
             100u64
         } else {
             (timeout_ms as u64).min(1000)
         };
-        if sleep_ms > 0 {
-            let ticks = ((sleep_ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000)
+        let mut waited = 0u64;
+        loop {
+            let watched = EPOLL_WATCHES
+                .irqsave_lock()
+                .get(&(pid, epfd))
+                .cloned()
+                .unwrap_or_default();
+            let mut ready = 0usize;
+            if !events.is_null() && maxevents > 0 {
+                for (fd, _ev_mask, data) in watched {
+                    if ready >= maxevents as usize {
+                        break;
+                    }
+                    if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
+                        if crate::devices::binder::has_pending_for_pid_path(pid, &path) {
+                            unsafe {
+                                core::ptr::write_unaligned(
+                                    events.add(ready),
+                                    LinuxEpollEvent {
+                                        events: 1, // EPOLLIN
+                                        _pad: 0,
+                                        data,
+                                    },
+                                );
+                            }
+                            ready += 1;
+                        }
+                    }
+                }
+            }
+            if ready > 0 || waited >= max_wait_ms {
+                return ready;
+            }
+            let step = (max_wait_ms - waited).min(5);
+            let ticks = ((step * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000)
                 .max(1) as usize;
             scheduler::suspend_me_for::<()>(time::Tick(ticks), None);
+            waited += step;
         }
-        0
     }
 }
 

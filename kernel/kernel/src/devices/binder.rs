@@ -61,12 +61,63 @@ struct QueuedBinderMsg {
     flags: u32,
     sender_pid: i32,
     payload: Vec<u8>,
+    offsets: Vec<u8>,
 }
 
-static CONTEXT_MGR_PID: AtomicU32 = AtomicU32::new(0);
-static BINDER_QUEUES: SpinLock<BTreeMap<u32, VecDeque<QueuedBinderMsg>>> =
+struct BinderMmapRegion {
+    base: usize,
+    size: usize,
+    cursor: usize,
+}
+
+static BINDER_DEVICES: SpinLock<BTreeMap<&'static str, Arc<BinderDevice>>> =
     SpinLock::new(BTreeMap::new());
-static LAST_CALLER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn dev_name_from_path(path: &str) -> Option<&'static str> {
+    match path {
+        "/dev/binder" => Some("binder"),
+        "/dev/hwbinder" => Some("hwbinder"),
+        "/dev/vndbinder" => Some("vndbinder"),
+        _ => None,
+    }
+}
+
+pub fn register_binder_mmap(pid: u32, path: &str, base: usize, size: usize) {
+    if let Some(name) = dev_name_from_path(path) {
+        let dev = BINDER_DEVICES.irqsave_lock().get(name).cloned();
+        if let Some(dev) = dev {
+            dev.mmap_regions.irqsave_lock().insert(
+                pid,
+                BinderMmapRegion {
+                    base,
+                    size,
+                    cursor: 0,
+                },
+            );
+            log::info!(
+                "binder({}): registered mmap pid={} base={:#x} size={:#x}",
+                name,
+                pid,
+                base,
+                size
+            );
+        }
+    }
+}
+
+pub fn has_pending_for_pid_path(pid: u32, path: &str) -> bool {
+    if let Some(name) = dev_name_from_path(path) {
+        let dev = BINDER_DEVICES.irqsave_lock().get(name).cloned();
+        if let Some(dev) = dev {
+            return dev
+                .queues
+                .irqsave_lock()
+                .get(&pid)
+                .map_or(false, |q| !q.is_empty());
+        }
+    }
+    false
+}
 
 fn current_binder_pid() -> u32 {
     #[cfg(enable_process)]
@@ -94,17 +145,67 @@ struct BinderWriteRead {
 pub struct BinderDevice {
     name: &'static str,
     minor: usize,
+    context_mgr_pid: AtomicU32,
+    queues: SpinLock<BTreeMap<u32, VecDeque<QueuedBinderMsg>>>,
+    last_caller_pid: AtomicU32,
+    mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
 
 impl BinderDevice {
     pub fn register_all() -> Result<(), ErrorKind> {
         for (name, minor) in [("binder", 50), ("hwbinder", 51), ("vndbinder", 52)] {
-            let dev = Arc::new(Self { name, minor });
+            let dev = Arc::new(Self {
+                name,
+                minor,
+                context_mgr_pid: AtomicU32::new(0),
+                queues: SpinLock::new(BTreeMap::new()),
+                last_caller_pid: AtomicU32::new(0),
+                mmap_regions: SpinLock::new(BTreeMap::new()),
+            });
+            BINDER_DEVICES.irqsave_lock().insert(name, dev.clone());
             let _ = DeviceManager::get().register_device(String::from(name), dev);
         }
         let _ = DeviceManager::get().register_device(String::from("urandom"), Arc::new(UrandomDevice));
         let _ = DeviceManager::get().register_device(String::from("kmsg"), Arc::new(KmsgDevice));
         Ok(())
+    }
+
+    fn alloc_and_write_rx(&self, pid: u32, data: &[u8], offsets: &[u8]) -> (u64, u64) {
+        let total = ((data.len() + 7) & !7) + ((offsets.len() + 7) & !7);
+        if total == 0 {
+            return (0, 0);
+        }
+        let data_addr = {
+            let mut regions = self.mmap_regions.irqsave_lock();
+            let Some(reg) = regions.get_mut(&pid) else {
+                return (0, 0);
+            };
+            if total > reg.size {
+                return (0, 0);
+            }
+            if reg.cursor + total > reg.size {
+                reg.cursor = 0;
+            }
+            let addr = reg.base + reg.cursor;
+            reg.cursor += total;
+            addr
+        };
+        let offsets_addr = if offsets.is_empty() {
+            0
+        } else {
+            data_addr + ((data.len() + 7) & !7)
+        };
+        #[cfg(all(enable_process, paging))]
+        if let Some(proc) = crate::process::current_process() {
+            let aspace = proc.address_space();
+            if !data.is_empty() {
+                let _ = aspace.write_image(data_addr, data);
+            }
+            if !offsets.is_empty() {
+                let _ = aspace.write_image(offsets_addr, offsets);
+            }
+        }
+        (data_addr as u64, offsets_addr as u64)
     }
 }
 
@@ -141,7 +242,7 @@ impl Device for BinderDevice {
             }
             BINDER_SET_CONTEXT_MGR | BINDER_SET_CONTEXT_MGR_EXT => {
                 let pid = current_binder_pid();
-                CONTEXT_MGR_PID.store(pid, Ordering::SeqCst);
+                self.context_mgr_pid.store(pid, Ordering::SeqCst);
                 log::info!("binder({}): ioctl {:#x} ok (context_mgr pid={})", self.name, request, pid);
                 Ok(())
             }
@@ -158,6 +259,7 @@ impl Device for BinderDevice {
                     let bwr = unsafe { &mut *(arg as *mut BinderWriteRead) };
                     let pid = current_binder_pid();
                     let mut send_complete = false;
+                    let mut waiting_reply = false;
 
                     // Process outgoing BC_* commands in write_buffer
                     let mut off = bwr.write_consumed as usize;
@@ -179,7 +281,7 @@ impl Device for BinderDevice {
                                     };
                                     off += sz;
                                     let mut payload = Vec::new();
-                                    let dlen = (tr.data_size as usize).min(4096);
+                                    let dlen = (tr.data_size as usize).min(65536);
                                     if dlen > 0 && tr.data_buffer != 0 {
                                         payload.resize(dlen, 0);
                                         unsafe {
@@ -190,19 +292,44 @@ impl Device for BinderDevice {
                                             );
                                         }
                                     }
+                                    let mut offsets = Vec::new();
+                                    let olen = (tr.offsets_size as usize).min(4096);
+                                    if olen > 0 && tr.offsets_buffer != 0 {
+                                        offsets.resize(olen, 0);
+                                        unsafe {
+                                            core::ptr::copy_nonoverlapping(
+                                                tr.offsets_buffer as *const u8,
+                                                offsets.as_mut_ptr(),
+                                                olen,
+                                            );
+                                        }
+                                    }
                                     let is_reply = cmd == BC_REPLY;
                                     let target_pid = if is_reply {
-                                        LAST_CALLER_PID.load(Ordering::SeqCst)
+                                        self.last_caller_pid.load(Ordering::SeqCst)
                                     } else {
-                                        LAST_CALLER_PID.store(pid, Ordering::SeqCst);
+                                        self.last_caller_pid.store(pid, Ordering::SeqCst);
+                                        if (tr.flags & 0x01) == 0 {
+                                            waiting_reply = true;
+                                        }
                                         if tr.target_handle == 0 {
-                                            CONTEXT_MGR_PID.load(Ordering::SeqCst)
+                                            self.context_mgr_pid.load(Ordering::SeqCst)
                                         } else {
                                             tr.target_handle as u32
                                         }
                                     };
+                                    log::info!(
+                                        "binder({}): {} pid={} -> pid={} code={} len={} off={}",
+                                        self.name,
+                                        if is_reply { "BC_REPLY" } else { "BC_TRANSACTION" },
+                                        pid,
+                                        target_pid,
+                                        tr.code,
+                                        dlen,
+                                        olen
+                                    );
                                     if target_pid != 0 {
-                                        let mut qs = BINDER_QUEUES.irqsave_lock();
+                                        let mut qs = self.queues.irqsave_lock();
                                         qs.entry(target_pid).or_default().push_back(
                                             QueuedBinderMsg {
                                                 is_reply,
@@ -210,6 +337,7 @@ impl Device for BinderDevice {
                                                 flags: tr.flags,
                                                 sender_pid: pid as i32,
                                                 payload,
+                                                offsets,
                                             },
                                         );
                                     }
@@ -243,13 +371,28 @@ impl Device for BinderDevice {
                         }
                         rcons += 4;
                     }
-                    let next_msg = {
-                        let mut qs = BINDER_QUEUES.irqsave_lock();
+                    let mut next_msg = {
+                        let mut qs = self.queues.irqsave_lock();
                         qs.get_mut(&pid).and_then(|q| q.pop_front())
                     };
+                    // If expecting a reply or reading with an empty queue, wait briefly for peer.
+                    if next_msg.is_none() && rsize > 0 && (waiting_reply || rcons == 0) {
+                        for _ in 0..25 {
+                            crate::scheduler::suspend_me_for::<()>(crate::time::Tick(2), None);
+                            next_msg = {
+                                let mut qs = self.queues.irqsave_lock();
+                                qs.get_mut(&pid).and_then(|q| q.pop_front())
+                            };
+                            if next_msg.is_some() {
+                                break;
+                            }
+                        }
+                    }
                     if let Some(msg) = next_msg {
                         let sz = core::mem::size_of::<BinderTransactionData>();
                         if rcons + 4 + sz <= rsize && bwr.read_buffer != 0 {
+                            let (data_buf, off_buf) =
+                                self.alloc_and_write_rx(pid, &msg.payload, &msg.offsets);
                             let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
                             let tr = BinderTransactionData {
                                 target_handle: 0,
@@ -259,9 +402,9 @@ impl Device for BinderDevice {
                                 sender_pid: msg.sender_pid,
                                 sender_euid: 0,
                                 data_size: msg.payload.len() as u64,
-                                offsets_size: 0,
-                                data_buffer: 0,
-                                offsets_buffer: 0,
+                                offsets_size: msg.offsets.len() as u64,
+                                data_buffer: data_buf,
+                                offsets_buffer: off_buf,
                             };
                             unsafe {
                                 core::ptr::write_unaligned(
