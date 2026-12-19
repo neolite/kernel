@@ -261,23 +261,8 @@ jobs:
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
 
-          # Quick Win: Compile a real Java Hello.java -> /data/hello.dex and execute it in Android 13 dalvikvm64!
-          cat > /tmp/aosp_work/Hello.java <<'JSRC'
-          public class Hello {
-              public static void main(String[] args) {
-                  System.out.println("=== HELLO FROM ANDROID 13 ART JAVA ON BLUEOS KERNEL! ===");
-              }
-          }
-          JSRC
-          if ! command -v dx >/dev/null 2>&1; then
-            apt-get update -qq && apt-get install -y -qq default-jdk-headless dx >/dev/null 2>&1 || true
-          fi
-          if command -v javac >/dev/null 2>&1 && command -v dx >/dev/null 2>&1; then
-            javac --release 8 /tmp/aosp_work/Hello.java -d /tmp/aosp_work
-            dx --dex --output=/tmp/aosp_work/hello.dex /tmp/aosp_work/Hello.class
-          else
-            # Fallback: download Google's official d8/r8 jar or build minimal spec-compliant DEX v035 in Python
-            python3 - <<'PYDEX'
+          # Quick Win: Generate a spec-compliant DEX v035 /data/hello.dex and execute it in Android 13 dalvikvm64!
+          python3 - <<'PYDEX'
           import struct, hashlib, zlib
           def uleb128(v):
               out = bytearray()
@@ -318,44 +303,21 @@ jobs:
               "[Ljava/lang/String;",
           ], key=lambda t: sidx[t])
           tidx = {t: i for i, t in enumerate(types)}
-          # protos sorted by (return_type_idx, params):
-          # 0: (Ljava/lang/String;)V  [shorty="VL"]
-          # 1: ([Ljava/lang/String;)V [shorty="VL"]
-          # fields: 0: System.out : PrintStream
-          # methods:
-          #   0: Hello.main([Ljava/lang/String;)V
-          #   1: PrintStream.println(Ljava/lang/String;)V
           methods = [
               (tidx["LHello;"], 1, sidx["main"]),
               (tidx["Ljava/io/PrintStream;"], 0, sidx["println"]),
           ]
-          # Layout:
-          # header: 0x70 (112)
-          # string_ids: 12 * 4 = 48 (0x70..0xa0)
-          # type_ids: 7 * 4 = 28 (0xa0..0xbc)
-          # proto_ids: 2 * 12 = 24 (0xbc..0xd4)
-          # field_ids: 1 * 8 = 8 (0xd4..0xdc)
-          # method_ids: 2 * 8 = 16 (0xdc..0xec)
-          # class_defs: 1 * 32 = 32 (0xec..0x10c)
           data = bytearray()
           data_base = 0x10c
           def align4():
               while (data_base + len(data)) % 4 != 0:
                   data.append(0)
-          # type_lists for protos
           align4()
           tl0_off = data_base + len(data)
           data += struct.pack("<IH", 1, tidx["Ljava/lang/String;"])
           align4()
           tl1_off = data_base + len(data)
           data += struct.pack("<IH", 1, tidx["[Ljava/lang/String;"])
-          # code_item for Hello.main:
-          # registers=3 (v0, v1, p0=v2), ins=1, outs=2, tries=0, debug=0
-          # insns:
-          #   sget-object v0, field@0       -> 0x0062, 0x0000
-          #   const-string v1, string@0     -> 0x011a, sidx[msg]
-          #   invoke-virtual {v0,v1}, meth@1 -> 0x206e, 0x0001, 0x0010
-          #   return-void                   -> 0x000e
           align4()
           code_off = data_base + len(data)
           insns = struct.pack("<HHHHHHHH",
@@ -366,16 +328,13 @@ jobs:
           )
           data += struct.pack("<HHHHII", 3, 1, 2, 0, 0, len(insns)//2)
           data += insns
-          # string_data items
           str_offs = []
           for s in strings:
               str_offs.append(data_base + len(data))
               data += mutf8(s)
-          # class_data_item: 0 static fields, 0 inst fields, 1 direct method (main: public static = 0x9), 0 virtual
           class_data_off = data_base + len(data)
           data += uleb128(0) + uleb128(0) + uleb128(1) + uleb128(0)
           data += uleb128(0) + uleb128(0x0009) + uleb128(code_off)
-          # map_list
           align4()
           map_off = data_base + len(data)
           map_items = [
@@ -402,15 +361,11 @@ jobs:
               body += struct.pack("<I", off)
           for t in types:
               body += struct.pack("<I", sidx[t])
-          # proto_ids
           body += struct.pack("<III", sidx["VL"], tidx["V"], tl0_off)
           body += struct.pack("<III", sidx["VL"], tidx["V"], tl1_off)
-          # field_ids
           body += struct.pack("<HHI", tidx["Ljava/lang/System;"], tidx["Ljava/io/PrintStream;"], sidx["out"])
-          # method_ids
           for ci, pi, ni in methods:
               body += struct.pack("<HHI", ci, pi, ni)
-          # class_defs: Hello extends Object, access=PUBLIC(1)
           body += struct.pack("<IIIIIIII",
               tidx["LHello;"], 0x1, tidx["Ljava/lang/Object;"], 0, 0xFFFFFFFF, 0, class_data_off, 0
           )
@@ -433,7 +388,6 @@ jobs:
               f.write(dex)
           print(f"Generated valid DEX v035 /tmp/aosp_work/hello.dex ({len(dex)} bytes)")
           PYDEX
-          fi
           ls -la /tmp/aosp_work/hello.dex
           printf 'rm /data/hello.dex\nwrite /tmp/aosp_work/hello.dex /data/hello.dex\n' | debugfs -w /tmp/aosp_work/system.img || true
           debugfs -R "stat /data/hello.dex" /tmp/aosp_work/system.img || true
@@ -487,6 +441,22 @@ jobs:
 
           echo "=== Stage 2 ART Verification: Running Java Hello.dex inside Android 13 dalvikvm64 ==="
           timeout 110 qemu-system-aarch64 \
+            -M virt,virtualization=on,gic-version=3 -m 512M \
+            -cpu cortex-a53 -smp 8 \
+            -display none -monitor none -serial stdio \
+            -global virtio-mmio.force-legacy=false \
+            -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+            -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
+            -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+            -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
+            -kernel "$OUT_DIR/bin/linux_app" || true
+
+          echo "=== Stage 5: Booting real Android 13 SurfaceFlinger (/system/bin/surfaceflinger) ==="
+          debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
+          rm /sbin/init
+          symlink /sbin/init /system/bin/surfaceflinger
+          EOF
+          timeout 15 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
