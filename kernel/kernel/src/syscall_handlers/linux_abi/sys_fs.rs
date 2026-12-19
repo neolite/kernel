@@ -191,6 +191,23 @@ pub mod sys_openat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
+        if path_str == "/dev/ashmem" {
+            static ASHMEM_SEQ: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(1);
+            let id = ASHMEM_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let name = alloc::format!("/dev/.ashmem_{}", id);
+            let name_nul = alloc::format!("{}\0", name);
+            let fd = vfs_syscalls::open(
+                name_nul.as_ptr() as *const c_char,
+                libc::O_CREAT | libc::O_RDWR,
+                0o666,
+            );
+            if fd < 0 {
+                return LINUX_ENOENT as usize;
+            }
+            record_fd_path(fd, &name);
+            return fd as usize;
+        }
         if path_str == "/dev/__properties__" {
             let real = b"/system/etc/android_properties.bin\0";
             let fd = vfs_syscalls::open(real.as_ptr() as *const c_char, libc::O_RDONLY, 0);
@@ -243,7 +260,7 @@ pub mod sys_faccessat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
-        if path_str == "/proc/self/exe" || path_str == "/init" {
+        if path_str == "/proc/self/exe" || path_str == "/init" || path_str == "/dev/ashmem" {
             return 0;
         }
         if path_str == "/dev/__properties__" {

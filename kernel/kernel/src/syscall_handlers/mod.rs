@@ -1398,7 +1398,7 @@ syscall_table! {
     (Read, sys_read_linux),
     (Close, sys_close_linux),
     (Lseek, lseek),
-    (Ioctl, ioctl),
+    (Ioctl, sys_ioctl_linux),
     (Fcntl, fcntl),
     (Exit, sys_exit),
     (ExitGroup, sys_exit),

@@ -609,6 +609,60 @@ pub mod sys_statfs {
     }
 }
 
+pub mod sys_ioctl_linux {
+    use super::*;
+
+    const ASHMEM_SET_NAME: usize = 0x4100_7701;
+    const ASHMEM_GET_NAME: usize = 0x8100_7702;
+    const ASHMEM_SET_SIZE: usize = 0x4008_7703;
+    const ASHMEM_GET_SIZE: usize = 0x0000_7704;
+    const ASHMEM_SET_PROT_MASK: usize = 0x4008_7705;
+    const ASHMEM_GET_PROT_MASK: usize = 0x0000_7706;
+    const ASHMEM_PIN: usize = 0x4008_7707;
+    const ASHMEM_UNPIN: usize = 0x4008_7708;
+    const ASHMEM_GET_PIN_STATUS: usize = 0x0000_7709;
+
+    static ASHMEM_SIZES: crate::sync::SpinLock<
+        alloc::collections::BTreeMap<alloc::string::String, usize>,
+    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, req, usize, arg, usize);
+        if ((req >> 8) & 0xff) == 0x77 {
+            let path = super::super::sys_fs::lookup_fd_path(fd);
+            return match req {
+                ASHMEM_SET_NAME | ASHMEM_GET_NAME | ASHMEM_SET_PROT_MASK | ASHMEM_PIN
+                | ASHMEM_UNPIN => 0,
+                ASHMEM_GET_PROT_MASK => 3, // PROT_READ | PROT_WRITE
+                ASHMEM_GET_PIN_STATUS => 1,
+                ASHMEM_SET_SIZE => {
+                    if let Some(p) = path {
+                        ASHMEM_SIZES.irqsave_lock().insert(p, arg);
+                    }
+                    let _ = crate::syscall_handlers::vfs_syscalls::ftruncate(fd, arg as libc::off_t);
+                    0
+                }
+                ASHMEM_GET_SIZE => {
+                    if let Some(p) = path {
+                        if let Some(&sz) = ASHMEM_SIZES.irqsave_lock().get(&p) {
+                            return sz;
+                        }
+                    }
+                    let mut st = unsafe { core::mem::zeroed::<crate::syscall_handlers::vfs_syscalls::Stat>() };
+                    if crate::syscall_handlers::vfs_syscalls::fstat(fd, &mut st) == 0 {
+                        st.st_size as usize
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+        }
+        crate::syscall_handlers::ioctl::handle_context(ctx) as usize
+    }
+}
+
 pub mod sys_memfd_create {
     use super::*;
     use core::sync::atomic::AtomicUsize;
