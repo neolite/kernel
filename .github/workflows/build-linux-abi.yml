@@ -96,8 +96,14 @@ jobs:
           dir.art = /system/apex/com.android.art/bin/
           dir.sysbin = /system/bin/
           [system]
+          additional.namespaces = system
           namespace.default.isolated = false
           namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64
+          namespace.default.links = system
+          namespace.default.link.system.allow_all_shared_libs = true
+          namespace.system.isolated = false
+          namespace.system.visible = true
+          namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
           [art]
           additional.namespaces = system
           namespace.default.isolated = false
@@ -105,10 +111,17 @@ jobs:
           namespace.default.links = system
           namespace.default.link.system.allow_all_shared_libs = true
           namespace.system.isolated = false
+          namespace.system.visible = true
           namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
           [sysbin]
+          additional.namespaces = system
           namespace.default.isolated = false
           namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          namespace.default.links = system
+          namespace.default.link.system.allow_all_shared_libs = true
+          namespace.system.isolated = false
+          namespace.system.visible = true
+          namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
           LDCFG
 
           # Wire bootstrap Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
