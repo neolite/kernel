@@ -703,11 +703,7 @@ pub mod sys_fcntl_linux {
         map_args!(ctx.args, 0, fd, i32, cmd, usize, arg, usize);
         match cmd {
             F_DUPFD_CLOEXEC => {
-                let r = crate::syscall_handlers::vfs_syscalls::fcntl(
-                    fd,
-                    libc::F_DUPFD,
-                    arg as libc::c_ulong,
-                );
+                let r = crate::syscall_handlers::vfs_syscalls::fcntl(fd, libc::F_DUPFD, arg);
                 if r < 0 {
                     return (-9isize) as usize; // -EBADF
                 }
