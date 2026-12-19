@@ -24,7 +24,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 
-const COPY_BUFFER_SIZE: usize = 512;
+const COPY_BUFFER_SIZE: usize = 4096;
 
 #[must_use = "dropping a prepared image releases its allocation"]
 pub(crate) struct AllocatedImage<R: ElfReader, A: ImageMapping> {
