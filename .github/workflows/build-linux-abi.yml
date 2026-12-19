@@ -451,12 +451,60 @@ jobs:
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
 
-          echo "=== Stage 5: Booting real Android 13 SurfaceFlinger (/system/bin/surfaceflinger) ==="
-          debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
-          rm /sbin/init
-          symlink /sbin/init /system/bin/surfaceflinger
-          EOF
-          timeout 25 qemu-system-aarch64 \
+          echo "=== Stage 5: Booting Multi-Process Android 13 Graphics Stack (servicemanager + hwservicemanager + surfaceflinger) ==="
+          cat > /tmp/aosp_work/gfx_init.c <<'GFXINITC'
+          static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
+              register long x8 __asm__("x8") = n;
+              register long x0 __asm__("x0") = a0;
+              register long x1 __asm__("x1") = a1;
+              register long x2 __asm__("x2") = a2;
+              register long x3 __asm__("x3") = a3;
+              register long x4 __asm__("x4") = a4;
+              __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x8) : "memory");
+              return x0;
+          }
+          static void puts_con(const char *s) {
+              long n = 0; while (s[n]) n++;
+              sc5(64, 1, (long)s, n, 0, 0);
+          }
+          static void spawn(const char *path) {
+              long pid = sc5(220, 17, 0, 0, 0, 0);
+              if (pid == 0) {
+                  const char *argv[] = { path, 0 };
+                  const char *envp[] = {
+                      "ANDROID_ROOT=/system",
+                      "ANDROID_DATA=/data",
+                      "LD_LIBRARY_PATH=/system/lib64:/system/lib64/bootstrap",
+                      0
+                  };
+                  sc5(221, (long)path, (long)argv, (long)envp, 0, 0);
+                  sc5(94, 127, 0, 0, 0, 0);
+              }
+          }
+          void _start(void) {
+              puts_con("[gfx-init] Starting Android 13 servicemanager + hwservicemanager + surfaceflinger...\n");
+              spawn("/system/bin/servicemanager");
+              spawn("/system/bin/hwservicemanager");
+              struct { long s; long ns; } ts = { 3, 0 };
+              sc5(101, (long)&ts, 0, 0, 0, 0);
+              puts_con("[gfx-init] Launching real Android 13 /system/bin/surfaceflinger!\n");
+              const char *sf = "/system/bin/surfaceflinger";
+              const char *argv[] = { sf, 0 };
+              const char *envp[] = {
+                  "ANDROID_ROOT=/system",
+                  "ANDROID_DATA=/data",
+                  "LD_LIBRARY_PATH=/system/lib64:/system/lib64/bootstrap",
+                  0
+              };
+              sc5(221, (long)sf, (long)argv, (long)envp, 0, 0);
+              sc5(94, 42, 0, 0, 0, 0);
+          }
+          GFXINITC
+          if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+            aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -Wl,-z,max-page-size=4096 -O2 -o /tmp/aosp_work/gfx_init /tmp/aosp_work/gfx_init.c
+            printf 'rm /sbin/init\nrm /system/bin/gfx_init\nwrite /tmp/aosp_work/gfx_init /system/bin/gfx_init\nsymlink /sbin/init /system/bin/gfx_init\n' | debugfs -w /tmp/aosp_work/system.img || true
+          fi
+          timeout 30 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \

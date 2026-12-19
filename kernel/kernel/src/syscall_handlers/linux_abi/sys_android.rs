@@ -37,18 +37,6 @@ pub mod sys_futex {
             return LINUX_EFAULT as usize;
         }
         let cmd = op & 0x7f;
-        if let Some(tid) = super::super::sys_basic::lookup_child_tid() {
-            static LOG_CNT: AtomicU32 = AtomicU32::new(0);
-            if LOG_CNT.fetch_add(1, Ordering::Relaxed) < 12 {
-                log::info!(
-                    "linux_abi: child tid={} futex(uaddr={:#x}, op={:#x}, val={:#x})",
-                    tid,
-                    uaddr as usize,
-                    op,
-                    val
-                );
-            }
-        }
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
@@ -62,7 +50,7 @@ pub mod sys_futex {
                             as usize;
                     time::Tick(ticks)
                 } else {
-                    time::Tick(blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize * 5)
+                    time::Tick(blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize * 300)
                 };
                 match crate::sync::atomic_wait::atomic_wait_u32(unsafe { &*uaddr }, val, tick) {
                     Ok(()) => 0,
@@ -79,6 +67,16 @@ pub mod sys_futex {
                 )
                 .unwrap_or(0);
                 n
+            }
+            // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4) — used by ART ConditionVariable::Broadcast!
+            3 | 4 => {
+                let n1 = crate::sync::atomic_wait::atomic_wake_addr(uaddr as usize, usize::MAX)
+                    .unwrap_or(0);
+                let uaddr2 = ctx.args[4];
+                if uaddr2 != 0 {
+                    let _ = crate::sync::atomic_wait::atomic_wake_addr(uaddr2, usize::MAX);
+                }
+                n1
             }
             _ => LINUX_ENOSYS as usize,
         }
