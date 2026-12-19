@@ -246,3 +246,110 @@ pub mod sys_mprotect {
         0
     }
 }
+
+pub mod sys_mremap {
+    use super::*;
+
+    const MREMAP_FIXED: usize = 0x2;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            old_addr,
+            usize,
+            old_size,
+            usize,
+            new_size,
+            usize,
+            flags,
+            usize,
+            new_addr,
+            usize
+        );
+        if old_size == 0 || new_size == 0 {
+            return LINUX_EINVAL as usize;
+        }
+        let old_addr = untag_user_addr(old_addr);
+        let new_addr = untag_user_addr(new_addr);
+        let copy_len = old_size.min(new_size);
+        let Some(aligned_old) = align_up(old_size) else {
+            return LINUX_ENOMEM as usize;
+        };
+        let Some(aligned_new) = align_up(new_size) else {
+            return LINUX_ENOMEM as usize;
+        };
+
+        #[cfg(paging)]
+        {
+            let thread = scheduler::current_thread();
+            let Some(proc) = thread.process() else {
+                return LINUX_ENOMEM as usize;
+            };
+            let aspace = proc.address_space();
+
+            if (flags & MREMAP_FIXED) != 0 {
+                if new_addr == 0 || new_addr % PAGE_SIZE != 0 {
+                    return LINUX_EINVAL as usize;
+                }
+                let mut kbuf = vec![0u8; copy_len];
+                aspace.read_mapped_bytes(old_addr, &mut kbuf);
+
+                if aspace.is_anonymous_vma(new_addr) {
+                    if aspace.write_anonymous_bytes(new_addr, &kbuf).is_err() {
+                        return LINUX_ENOMEM as usize;
+                    }
+                } else {
+                    let rw_flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+                    if aspace.find_containing(new_addr).is_none() {
+                        if aspace.load_image_range(new_addr, aligned_new, rw_flags).is_err() {
+                            return LINUX_ENOMEM as usize;
+                        }
+                    } else {
+                        let _ = aspace.protect_image(new_addr, aligned_new, rw_flags);
+                    }
+                    if aspace.write_image(new_addr, &kbuf).is_err() {
+                        return LINUX_ENOMEM as usize;
+                    }
+                }
+                aspace.release_image(old_addr, aligned_old);
+                aspace.release_anonymous(old_addr, aligned_old);
+                flush_tlb_and_icache(false);
+                return new_addr;
+            }
+
+            if new_size <= old_size {
+                return old_addr;
+            }
+            let dst = do_mmap(
+                0,
+                new_size,
+                PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | 0x02,
+                -1,
+                0,
+            );
+            if dst < 0 {
+                return dst as usize;
+            }
+            let dst_addr = dst as usize;
+            let mut kbuf = vec![0u8; copy_len];
+            aspace.read_mapped_bytes(old_addr, &mut kbuf);
+            if aspace.is_anonymous_vma(dst_addr) {
+                let _ = aspace.write_anonymous_bytes(dst_addr, &kbuf);
+            } else {
+                let _ = aspace.write_image(dst_addr, &kbuf);
+            }
+            aspace.release_image(old_addr, aligned_old);
+            aspace.release_anonymous(old_addr, aligned_old);
+            flush_tlb_and_icache(false);
+            return dst_addr;
+        }
+        #[cfg(not(paging))]
+        {
+            let _ = (old_addr, new_addr, copy_len, aligned_old, aligned_new, flags);
+            LINUX_ENOMEM as usize
+        }
+    }
+}

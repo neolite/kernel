@@ -100,6 +100,71 @@ impl AddressSpace {
         state.vmas.remove(&start);
     }
 
+    /// Read `len` bytes from any currently mapped user virtual range into `out`
+    /// via the kernel direct map (safe even if pages are RO). Unmapped pages read as 0.
+    pub fn read_mapped_bytes(&self, start: usize, out: &mut [u8]) {
+        let state = self.state.irqsave_lock();
+        let mut copied = 0;
+        while copied < out.len() {
+            let va = start + copied;
+            let page_off = va % PageEntry::PAGE_SIZE;
+            let chunk = (PageEntry::PAGE_SIZE - page_off).min(out.len() - copied);
+            if let Some(pa) = state.mapper.translate(va) {
+                let src = crate::mm::kernel_phys_to_virt(pa).into_raw() as *const u8;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(copied), chunk);
+                }
+            } else {
+                out[copied..copied + chunk].fill(0);
+            }
+            copied += chunk;
+        }
+    }
+
+    /// Write `bytes` into an anonymous VMA range, demand-allocating any unfaulted pages.
+    pub fn write_anonymous_bytes(&self, start: usize, bytes: &[u8]) -> Result<(), error::Error> {
+        let mut state = self.state.irqsave_lock();
+        let page = PageEntry::PAGE_SIZE;
+        let mut written = 0;
+        while written < bytes.len() {
+            let va = start + written;
+            let base = va & !(page - 1);
+            let page_off = va - base;
+            let chunk = (page - page_off).min(bytes.len() - written);
+            let vma = state
+                .vmas
+                .range(..=va)
+                .next_back()
+                .map(|(_, vma)| *vma)
+                .filter(|vma| vma.contains(va) && vma.anonymous)
+                .ok_or(error::code::EINVAL)?;
+            if state.mapper.translate(base).is_none() {
+                state
+                    .anonymous_pages
+                    .try_reserve(1)
+                    .map_err(|_| error::code::ENOMEM)?;
+                unsafe {
+                    state.mapper.map_owned_range(
+                        VirtualAddress::new(base),
+                        page,
+                        attributes(vma.flags()),
+                        FrameInit::Zeroed,
+                        flush_tlb_all_inner_shareable,
+                    )
+                }
+                .map_err(|_| error::code::ENOMEM)?;
+                state.anonymous_pages.push(base);
+            }
+            let pa = state.mapper.translate(va).ok_or(error::code::EINVAL)?;
+            let dst = crate::mm::kernel_phys_to_virt(pa).into_raw() as *mut u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(written), dst, chunk);
+            }
+            written += chunk;
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         self.state.irqsave_lock().resolve_page_fault(fault)
     }

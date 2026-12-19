@@ -32,4 +32,4 @@ pub(super) use sys_basic::{
     sys_setsid, sys_socket, sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
 };
 pub(super) use sys_fs::{sys_faccessat, sys_fstat, sys_newfstatat, sys_openat, sys_pread64};
-pub(super) use sys_mmap::sys_mprotect;
+pub(super) use sys_mmap::{sys_mprotect, sys_mremap};

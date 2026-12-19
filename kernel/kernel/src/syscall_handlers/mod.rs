@@ -1275,6 +1275,7 @@ syscall_table! {
 syscall_table! {
     (Mmap, sys_mmap),
     (Mprotect, sys_mprotect),
+    (Mremap, sys_mremap),
     (Madvise, sys_madvise),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
