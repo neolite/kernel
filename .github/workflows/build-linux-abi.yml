@@ -270,13 +270,173 @@ jobs:
           }
           JSRC
           if ! command -v dx >/dev/null 2>&1; then
-            apt-get update -qq && apt-get install -y -qq default-jdk-headless dalvik-exchange >/dev/null || true
+            apt-get update -qq && apt-get install -y -qq default-jdk-headless dx >/dev/null 2>&1 || true
           fi
           if command -v javac >/dev/null 2>&1 && command -v dx >/dev/null 2>&1; then
             javac --release 8 /tmp/aosp_work/Hello.java -d /tmp/aosp_work
             dx --dex --output=/tmp/aosp_work/hello.dex /tmp/aosp_work/Hello.class
-            printf 'rm /data/hello.dex\nwrite /tmp/aosp_work/hello.dex /data/hello.dex\n' | debugfs -w /tmp/aosp_work/system.img || true
+          else
+            # Fallback: download Google's official d8/r8 jar or build minimal spec-compliant DEX v035 in Python
+            python3 - <<'PYDEX'
+          import struct, hashlib, zlib
+          def uleb128(v):
+              out = bytearray()
+              while True:
+                  b = v & 0x7f
+                  v >>= 7
+                  if v:
+                      out.append(b | 0x80)
+                  else:
+                      out.append(b)
+                      return bytes(out)
+          def mutf8(s):
+              b = s.encode('utf-8')
+              return uleb128(len(s)) + b + b'\x00'
+          # Strings MUST be sorted in UTF-8 lexicographical order per DEX spec!
+          strings = sorted([
+              "=== HELLO FROM ANDROID 13 ART JAVA ON BLUEOS KERNEL! ===",
+              "LHello;",
+              "Ljava/io/PrintStream;",
+              "Ljava/lang/Object;",
+              "Ljava/lang/String;",
+              "Ljava/lang/System;",
+              "V",
+              "VL",
+              "[Ljava/lang/String;",
+              "main",
+              "out",
+              "println",
+          ])
+          sidx = {s: i for i, s in enumerate(strings)}
+          types = sorted([
+              "LHello;",
+              "Ljava/io/PrintStream;",
+              "Ljava/lang/Object;",
+              "Ljava/lang/String;",
+              "Ljava/lang/System;",
+              "V",
+              "[Ljava/lang/String;",
+          ], key=lambda t: sidx[t])
+          tidx = {t: i for i, t in enumerate(types)}
+          # protos sorted by (return_type_idx, params):
+          # 0: (Ljava/lang/String;)V  [shorty="VL"]
+          # 1: ([Ljava/lang/String;)V [shorty="VL"]
+          # fields: 0: System.out : PrintStream
+          # methods:
+          #   0: Hello.main([Ljava/lang/String;)V
+          #   1: PrintStream.println(Ljava/lang/String;)V
+          methods = [
+              (tidx["LHello;"], 1, sidx["main"]),
+              (tidx["Ljava/io/PrintStream;"], 0, sidx["println"]),
+          ]
+          # Layout:
+          # header: 0x70 (112)
+          # string_ids: 12 * 4 = 48 (0x70..0xa0)
+          # type_ids: 7 * 4 = 28 (0xa0..0xbc)
+          # proto_ids: 2 * 12 = 24 (0xbc..0xd4)
+          # field_ids: 1 * 8 = 8 (0xd4..0xdc)
+          # method_ids: 2 * 8 = 16 (0xdc..0xec)
+          # class_defs: 1 * 32 = 32 (0xec..0x10c)
+          data = bytearray()
+          data_base = 0x10c
+          def align4():
+              while (data_base + len(data)) % 4 != 0:
+                  data.append(0)
+          # type_lists for protos
+          align4()
+          tl0_off = data_base + len(data)
+          data += struct.pack("<IH", 1, tidx["Ljava/lang/String;"])
+          align4()
+          tl1_off = data_base + len(data)
+          data += struct.pack("<IH", 1, tidx["[Ljava/lang/String;"])
+          # code_item for Hello.main:
+          # registers=3 (v0, v1, p0=v2), ins=1, outs=2, tries=0, debug=0
+          # insns:
+          #   sget-object v0, field@0       -> 0x0062, 0x0000
+          #   const-string v1, string@0     -> 0x011a, sidx[msg]
+          #   invoke-virtual {v0,v1}, meth@1 -> 0x206e, 0x0001, 0x0010
+          #   return-void                   -> 0x000e
+          align4()
+          code_off = data_base + len(data)
+          insns = struct.pack("<HHHHHHHH",
+              0x0062, 0x0000,
+              0x011a, sidx["=== HELLO FROM ANDROID 13 ART JAVA ON BLUEOS KERNEL! ==="],
+              0x206e, 0x0001, 0x0010,
+              0x000e
+          )
+          data += struct.pack("<HHHHII", 3, 1, 2, 0, 0, len(insns)//2)
+          data += insns
+          # string_data items
+          str_offs = []
+          for s in strings:
+              str_offs.append(data_base + len(data))
+              data += mutf8(s)
+          # class_data_item: 0 static fields, 0 inst fields, 1 direct method (main: public static = 0x9), 0 virtual
+          class_data_off = data_base + len(data)
+          data += uleb128(0) + uleb128(0) + uleb128(1) + uleb128(0)
+          data += uleb128(0) + uleb128(0x0009) + uleb128(code_off)
+          # map_list
+          align4()
+          map_off = data_base + len(data)
+          map_items = [
+              (0x0000, 1, 0),
+              (0x0001, len(strings), 0x70),
+              (0x0002, len(types), 0xa0),
+              (0x0003, 2, 0xbc),
+              (0x0004, 1, 0xd4),
+              (0x0005, 2, 0xdc),
+              (0x0006, 1, 0xec),
+              (0x1001, 2, tl0_off),
+              (0x2001, 1, code_off),
+              (0x2002, len(strings), str_offs[0]),
+              (0x2000, 1, class_data_off),
+              (0x1000, 1, map_off),
+          ]
+          data += struct.pack("<I", len(map_items))
+          for t, sz, off in map_items:
+              data += struct.pack("<HHII", t, 0, sz, off)
+          file_size = data_base + len(data)
+          data_size = len(data)
+          body = bytearray()
+          for off in str_offs:
+              body += struct.pack("<I", off)
+          for t in types:
+              body += struct.pack("<I", sidx[t])
+          # proto_ids
+          body += struct.pack("<III", sidx["VL"], tidx["V"], tl0_off)
+          body += struct.pack("<III", sidx["VL"], tidx["V"], tl1_off)
+          # field_ids
+          body += struct.pack("<HHI", tidx["Ljava/lang/System;"], tidx["Ljava/io/PrintStream;"], sidx["out"])
+          # method_ids
+          for ci, pi, ni in methods:
+              body += struct.pack("<HHI", ci, pi, ni)
+          # class_defs: Hello extends Object, access=PUBLIC(1)
+          body += struct.pack("<IIIIIIII",
+              tidx["LHello;"], 0x1, tidx["Ljava/lang/Object;"], 0, 0xFFFFFFFF, 0, class_data_off, 0
+          )
+          body += data
+          hdr_tail = struct.pack("<IIIIIIIIIIIIIIIIIIII",
+              file_size, 0x70, 0x12345678, 0, 0, map_off,
+              len(strings), 0x70,
+              len(types), 0xa0,
+              2, 0xbc,
+              1, 0xd4,
+              2, 0xdc,
+              1, 0xec,
+              data_size, data_base
+          )
+          rest = hdr_tail + body
+          sha1 = hashlib.sha1(rest).digest()
+          adler = zlib.adler32(sha1 + rest) & 0xffffffff
+          dex = b"dex\n035\x00" + struct.pack("<I", adler) + sha1 + rest
+          with open("/tmp/aosp_work/hello.dex", "wb") as f:
+              f.write(dex)
+          print(f"Generated valid DEX v035 /tmp/aosp_work/hello.dex ({len(dex)} bytes)")
+          PYDEX
           fi
+          ls -la /tmp/aosp_work/hello.dex
+          printf 'rm /data/hello.dex\nwrite /tmp/aosp_work/hello.dex /data/hello.dex\n' | debugfs -w /tmp/aosp_work/system.img || true
+          debugfs -R "stat /data/hello.dex" /tmp/aosp_work/system.img || true
 
           # Build a tiny zero-.bss EL0 launcher that execs dalvikvm64 -XXlib:libart.so -cp /data/hello.dex Hello!
           cat > /tmp/aosp_work/run_art.c <<'RUNARTC'

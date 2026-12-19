@@ -802,6 +802,15 @@ pub(crate) fn clone_thread(
         }
 
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(syscall_mode = "linux_abi")]
+        linux_abi::sys_basic::register_thread_tid(thread::Thread::id(&*child_thread), tid);
+        log::info!(
+            "linux_abi: clone_thread tid={} pc={:#x} sp={:#x} tls={:#x}",
+            tid,
+            parent_ctx.elr,
+            sp,
+            tls
+        );
         if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
             unsafe { core::ptr::write(parent_tidptr as *mut i32, tid) };
         }

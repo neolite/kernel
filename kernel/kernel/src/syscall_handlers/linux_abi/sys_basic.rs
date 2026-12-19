@@ -415,11 +415,22 @@ pub mod sys_rseq {
     }
 }
 
+static THREAD_TIDS: crate::sync::SpinLock<alloc::collections::BTreeMap<usize, i32>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+pub fn register_thread_tid(thread_id: usize, tid: i32) {
+    THREAD_TIDS.irqsave_lock().insert(thread_id, tid);
+}
+
 pub mod sys_gettid {
     use super::*;
 
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
+        let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
+        if let Some(&tid) = THREAD_TIDS.irqsave_lock().get(&th_id) {
+            return tid as usize;
+        }
         current_pid()
     }
 }
