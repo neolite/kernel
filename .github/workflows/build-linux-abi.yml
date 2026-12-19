@@ -78,6 +78,11 @@ jobs:
             apt-get update -qq && apt-get install -y -qq e2fsprogs >/dev/null
           fi
 
+          # Expand system.img by 128M so debugfs can allocate blocks for /apex symlinks
+          truncate -s +128M /tmp/aosp_work/system.img
+          e2fsck -fy /tmp/aosp_work/system.img || true
+          resize2fs /tmp/aosp_work/system.img
+
           # Wire bootstrap Bionic linker64 & libs so Android 13 binaries run without apexd
           debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
           mkdir /sbin
