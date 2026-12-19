@@ -93,6 +93,9 @@ jobs:
           # Wire bootstrap Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
           debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
           mkdir /sbin
+          mkdir /data
+          mkdir /data/dalvik-cache
+          mkdir /data/dalvik-cache/arm64
           rm /sbin/init
           symlink /sbin/init /system/bin/toybox
           mkdir /linkerconfig
@@ -302,7 +305,7 @@ jobs:
           }
           ANIMC
           if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null); then
-            aarch64-linux-gnu-gcc -nostdlib -static -O2 -o /tmp/aosp_work/android_bootanim /tmp/aosp_work/bootanim.c
+            aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -O2 -o /tmp/aosp_work/android_bootanim /tmp/aosp_work/bootanim.c
             printf 'rm /sbin/init\nrm /system/bin/android_bootanim\nwrite /tmp/aosp_work/android_bootanim /system/bin/android_bootanim\nsymlink /sbin/init /system/bin/android_bootanim\n' | debugfs -w /tmp/aosp_work/system.img || true
             rm -f /tmp/blueos-android13.ppm /tmp/blueos-android13-qemu.png
             (sleep 8; printf "screendump /tmp/blueos-android13.ppm\n"; sleep 1; printf "quit\n") | timeout 15 qemu-system-aarch64 \
