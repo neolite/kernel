@@ -85,10 +85,9 @@ jobs:
 
           cat > /tmp/aosp_work/ld.config.txt <<'LDCFG'
           dir.system = /sbin/
-          dir.system = /system/bin/
           [system]
           namespace.default.isolated = false
-          namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64
+          namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64
           LDCFG
 
           # Wire bootstrap Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
@@ -128,17 +127,49 @@ jobs:
           symlink /sbin/init /system/bin/servicemanager
           EOF
 
-          echo "=== Phase 3 + 4: Booting Android 13 (/sbin/init -> /system/bin/servicemanager) + virtio-gpu (/dev/fb0) ==="
-          timeout 20 qemu-system-aarch64 \
+          echo "=== Phase 3 + 4: Booting Android 13 (/sbin/init -> /system/bin/servicemanager) + virtio-gpu (/dev/fb0) + screendump ==="
+          rm -f /tmp/qemu-mon.sock /tmp/blueos-android13.ppm /tmp/blueos-android13-qemu.png
+          (
+            sleep 10
+            if [ -S /tmp/qemu-mon.sock ]; then
+              python3 -c 'import socket,time; s=socket.socket(socket.AF_UNIX); s.connect("/tmp/qemu-mon.sock"); s.sendall(b"screendump /tmp/blueos-android13.ppm\n"); time.sleep(1); s.close()' || true
+            fi
+          ) &
+          timeout 18 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
-            -display none -monitor none -serial stdio \
+            -display none -monitor unix:/tmp/qemu-mon.sock,server,nowait -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \
             -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
             -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
+          wait || true
+          if [ -f /tmp/blueos-android13.ppm ]; then
+            python3 - <<'PYPNG'
+          import struct, zlib
+          with open("/tmp/blueos-android13.ppm", "rb") as f:
+              magic = f.readline().strip()
+              line = f.readline()
+              while line.startswith(b"#"):
+                  line = f.readline()
+              w, h = map(int, line.split())
+              maxval = int(f.readline().strip())
+              rgb = f.read()
+          raw = b"".join(b"\x00" + rgb[y*w*3:(y+1)*w*3] for y in range(h))
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+          with open("/tmp/blueos-android13-qemu.png", "wb") as out:
+              out.write(png)
+          print(f"Saved /tmp/blueos-android13-qemu.png ({w}x{h}, {len(png)} bytes)")
+          PYPNG
+          fi
+
+          echo "=== Inspecting /system/apex/com.android.art ==="
+          debugfs -R "ls /system/apex/com.android.art" /tmp/aosp_work/system.img 2>&1 || true
+          debugfs -R "ls /system/apex/com.android.art/lib64" /tmp/aosp_work/system.img 2>&1 | head -n 15 || true
 
           # Switch /sbin/init to Android 13 app_process64 (ART / Zygote launcher!)
           debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
@@ -183,4 +214,5 @@ jobs:
           path: |
             out/qemu_virt64_aarch64.release.linux_abi/bin/linux_app
             out/qemu_virt64_aarch64.release.linux_abi/bin/linux_app.bin
-          if-no-files-found: error
+            /tmp/blueos-android13-qemu.png
+          if-no-files-found: warn

@@ -737,6 +737,87 @@ pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
     }
 }
 
+/// Spawn a new EL0 thread sharing the current process's AddressSpace (`CLONE_VM`).
+pub(crate) fn clone_thread(
+    flags: usize,
+    child_stack: usize,
+    parent_tidptr: usize,
+    tls: usize,
+    child_tidptr: usize,
+) -> core::ffi::c_long {
+    use core::ffi::c_long;
+    const CLONE_SETTLS: usize = 0x0008_0000;
+    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+
+    #[cfg(not(all(user_mode, enable_vfs)))]
+    {
+        let _ = (flags, child_stack, parent_tidptr, tls, child_tidptr);
+        -(libc::ENOSYS as c_long)
+    }
+    #[cfg(all(user_mode, enable_vfs))]
+    {
+        use crate::arch::Context as ArchContext;
+        use core::sync::atomic::{AtomicI32, Ordering};
+        static NEXT_TID: AtomicI32 = AtomicI32::new(100);
+
+        let Some(parent) = crate::process::current_process() else {
+            return -(libc::EPERM as c_long);
+        };
+        let current = scheduler::current_thread_ref();
+        if current.kind() != thread::ThreadKind::User {
+            return -(libc::EPERM as c_long);
+        }
+
+        let parent_ctx: &ArchContext = unsafe { &*(current.saved_sp() as *const ArchContext) };
+        let mut child_ctx: ArchContext = unsafe { core::ptr::read(parent_ctx) };
+        child_ctx.x0 = 0;
+        let sp = if child_stack != 0 {
+            child_ctx.sp_el0 = child_stack;
+            child_stack
+        } else {
+            parent_ctx.sp_el0
+        };
+        #[cfg(target_arch = "aarch64")]
+        if (flags & CLONE_SETTLS) != 0 {
+            child_ctx.tpidr_el0 = tls;
+        }
+
+        let child_thread = Builder::new(Entry::User {
+            pc: parent_ctx.elr,
+            sp,
+        })
+        .build();
+
+        {
+            let mut w = child_thread.lock();
+            let dst = w.saved_sp() as *mut ArchContext;
+            unsafe { core::ptr::write(dst, child_ctx) };
+        }
+
+        if !parent.add_thread(child_thread.clone()) {
+            let mut t = child_thread.clone();
+            thread::GlobalQueueVisitor::remove(&mut t);
+            return -(libc::EAGAIN as c_long);
+        }
+
+        let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+        if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+            unsafe { core::ptr::write(parent_tidptr as *mut i32, tid) };
+        }
+        if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+            unsafe { core::ptr::write(child_tidptr as *mut i32, tid) };
+        }
+
+        debug_assert_eq!(
+            scheduler::queue_ready_thread(thread::IDLE, child_thread),
+            Ok(())
+        );
+
+        tid as c_long
+    }
+}
+
 /// `execve` implementation: replace the current process's image.
 fn execve_impl(
     path: *const c_char,

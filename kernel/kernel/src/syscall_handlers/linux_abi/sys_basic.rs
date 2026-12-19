@@ -134,9 +134,33 @@ pub mod sys_exit {
 pub mod sys_clone {
     use super::*;
 
+    const CLONE_VM: usize = 0x0000_0100;
+
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _flags, usize, child_stack, usize);
+        map_args!(
+            ctx.args,
+            0,
+            flags,
+            usize,
+            child_stack,
+            usize,
+            parent_tidptr,
+            usize,
+            tls,
+            usize,
+            child_tidptr,
+            usize
+        );
+        if (flags & CLONE_VM) != 0 {
+            return crate::syscall_handlers::clone_thread(
+                flags,
+                child_stack,
+                parent_tidptr,
+                tls,
+                child_tidptr,
+            ) as usize;
+        }
         let ret = fork_with_stack(child_stack);
         if ret > 1 {
             (ret - 1) as usize
