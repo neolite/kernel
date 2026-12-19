@@ -37,8 +37,8 @@ const BC_ACQUIRE_DONE: u32 = 0x4010_6309;
 const BC_REGISTER_LOOPER: u32 = 0x0000_630b;
 const BC_ENTER_LOOPER: u32 = 0x0000_630c;
 const BC_EXIT_LOOPER: u32 = 0x0000_630d;
-const BC_REQUEST_DEATH_NOTIFICATION: u32 = 0x4010_630e;
-const BC_CLEAR_DEATH_NOTIFICATION: u32 = 0x4010_630f;
+const BC_REQUEST_DEATH_NOTIFICATION: u32 = 0x400c_630e;
+const BC_CLEAR_DEATH_NOTIFICATION: u32 = 0x400c_630f;
 const BC_DEAD_BINDER_DONE: u32 = 0x4008_6310;
 const BC_TRANSACTION_SG: u32 = 0x4048_6311;
 const BC_REPLY_SG: u32 = 0x4048_6312;
@@ -89,11 +89,92 @@ struct SgBuffer {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct BinderNode {
+    id: u64,
+    owner_pid: u32,
+    ptr: u64,
+    cookie: u64,
+}
+
+struct ProcRefs {
+    handle_to_node: BTreeMap<u32, u64>,
+    node_to_handle: BTreeMap<u64, u32>,
+    next_handle: u32,
+}
+
+impl ProcRefs {
+    fn new() -> Self {
+        Self {
+            handle_to_node: BTreeMap::new(),
+            node_to_handle: BTreeMap::new(),
+            next_handle: 1, // handle 0 is reserved for context_mgr
+        }
+    }
+}
+
+struct BinderObjectTable {
+    next_node_id: u64,
+    nodes: BTreeMap<u64, BinderNode>,
+    owner_ptr_to_node: BTreeMap<(u32, u64), u64>,
+    proc_refs: BTreeMap<u32, ProcRefs>,
+}
+
+impl BinderObjectTable {
+    fn new() -> Self {
+        Self {
+            next_node_id: 1,
+            nodes: BTreeMap::new(),
+            owner_ptr_to_node: BTreeMap::new(),
+            proc_refs: BTreeMap::new(),
+        }
+    }
+
+    fn get_or_create_node(&mut self, owner_pid: u32, ptr: u64, cookie: u64) -> u64 {
+        if let Some(&id) = self.owner_ptr_to_node.get(&(owner_pid, ptr)) {
+            return id;
+        }
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        self.nodes.insert(
+            id,
+            BinderNode {
+                id,
+                owner_pid,
+                ptr,
+                cookie,
+            },
+        );
+        self.owner_ptr_to_node.insert((owner_pid, ptr), id);
+        id
+    }
+
+    fn get_or_create_handle(&mut self, target_pid: u32, node_id: u64) -> u32 {
+        let refs = self.proc_refs.entry(target_pid).or_insert_with(ProcRefs::new);
+        if let Some(&h) = refs.node_to_handle.get(&node_id) {
+            return h;
+        }
+        let h = refs.next_handle;
+        refs.next_handle += 1;
+        refs.handle_to_node.insert(h, node_id);
+        refs.node_to_handle.insert(node_id, h);
+        h
+    }
+
+    fn resolve_handle(&self, sender_pid: u32, handle: u32) -> Option<BinderNode> {
+        let node_id = *self.proc_refs.get(&sender_pid)?.handle_to_node.get(&handle)?;
+        self.nodes.get(&node_id).copied()
+    }
+}
+
 struct QueuedBinderMsg {
     is_reply: bool,
+    target_ptr: u64,
+    target_cookie: u64,
     code: u32,
     flags: u32,
     sender_pid: i32,
+    caller_tid: Option<u64>,
     payload: Vec<u8>,
     offsets: Vec<u8>,
     sg_buffers: Vec<SgBuffer>,
@@ -167,6 +248,10 @@ fn current_binder_pid() -> u32 {
     }
 }
 
+fn current_binder_tid() -> u64 {
+    crate::scheduler::current_thread_id() as u64
+}
+
 #[repr(C)]
 struct BinderWriteRead {
     write_size: u64,
@@ -182,7 +267,9 @@ pub struct BinderDevice {
     minor: usize,
     context_mgr_pid: AtomicU32,
     queues: SpinLock<BTreeMap<u32, VecDeque<QueuedBinderMsg>>>,
-    last_caller_pid: AtomicU32,
+    reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
+    reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
+    objects: SpinLock<BinderObjectTable>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
 
@@ -194,7 +281,9 @@ impl BinderDevice {
                 minor,
                 context_mgr_pid: AtomicU32::new(0),
                 queues: SpinLock::new(BTreeMap::new()),
-                last_caller_pid: AtomicU32::new(0),
+                reply_queues: SpinLock::new(BTreeMap::new()),
+                reply_stacks: SpinLock::new(BTreeMap::new()),
+                objects: SpinLock::new(BinderObjectTable::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
             BINDER_DEVICES.irqsave_lock().insert(name, dev.clone());
@@ -244,22 +333,67 @@ impl BinderDevice {
             data_addr + data_aligned
         };
 
-        // Translate BINDER_TYPE_BINDER -> BINDER_TYPE_HANDLE so receivers get a valid handle
-        // instead of dereferencing the sender's raw BBinder* pointer across address spaces.
+        // Translate BINDER_TYPE_BINDER <-> BINDER_TYPE_HANDLE via per-domain BinderObjectTable
+        // so every HAL object gets a unique handle per process and preserves original (ptr, cookie).
         let num_objs = offsets.len() / 8;
-        for i in 0..num_objs {
-            let obj_off = u64::from_le_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
-            if obj_off + 24 <= data.len() {
-                let hdr = u32::from_le_bytes(data[obj_off..obj_off + 4].try_into().unwrap());
-                if hdr == BINDER_TYPE_BINDER || hdr == BINDER_TYPE_WEAK_BINDER {
-                    let new_hdr = if hdr == BINDER_TYPE_BINDER {
-                        BINDER_TYPE_HANDLE
-                    } else {
-                        BINDER_TYPE_WEAK_HANDLE
-                    };
-                    data[obj_off..obj_off + 4].copy_from_slice(&new_hdr.to_le_bytes());
-                    data[obj_off + 8..obj_off + 12].copy_from_slice(&sender_pid.to_le_bytes());
-                    data[obj_off + 12..obj_off + 24].fill(0);
+        if num_objs > 0 {
+            let mut objs = self.objects.irqsave_lock();
+            for i in 0..num_objs {
+                let obj_off =
+                    u64::from_le_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+                if obj_off + 24 <= data.len() {
+                    let hdr = u32::from_le_bytes(data[obj_off..obj_off + 4].try_into().unwrap());
+                    match hdr {
+                        BINDER_TYPE_BINDER | BINDER_TYPE_WEAK_BINDER => {
+                            let ptr = u64::from_le_bytes(
+                                data[obj_off + 8..obj_off + 16].try_into().unwrap(),
+                            );
+                            let cookie = u64::from_le_bytes(
+                                data[obj_off + 16..obj_off + 24].try_into().unwrap(),
+                            );
+                            if sender_pid != pid {
+                                let node_id = objs.get_or_create_node(sender_pid, ptr, cookie);
+                                let handle = objs.get_or_create_handle(pid, node_id);
+                                let new_hdr = if hdr == BINDER_TYPE_BINDER {
+                                    BINDER_TYPE_HANDLE
+                                } else {
+                                    BINDER_TYPE_WEAK_HANDLE
+                                };
+                                data[obj_off..obj_off + 4].copy_from_slice(&new_hdr.to_le_bytes());
+                                data[obj_off + 8..obj_off + 12]
+                                    .copy_from_slice(&handle.to_le_bytes());
+                                data[obj_off + 12..obj_off + 24].fill(0);
+                            }
+                        }
+                        BINDER_TYPE_HANDLE | BINDER_TYPE_WEAK_HANDLE => {
+                            let handle = u32::from_le_bytes(
+                                data[obj_off + 8..obj_off + 12].try_into().unwrap(),
+                            );
+                            if handle != 0 {
+                                if let Some(node) = objs.resolve_handle(sender_pid, handle) {
+                                    if node.owner_pid == pid {
+                                        let new_hdr = if hdr == BINDER_TYPE_HANDLE {
+                                            BINDER_TYPE_BINDER
+                                        } else {
+                                            BINDER_TYPE_WEAK_BINDER
+                                        };
+                                        data[obj_off..obj_off + 4]
+                                            .copy_from_slice(&new_hdr.to_le_bytes());
+                                        data[obj_off + 8..obj_off + 16]
+                                            .copy_from_slice(&node.ptr.to_le_bytes());
+                                        data[obj_off + 16..obj_off + 24]
+                                            .copy_from_slice(&node.cookie.to_le_bytes());
+                                    } else {
+                                        let new_handle = objs.get_or_create_handle(pid, node.id);
+                                        data[obj_off + 8..obj_off + 12]
+                                            .copy_from_slice(&new_handle.to_le_bytes());
+                                        data[obj_off + 12..obj_off + 24].fill(0);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -365,6 +499,7 @@ impl Device for BinderDevice {
                 if arg != 0 {
                     let bwr = unsafe { &mut *(arg as *mut BinderWriteRead) };
                     let pid = current_binder_pid();
+                    let tid = current_binder_tid();
                     let mut send_complete = false;
                     let mut waiting_reply = false;
 
@@ -455,43 +590,90 @@ impl Device for BinderDevice {
                                         }
                                     }
                                     let is_reply = cmd == BC_REPLY || cmd == BC_REPLY_SG;
-                                    let target_pid = if is_reply {
-                                        self.last_caller_pid.load(Ordering::SeqCst)
+                                    if is_reply {
+                                        let caller = self
+                                            .reply_stacks
+                                            .irqsave_lock()
+                                            .get_mut(&tid)
+                                            .and_then(|s| s.pop());
+                                        if let Some((caller_pid, caller_tid)) = caller {
+                                            log::info!(
+                                                "binder({}): BC_REPLY pid={} -> pid={} tid={} code={} len={} off={} sg={}",
+                                                self.name,
+                                                pid,
+                                                caller_pid,
+                                                caller_tid,
+                                                tr.code,
+                                                dlen,
+                                                olen,
+                                                sg_buffers.len()
+                                            );
+                                            let mut rqs = self.reply_queues.irqsave_lock();
+                                            rqs.entry(caller_tid).or_default().push_back(
+                                                QueuedBinderMsg {
+                                                    is_reply: true,
+                                                    target_ptr: 0,
+                                                    target_cookie: 0,
+                                                    code: tr.code,
+                                                    flags: tr.flags,
+                                                    sender_pid: pid as i32,
+                                                    caller_tid: None,
+                                                    payload,
+                                                    offsets,
+                                                    sg_buffers,
+                                                },
+                                            );
+                                        }
                                     } else {
-                                        self.last_caller_pid.store(pid, Ordering::SeqCst);
-                                        if (tr.flags & 0x01) == 0 {
+                                        let is_oneway = (tr.flags & 0x01) != 0;
+                                        if !is_oneway {
                                             waiting_reply = true;
                                         }
-                                        if tr.target_handle == 0 {
-                                            self.context_mgr_pid.load(Ordering::SeqCst)
-                                        } else {
-                                            tr.target_handle as u32
-                                        }
-                                    };
-                                    log::info!(
-                                        "binder({}): {} pid={} -> pid={} code={} len={} off={} sg={}",
-                                        self.name,
-                                        if is_reply { "BC_REPLY" } else { "BC_TRANSACTION" },
-                                        pid,
-                                        target_pid,
-                                        tr.code,
-                                        dlen,
-                                        olen,
-                                        sg_buffers.len()
-                                    );
-                                    if target_pid != 0 {
-                                        let mut qs = self.queues.irqsave_lock();
-                                        qs.entry(target_pid).or_default().push_back(
-                                            QueuedBinderMsg {
-                                                is_reply,
-                                                code: tr.code,
-                                                flags: tr.flags,
-                                                sender_pid: pid as i32,
-                                                payload,
-                                                offsets,
-                                                sg_buffers,
-                                            },
+                                        let (target_pid, target_ptr, target_cookie) =
+                                            if tr.target_handle == 0 {
+                                                (self.context_mgr_pid.load(Ordering::SeqCst), 0, 0)
+                                            } else if let Some(node) = self
+                                                .objects
+                                                .irqsave_lock()
+                                                .resolve_handle(pid, tr.target_handle as u32)
+                                            {
+                                                (node.owner_pid, node.ptr, node.cookie)
+                                            } else {
+                                                (0, 0, 0)
+                                            };
+                                        log::info!(
+                                            "binder({}): BC_TRANSACTION pid={} -> pid={} h={} ptr={:#x} code={} len={} off={} sg={}",
+                                            self.name,
+                                            pid,
+                                            target_pid,
+                                            tr.target_handle,
+                                            target_ptr,
+                                            tr.code,
+                                            dlen,
+                                            olen,
+                                            sg_buffers.len()
                                         );
+                                        if target_pid != 0 {
+                                            let mut qs = self.queues.irqsave_lock();
+                                            qs.entry(target_pid).or_default().push_back(
+                                                QueuedBinderMsg {
+                                                    is_reply: false,
+                                                    target_ptr,
+                                                    target_cookie,
+                                                    code: tr.code,
+                                                    flags: tr.flags,
+                                                    sender_pid: pid as i32,
+                                                    caller_tid: if is_oneway {
+                                                        None
+                                                    } else {
+                                                        Some(tid)
+                                                    },
+                                                    payload,
+                                                    offsets,
+                                                    sg_buffers,
+                                                },
+                                            );
+                                        }
                                     }
                                     send_complete = true;
                                 } else {
@@ -502,10 +684,10 @@ impl Device for BinderDevice {
                             BC_INCREFS | BC_ACQUIRE | BC_RELEASE | BC_DECREFS => {
                                 off = (off + 4).min(wsize)
                             }
-                            BC_INCREFS_DONE
-                            | BC_ACQUIRE_DONE
-                            | BC_REQUEST_DEATH_NOTIFICATION
-                            | BC_CLEAR_DEATH_NOTIFICATION => off = (off + 16).min(wsize),
+                            BC_INCREFS_DONE | BC_ACQUIRE_DONE => off = (off + 16).min(wsize),
+                            BC_REQUEST_DEATH_NOTIFICATION | BC_CLEAR_DEATH_NOTIFICATION => {
+                                off = (off + 12).min(wsize)
+                            }
                             BC_REGISTER_LOOPER | BC_ENTER_LOOPER | BC_EXIT_LOOPER => {}
                             _ => {
                                 log::warn!("binder({}): unknown BC cmd {:#x}", self.name, cmd);
@@ -528,18 +710,29 @@ impl Device for BinderDevice {
                         }
                         rcons += 4;
                     }
-                    let mut next_msg = {
-                        let mut qs = self.queues.irqsave_lock();
-                        qs.get_mut(&pid).and_then(|q| q.pop_front())
+                    let pop_next = || -> Option<QueuedBinderMsg> {
+                        if let Some(m) = self
+                            .reply_queues
+                            .irqsave_lock()
+                            .get_mut(&tid)
+                            .and_then(|q| q.pop_front())
+                        {
+                            return Some(m);
+                        }
+                        if waiting_reply {
+                            return None;
+                        }
+                        self.queues
+                            .irqsave_lock()
+                            .get_mut(&pid)
+                            .and_then(|q| q.pop_front())
                     };
+                    let mut next_msg = pop_next();
                     // If expecting a reply or reading with an empty queue, wait briefly for peer.
                     if next_msg.is_none() && rsize > 0 && (waiting_reply || rcons == 0) {
-                        for _ in 0..25 {
+                        for _ in 0..50 {
                             crate::scheduler::suspend_me_for::<()>(crate::time::Tick(2), None);
-                            next_msg = {
-                                let mut qs = self.queues.irqsave_lock();
-                                qs.get_mut(&pid).and_then(|q| q.pop_front())
-                            };
+                            next_msg = pop_next();
                             if next_msg.is_some() {
                                 break;
                             }
@@ -548,6 +741,15 @@ impl Device for BinderDevice {
                     if let Some(msg) = next_msg {
                         let sz = core::mem::size_of::<BinderTransactionData>();
                         if rcons + 4 + sz <= rsize && bwr.read_buffer != 0 {
+                            if !msg.is_reply {
+                                if let Some(ctid) = msg.caller_tid {
+                                    self.reply_stacks
+                                        .irqsave_lock()
+                                        .entry(tid)
+                                        .or_default()
+                                        .push((msg.sender_pid as u32, ctid));
+                                }
+                            }
                             let payload_len = msg.payload.len() as u64;
                             let offsets_len = msg.offsets.len() as u64;
                             let (data_buf, off_buf) = self.alloc_and_write_rx(
@@ -559,8 +761,8 @@ impl Device for BinderDevice {
                             );
                             let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
                             let tr = BinderTransactionData {
-                                target_handle: 0,
-                                cookie: 0,
+                                target_handle: msg.target_ptr,
+                                cookie: msg.target_cookie,
                                 code: msg.code,
                                 flags: msg.flags,
                                 sender_pid: msg.sender_pid,
