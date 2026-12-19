@@ -68,10 +68,12 @@ pub fn init_user_app() {
     #[cfg(enable_vfs)]
     for &init_name in ROOTFS_INIT_EXEC_PATHS {
         use crate::{mm::VfsElfReader, vfs::path::open_path};
+        log::info!("init_user_app: trying {}", init_name);
         let file = match open_path(init_name, libc::O_RDONLY, 0) {
             Ok(file) => file,
             Err(_) => continue,
         };
+        log::info!("init_user_app: opened {}, loading ELF...", init_name);
         if spawn_user_elf(
             &proc,
             &aspace,
