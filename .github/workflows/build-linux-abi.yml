@@ -96,29 +96,32 @@ jobs:
           dir.art = /system/apex/com.android.art/bin
           dir.art2 = /apex/com.android.art/bin
           dir.sysbin = /system/bin
+          dir.vendor = /vendor/bin
           LDCFG
-          ALL_PATHS="/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/apex/com.android.i18n/lib64:/system/apex/com.android.conscrypt/lib64:/apex/com.android.conscrypt/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64"
-          for sec in system art art2 sysbin; do
+          ALL_PATHS="/system/lib64:/system/lib64/bootstrap:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/apex/com.android.i18n/lib64:/system/apex/com.android.conscrypt/lib64:/apex/com.android.conscrypt/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64"
+          for sec in system art art2 sysbin vendor; do
             cat >> /tmp/aosp_work/ld.config.txt <<SECEOF
           [$sec]
-          additional.namespaces = system,com_android_art,com_android_i18n,com_android_conscrypt,com_android_runtime
+          additional.namespaces = system,sphal,vndk,com_android_art,com_android_i18n,com_android_conscrypt,com_android_runtime
           namespace.default.isolated = true
           namespace.default.visible = true
           namespace.default.search.paths = $ALL_PATHS
-          namespace.default.permitted.paths = /system:/apex:/data:/sbin
-          namespace.default.links = system,com_android_art,com_android_i18n,com_android_conscrypt,com_android_runtime
+          namespace.default.permitted.paths = /system:/apex:/data:/sbin:/vendor
+          namespace.default.links = system,sphal,vndk,com_android_art,com_android_i18n,com_android_conscrypt,com_android_runtime
           namespace.default.link.system.allow_all_shared_libs = true
+          namespace.default.link.sphal.allow_all_shared_libs = true
+          namespace.default.link.vndk.allow_all_shared_libs = true
           namespace.default.link.com_android_art.allow_all_shared_libs = true
           namespace.default.link.com_android_i18n.allow_all_shared_libs = true
           namespace.default.link.com_android_conscrypt.allow_all_shared_libs = true
           namespace.default.link.com_android_runtime.allow_all_shared_libs = true
           SECEOF
-            for ns in system com_android_art com_android_i18n com_android_conscrypt com_android_runtime; do
+            for ns in system sphal vndk com_android_art com_android_i18n com_android_conscrypt com_android_runtime; do
               cat >> /tmp/aosp_work/ld.config.txt <<NSEOF
           namespace.$ns.isolated = true
           namespace.$ns.visible = true
           namespace.$ns.search.paths = $ALL_PATHS
-          namespace.$ns.permitted.paths = /system:/apex:/data:/sbin
+          namespace.$ns.permitted.paths = /system:/apex:/data:/sbin:/vendor
           namespace.$ns.links = default
           namespace.$ns.link.default.allow_all_shared_libs = true
           NSEOF
@@ -220,7 +223,7 @@ jobs:
           wait || true
           if [ -f /tmp/blueos-android13.ppm ]; then
             python3 - <<'PYPNG'
-          import struct, zlib
+          import os, struct, zlib
           with open("/tmp/blueos-android13.ppm", "rb") as f:
               magic = f.readline().strip()
               line = f.readline()
@@ -263,7 +266,7 @@ jobs:
 
           # Quick Win: Generate a spec-compliant DEX v035 /data/hello.dex and execute it in Android 13 dalvikvm64!
           python3 - <<'PYDEX'
-          import struct, hashlib, zlib
+          import os, struct, hashlib, zlib
           def uleb128(v):
               out = bytearray()
               while True:
@@ -451,9 +454,75 @@ jobs:
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
 
-          echo "=== Stage 5: Booting Multi-Process Android 13 Graphics Stack (servicemanager + hwservicemanager + surfaceflinger) ==="
+          echo "=== Stage 5: Booting Multi-Process Android 13 Graphics Stack (servicemanager + hwservicemanager + surfaceflinger + vendor EGL/HAL) ==="
+          echo "--- Downloading Waydroid ARM64 vendor.img (EGL/SwiftShader/Mesa + HWC + Gralloc) ---"
+          VENDOR_URL="https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-20.0-20261022-MAINLINE-waydroid_arm64-vendor.zip/download"
+          curl -fSL "$VENDOR_URL" -o /tmp/aosp_work/vendor.zip
+          unzip -q -o /tmp/aosp_work/vendor.zip vendor.img -d /tmp/aosp_work/
+          rm -f /tmp/aosp_work/vendor.zip
+          mkdir -p /tmp/aosp_work/vendor_fs
+          debugfs -R "rdump / /tmp/aosp_work/vendor_fs" /tmp/aosp_work/vendor.img >/dev/null 2>&1 || true
+          echo "Vendor EGL libs:" && ls -la /tmp/aosp_work/vendor_fs/lib64/egl/ 2>/dev/null || true
+          echo "Vendor HW libs:" && ls -la /tmp/aosp_work/vendor_fs/lib64/hw/ 2>/dev/null || true
+          echo "Vendor HW bins:" && ls -la /tmp/aosp_work/vendor_fs/bin/hw/ 2>/dev/null || true
+          # Expand system.img by 256MB and inject /vendor graphics + HAL + VINTF files
+          truncate -s +256M /tmp/aosp_work/system.img
+          e2fsck -f -y /tmp/aosp_work/system.img >/dev/null 2>&1 || true
+          resize2fs /tmp/aosp_work/system.img >/dev/null 2>&1 || true
+          python3 - <<'VENDPY'
+          import os, subprocess
+
+          src_root = "/tmp/aosp_work/vendor_fs"
+          cmds = ["mkdir /vendor"]
+          keep_prefixes = ("lib64", "bin/hw", "etc/vintf", "etc/task_profiles.json", "manifest.xml", "build.prop")
+          seen_dirs = {"/vendor"}
+          count = 0
+          for root, dirs, files in os.walk(src_root):
+              rel_dir = os.path.relpath(root, src_root)
+              if rel_dir != "." and not any(rel_dir == p or rel_dir.startswith(p + "/") for p in keep_prefixes):
+                  continue
+              if rel_dir != ".":
+                  parts = rel_dir.split("/")
+                  cur = "/vendor"
+                  for p in parts:
+                      cur = cur + "/" + p
+                      if cur not in seen_dirs:
+                          cmds.append(f"mkdir {cur}")
+                          seen_dirs.add(cur)
+              for fn in files:
+                  rel_file = fn if rel_dir == "." else rel_dir + "/" + fn
+                  if not any(rel_file == p or rel_file.startswith(p + "/") for p in keep_prefixes):
+                      continue
+                  full = os.path.join(root, fn)
+                  dst = "/vendor/" + rel_file
+                  if os.path.islink(full):
+                      target = os.readlink(full)
+                      cmds.append(f"rm {dst}")
+                      cmds.append(f"symlink {dst} {target}")
+                  elif os.path.isfile(full):
+                      cmds.append(f"rm {dst}")
+                      cmds.append(f"write {full} {dst}")
+                  count += 1
+          cmd_file = "/tmp/aosp_work/vendor_debugfs.txt"
+          with open(cmd_file, "w") as f:
+              f.write("\n".join(cmds) + "\n")
+          subprocess.run(["debugfs", "-w", "-f", cmd_file, "/tmp/aosp_work/system.img"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          print(f"Injected {count} vendor files into /vendor inside system.img")
+          VENDPY
+          EGL_DRV="swiftshader"
+          if ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_swiftshader.so >/dev/null 2>&1; then
+            EGL_DRV="swiftshader"
+          elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_mesa.so >/dev/null 2>&1; then
+            EGL_DRV="mesa"
+          elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_angle.so >/dev/null 2>&1; then
+            EGL_DRV="angle"
+          elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_*.so >/dev/null 2>&1; then
+            EGL_DRV=$(basename $(ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_*.so | head -n1) | sed 's/^libEGL_//;s/\.so$//')
+          fi
+          echo "Selected ro.hardware.egl=$EGL_DRV"
+          export EGL_DRV
           python3 - <<'PROPPY'
-          import struct
+          import os, struct
 
           PA_SIZE = 128 * 1024
           HEADER_SIZE = 128
@@ -537,7 +606,8 @@ jobs:
               "ro.surface_flinger.protected_contents": "false",
               "ro.surface_flinger.has_wide_color_display": "false",
               "ro.surface_flinger.has_HDR_display": "false",
-              "ro.hardware.egl": "swiftshader",
+              "ro.hardware.egl": os.environ.get("EGL_DRV", "swiftshader"),
+              "service.sf.prime_shader_cache": "0",
               "ro.hardware.gralloc": "default",
               "ro.hardware.hwcomposer": "drm",
               "ro.build.version.sdk": "33",
@@ -730,7 +800,7 @@ jobs:
             cat /tmp/bootanim-serial.log || true
             if [ -f /tmp/blueos-android13.ppm ]; then
               python3 -c '
-          import struct, zlib
+          import os, struct, zlib
           with open("/tmp/blueos-android13.ppm", "rb") as f:
               f.readline()
               line = f.readline()
