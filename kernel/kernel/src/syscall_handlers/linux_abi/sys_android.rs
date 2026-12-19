@@ -302,3 +302,115 @@ pub mod sys_fstatfs {
         0
     }
 }
+
+pub mod sys_clock_gettime {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, clk_id, i32, tp, *mut LinuxTimespec);
+        if tp.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let micros = time::Tick::now().as_micros() as u64;
+        let secs = (micros / 1_000_000) as i64;
+        let nsecs = ((micros % 1_000_000) * 1_000) as i64;
+        // Linux CLOCK_REALTIME(0)/REALTIME_COARSE(5): add epoch offset (2026-01-01)
+        let tv_sec = match clk_id {
+            0 | 5 => 1_767_225_600i64 + secs,
+            1 | 2 | 3 | 4 | 6 | 7 => secs,
+            _ => return LINUX_EINVAL as usize,
+        };
+        unsafe {
+            core::ptr::write(
+                tp,
+                LinuxTimespec {
+                    tv_sec,
+                    tv_nsec: nsecs,
+                },
+            );
+        }
+        0
+    }
+}
+
+pub mod sys_rt_tgsigqueueinfo {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, tgid, i32, tid, i32, sig, i32);
+        log::info!(
+            "linux_abi: rt_tgsigqueueinfo(tgid={}, tid={}, sig={})",
+            tgid,
+            tid,
+            sig
+        );
+        0
+    }
+}
+
+pub mod sys_epoll_create1 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        let path = b"/dev/null\0";
+        let fd = crate::syscall_handlers::vfs_syscalls::open(
+            path.as_ptr() as *const c_char,
+            libc::O_RDWR,
+            0,
+        );
+        if fd < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        fd as usize
+    }
+}
+
+pub mod sys_epoll_ctl {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0
+    }
+}
+
+pub mod sys_epoll_pwait {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _epfd, i32, _events, *mut u8, _maxevents, i32, timeout_ms, i32);
+        let sleep_ms = if timeout_ms < 0 {
+            100u64
+        } else {
+            (timeout_ms as u64).min(1000)
+        };
+        if sleep_ms > 0 {
+            let ticks = ((sleep_ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000)
+                .max(1) as usize;
+            scheduler::suspend_me_for::<()>(time::Tick(ticks), None);
+        }
+        0
+    }
+}
+
+pub mod sys_eventfd2 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        let path = b"/dev/null\0";
+        let fd = crate::syscall_handlers::vfs_syscalls::open(
+            path.as_ptr() as *const c_char,
+            libc::O_RDWR,
+            0,
+        );
+        if fd < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        fd as usize
+    }
+}

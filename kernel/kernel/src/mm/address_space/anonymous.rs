@@ -47,6 +47,59 @@ impl AddressSpace {
         Ok(vma)
     }
 
+    pub fn is_anonymous_vma(&self, addr: usize) -> bool {
+        let state = self.state.irqsave_lock();
+        state
+            .vmas
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(_, vma)| vma.contains(addr) && vma.anonymous)
+    }
+
+    pub fn zero_anonymous_range(&self, start: usize, len: usize) {
+        let end = start.saturating_add(len);
+        let state = self.state.irqsave_lock();
+        for &page_va in &state.anonymous_pages {
+            if page_va >= start && page_va < end {
+                if let Some(pa) = state.mapper.translate(page_va) {
+                    let kva = crate::mm::kernel_phys_to_virt(pa);
+                    unsafe {
+                        core::ptr::write_bytes(kva.into_raw() as *mut u8, 0, PageEntry::PAGE_SIZE);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn release_anonymous(&self, start: usize, len: usize) {
+        let end = start.saturating_add(len);
+        let mut state = self.state.irqsave_lock();
+        if !state
+            .vmas
+            .get(&start)
+            .is_some_and(|vma| vma.anonymous && vma.len() == len)
+        {
+            return;
+        }
+        let mut i = 0;
+        while i < state.anonymous_pages.len() {
+            let page_va = state.anonymous_pages[i];
+            if page_va >= start && page_va < end {
+                unsafe {
+                    state.mapper.release_owned_range(
+                        VirtualAddress::new(page_va),
+                        PageEntry::PAGE_SIZE,
+                        flush_tlb_all_inner_shareable,
+                    );
+                }
+                state.anonymous_pages.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        state.vmas.remove(&start);
+    }
+
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         self.state.irqsave_lock().resolve_page_fault(fault)
     }
@@ -61,10 +114,15 @@ fn attributes(flags: MemFlags) -> MemAttribute {
 
 impl<F: FrameAllocator> AddressSpaceState<F> {
     fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
-        let addr = fault
+        let raw_addr = fault
             .fault_address
             .ok_or(UserFaultError::Unsupported)?
             .into_raw();
+        let addr = if (raw_addr & (1usize << 55)) == 0 {
+            raw_addr & 0x00ff_ffff_ffff_ffff
+        } else {
+            raw_addr
+        };
         if addr > MAX_USERSPACE_VADDR || fault.kind == Some(PageFaultKind::AddressSize) {
             return Err(UserFaultError::Unmapped);
         }

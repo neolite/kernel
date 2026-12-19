@@ -84,8 +84,10 @@ pub fn init_el1_enable_mmu() {
             + MAIR_EL1::Attr3_Normal_Inner::WriteThrough_NonTransient_ReadWriteAlloc,
     );
     // Configure address translation related control information.
+    // Enable TBI0 (Top Byte Ignore for TTBR0_EL1) to support Linux/Android AArch64
+    // tagged pointers (e.g. Bionic Scudo 0xb4... heap tags).
     TCR_EL1.write(
-        TCR_EL1::TBI0::Used
+        TCR_EL1::TBI0::Ignored
             + TCR_EL1::IPS::Bits_32
             + TCR_EL1::TG0::KiB_4
             + TCR_EL1::SH0::Inner

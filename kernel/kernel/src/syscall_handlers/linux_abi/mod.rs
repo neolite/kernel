@@ -20,9 +20,10 @@ pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
 
 pub(super) use sys_android::{
-    sys_clock_getres, sys_fstatfs, sys_futex, sys_kill, sys_madvise, sys_prctl, sys_readlinkat,
-    sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler, sys_sigaltstack,
-    sys_sysinfo, sys_tgkill,
+    sys_clock_getres, sys_clock_gettime, sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait,
+    sys_eventfd2, sys_fstatfs, sys_futex, sys_kill, sys_madvise, sys_prctl, sys_readlinkat,
+    sys_rt_tgsigqueueinfo, sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler,
+    sys_sigaltstack, sys_sysinfo, sys_tgkill,
 };
 pub(super) use sys_basic::{
     sys_clock_nanosleep, sys_clone, sys_exit, sys_getpgid, sys_getpid, sys_getppid, sys_getrandom,

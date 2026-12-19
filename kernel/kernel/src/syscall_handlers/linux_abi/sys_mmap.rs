@@ -30,6 +30,19 @@ const LINUX_EINVAL: isize = -22;
 const LINUX_ENOMEM: isize = -12;
 const LINUX_EBADF: isize = -9;
 
+/// Large anonymous reservations (e.g. Android CFI shadow / Scudo arenas) use
+/// demand-zero paging instead of eagerly allocating physical RAM.
+const DEMAND_ANON_THRESHOLD: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn untag_user_addr(addr: usize) -> usize {
+    if (addr & (1usize << 55)) == 0 {
+        addr & 0x00ff_ffff_ffff_ffff
+    } else {
+        addr
+    }
+}
+
 fn prot_to_mem_flags(prot: usize) -> MemFlags {
     let mut flags = MemFlags::empty();
     if (prot & PROT_READ) != 0 {
@@ -80,6 +93,7 @@ pub fn do_mmap(
     if length == 0 || offset < 0 || (offset as usize) % PAGE_SIZE != 0 {
         return LINUX_EINVAL;
     }
+    let addr = untag_user_addr(addr);
     let Some(aligned_len) = align_up(length) else {
         return LINUX_ENOMEM;
     };
@@ -97,11 +111,31 @@ pub fn do_mmap(
         let target_flags = prot_to_mem_flags(prot);
         let rw_flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
 
+        // Large non-executable anonymous reservations (e.g. Android linker CFI shadow
+        // and Scudo allocator arenas) are backed by demand-zero anonymous VMAs so
+        // gigabyte virtual reservations consume 0 physical RAM until touched.
+        if is_anon && !is_fixed && (prot & PROT_EXEC) == 0 && aligned_len > DEMAND_ANON_THRESHOLD {
+            let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
+                return LINUX_ENOMEM;
+            };
+            let Some(end) = free_start.checked_add(aligned_len) else {
+                return LINUX_ENOMEM;
+            };
+            if aspace.reserve_anonymous(free_start, end, rw_flags).is_err() {
+                return LINUX_ENOMEM;
+            }
+            return free_start as isize;
+        }
+
         let start = if is_fixed {
             if addr % PAGE_SIZE != 0 || addr == 0 {
                 return LINUX_EINVAL;
             }
             if aspace.find_containing(addr).is_some() {
+                if aspace.is_anonymous_vma(addr) && is_anon {
+                    aspace.zero_anonymous_range(addr, aligned_len);
+                    return addr as isize;
+                }
                 // Subrange remap inside an existing image reservation (e.g. ld.so mapping .so segments).
                 if aspace.protect_image(addr, aligned_len, rw_flags).is_err() {
                     return LINUX_ENOMEM;
@@ -133,27 +167,32 @@ pub fn do_mmap(
             }
             let saved_pos = vfs_syscalls::lseek(fd, 0, libc::SEEK_CUR);
             if vfs_syscalls::lseek(fd, offset as i64, libc::SEEK_SET) < 0 {
-                return LINUX_EINVAL;
-            }
-            let mut kbuf = vec![0u8; PAGE_SIZE];
-            let mut copied = 0usize;
-            while copied < length {
-                let chunk = (length - copied).min(PAGE_SIZE);
-                let n = vfs_syscalls::read(fd, kbuf.as_mut_ptr(), chunk);
-                if n <= 0 {
-                    break;
+                // Character devices such as /dev/binder do not support lseek;
+                // for offset == 0, expose the zero-initialized ring buffer directly.
+                if offset != 0 {
+                    return LINUX_EINVAL;
                 }
-                let n_usize = n as usize;
-                if aspace.write_image(start + copied, &kbuf[..n_usize]).is_err() {
-                    if saved_pos >= 0 {
-                        let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+            } else {
+                let mut kbuf = vec![0u8; PAGE_SIZE];
+                let mut copied = 0usize;
+                while copied < length {
+                    let chunk = (length - copied).min(PAGE_SIZE);
+                    let n = vfs_syscalls::read(fd, kbuf.as_mut_ptr(), chunk);
+                    if n <= 0 {
+                        break;
                     }
-                    return LINUX_ENOMEM;
+                    let n_usize = n as usize;
+                    if aspace.write_image(start + copied, &kbuf[..n_usize]).is_err() {
+                        if saved_pos >= 0 {
+                            let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                        }
+                        return LINUX_ENOMEM;
+                    }
+                    copied += n_usize;
                 }
-                copied += n_usize;
-            }
-            if saved_pos >= 0 {
-                let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                if saved_pos >= 0 {
+                    let _ = vfs_syscalls::lseek(fd, saved_pos, libc::SEEK_SET);
+                }
             }
         }
 
@@ -190,6 +229,7 @@ pub mod sys_mprotect {
         if length == 0 {
             return 0;
         }
+        let addr = untag_user_addr(addr);
         let Some(aligned_len) = align_up(length) else {
             return LINUX_EINVAL as usize;
         };

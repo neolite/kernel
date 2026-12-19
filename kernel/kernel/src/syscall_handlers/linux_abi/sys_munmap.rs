@@ -21,12 +21,19 @@ pub fn do_munmap(addr: usize, length: usize) -> isize {
     if length == 0 {
         return 0;
     }
+    let addr = if (addr & (1usize << 55)) == 0 {
+        addr & 0x00ff_ffff_ffff_ffff
+    } else {
+        addr
+    };
     let aligned_len = (length.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
     #[cfg(paging)]
     {
         let thread = scheduler::current_thread();
         if let Some(proc) = thread.process() {
-            proc.address_space().release_image(addr, aligned_len);
+            let aspace = proc.address_space();
+            aspace.release_image(addr, aligned_len);
+            aspace.release_anonymous(addr, aligned_len);
             #[cfg(target_arch = "aarch64")]
             crate::arch::mmu::flush_tlb_all_inner_shareable();
         }
