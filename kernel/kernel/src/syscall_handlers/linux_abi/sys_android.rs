@@ -414,3 +414,185 @@ pub mod sys_eventfd2 {
         fd as usize
     }
 }
+
+pub mod sys_statfs {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _path, *const c_char, buf, *mut u64);
+        if buf.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        unsafe {
+            core::ptr::write_bytes(buf as *mut u8, 0, 120);
+            *buf.add(0) = 0xef53; // EXT4_SUPER_MAGIC
+            *buf.add(1) = 4096;
+            *buf.add(2) = 65536;
+            *buf.add(3) = 32768;
+            *buf.add(4) = 32768;
+        }
+        0
+    }
+}
+
+pub mod sys_memfd_create {
+    use super::*;
+    use core::sync::atomic::AtomicUsize;
+
+    static MEMFD_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        let id = MEMFD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = alloc::format!("/dev/.memfd_{}\0", id);
+        let fd = crate::syscall_handlers::vfs_syscalls::open(
+            path.as_ptr() as *const c_char,
+            libc::O_CREAT | libc::O_RDWR,
+            0o666,
+        );
+        if fd < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        fd as usize
+    }
+}
+
+pub mod sys_ftruncate {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, length, i64);
+        let r = crate::syscall_handlers::vfs_syscalls::ftruncate(fd, length as libc::off_t);
+        if r < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        0
+    }
+}
+
+pub mod sys_dup {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, oldfd, i32);
+        let r = crate::syscall_handlers::vfs_syscalls::fcntl(oldfd, libc::F_DUPFD, 0);
+        if r < 0 {
+            return (-9isize) as usize; // -EBADF
+        }
+        r as usize
+    }
+}
+
+pub mod sys_dup3 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, oldfd, i32, newfd, i32);
+        if oldfd == newfd {
+            return LINUX_EINVAL as usize;
+        }
+        let r = crate::syscall_handlers::vfs_syscalls::fcntl(oldfd, libc::F_DUPFD, newfd as usize);
+        if r < 0 {
+            return (-9isize) as usize;
+        }
+        r as usize
+    }
+}
+
+pub mod sys_pipe2 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fds, *mut i32);
+        if fds.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let path = b"/dev/null\0";
+        let rfd = crate::syscall_handlers::vfs_syscalls::open(
+            path.as_ptr() as *const c_char,
+            libc::O_RDONLY,
+            0,
+        );
+        let wfd = crate::syscall_handlers::vfs_syscalls::open(
+            path.as_ptr() as *const c_char,
+            libc::O_WRONLY,
+            0,
+        );
+        if rfd < 0 || wfd < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        unsafe {
+            *fds.add(0) = rfd;
+            *fds.add(1) = wfd;
+        }
+        0
+    }
+}
+
+pub mod sys_mkdirat {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _dirfd, i32, pathname, *const c_char, mode, u32);
+        let r = crate::syscall_handlers::vfs_syscalls::mkdir(pathname, mode as libc::mode_t);
+        if r < 0 {
+            return LINUX_ENOENT as usize;
+        }
+        0
+    }
+}
+
+pub mod sys_unlinkat {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _dirfd, i32, pathname, *const c_char, flags, i32);
+        let r = if (flags & 0x200) != 0 {
+            crate::syscall_handlers::vfs_syscalls::rmdir(pathname)
+        } else {
+            crate::syscall_handlers::vfs_syscalls::unlink(pathname)
+        };
+        if r < 0 {
+            return LINUX_ENOENT as usize;
+        }
+        0
+    }
+}
+
+pub mod sys_noop_zero {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0
+    }
+}
+
+pub mod sys_getrlimit {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, resource, u32, rlim, *mut u64);
+        if rlim.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let (cur, max) = match resource {
+            3 => (8 * 1024 * 1024u64, u64::MAX), // RLIMIT_STACK
+            7 => (1024u64, 4096u64),             // RLIMIT_NOFILE
+            _ => (u64::MAX, u64::MAX),
+        };
+        unsafe {
+            *rlim.add(0) = cur;
+            *rlim.add(1) = max;
+        }
+        0
+    }
+}

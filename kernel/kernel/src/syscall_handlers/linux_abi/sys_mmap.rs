@@ -52,7 +52,8 @@ fn prot_to_mem_flags(prot: usize) -> MemFlags {
         flags |= MemFlags::WRITE;
     }
     if (prot & PROT_EXEC) != 0 {
-        flags |= MemFlags::EXECUTE;
+        // Android 13 uses execute-only (XOM) mappings; BlueKernel requires READ with EXECUTE.
+        flags |= MemFlags::READ | MemFlags::EXECUTE;
     }
     if !flags.is_empty() {
         flags |= MemFlags::USER;

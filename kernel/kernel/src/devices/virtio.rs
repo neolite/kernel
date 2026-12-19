@@ -21,7 +21,7 @@ use core::{alloc::Layout, mem::size_of, ptr::NonNull};
 use flat_device_tree::Fdt;
 use log::{debug, error, warn};
 use virtio_drivers::{
-    device::blk::VirtIOBlk,
+    device::{blk::VirtIOBlk, gpu::VirtIOGpu},
     transport::{
         mmio::{MmioError, MmioTransport, VirtIOHeader},
         DeviceType, DeviceTypeError, SomeTransport, Transport,
@@ -123,9 +123,155 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
                 warn!("Failed to initialize VirtIO RNG: {:?}", error);
             }
         }
+        DeviceType::GPU => {
+            init_virtio_gpu(transport);
+        }
         t => {
             debug!("Ignoring unsupported VirtIO device type {:?}", t);
         }
+    }
+}
+
+struct VirtioGpuFramebuffer {
+    gpu: VirtIOGpu<VirtioHal, SomeTransport<'static>>,
+    fb_ptr: *mut u8,
+    fb_len: usize,
+    width: u32,
+    height: u32,
+}
+
+unsafe impl Send for VirtioGpuFramebuffer {}
+unsafe impl Sync for VirtioGpuFramebuffer {}
+
+impl crate::devices::framebuffer::FramebufferOps for VirtioGpuFramebuffer {
+    fn fixed_info(
+        &self,
+    ) -> Result<crate::devices::framebuffer::FramebufferFixedInfo, embedded_io::ErrorKind> {
+        let mut info = crate::devices::framebuffer::FramebufferFixedInfo::default();
+        let name = b"virtio-gpu\0";
+        for (dst, &src) in info.id.iter_mut().zip(name.iter()) {
+            *dst = src as libc::c_char;
+        }
+        info.smem_len = self.fb_len as u32;
+        info.line_length = self.width * 4;
+        info.visual = 2; // FB_VISUAL_TRUECOLOR
+        Ok(info)
+    }
+
+    fn variable_info(
+        &self,
+    ) -> Result<crate::devices::framebuffer::FramebufferVariableInfo, embedded_io::ErrorKind> {
+        use crate::devices::framebuffer::{FramebufferBitfield, FramebufferVariableInfo};
+        Ok(FramebufferVariableInfo {
+            xres: self.width,
+            yres: self.height,
+            xres_virtual: self.width,
+            yres_virtual: self.height,
+            bits_per_pixel: 32,
+            blue: FramebufferBitfield {
+                offset: 0,
+                length: 8,
+                msb_right: 0,
+            },
+            green: FramebufferBitfield {
+                offset: 8,
+                length: 8,
+                msb_right: 0,
+            },
+            red: FramebufferBitfield {
+                offset: 16,
+                length: 8,
+                msb_right: 0,
+            },
+            transp: FramebufferBitfield {
+                offset: 24,
+                length: 8,
+                msb_right: 0,
+            },
+            ..Default::default()
+        })
+    }
+
+    fn set_variable_info(
+        &mut self,
+        _variable_info: &crate::devices::framebuffer::FramebufferVariableInfo,
+    ) -> Result<crate::devices::framebuffer::FramebufferVariableInfo, embedded_io::ErrorKind> {
+        self.variable_info()
+    }
+
+    fn read_bytes(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, embedded_io::ErrorKind> {
+        let off = offset as usize;
+        if off >= self.fb_len {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.fb_len - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.fb_ptr.add(off), buf.as_mut_ptr(), n);
+        }
+        Ok(n)
+    }
+
+    fn write_bytes(&mut self, offset: u64, buf: &[u8]) -> Result<usize, embedded_io::ErrorKind> {
+        let off = offset as usize;
+        if off >= self.fb_len {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.fb_len - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), self.fb_ptr.add(off), n);
+        }
+        let _ = self.gpu.flush();
+        Ok(n)
+    }
+
+    fn byte_len(&self) -> Result<u64, embedded_io::ErrorKind> {
+        Ok(self.fb_len as u64)
+    }
+}
+
+fn init_virtio_gpu(transport: SomeTransport<'static>) {
+    let mut gpu = match VirtIOGpu::<VirtioHal, SomeTransport<'static>>::new(transport) {
+        Ok(g) => g,
+        Err(e) => {
+            warn!("virtio-gpu: failed to create device: {:?}", e);
+            return;
+        }
+    };
+    let (width, height) = match gpu.resolution() {
+        Ok(res) => res,
+        Err(e) => {
+            warn!("virtio-gpu: failed to query resolution: {:?}", e);
+            return;
+        }
+    };
+    let (fb_ptr, fb_len) = match gpu.setup_framebuffer() {
+        Ok(fb) => (fb.as_mut_ptr(), fb.len()),
+        Err(e) => {
+            warn!("virtio-gpu: failed to setup framebuffer: {:?}", e);
+            return;
+        }
+    };
+    let ops = alloc::sync::Arc::new(blueos_infra::tinyrwlock::RwLock::new(
+        VirtioGpuFramebuffer {
+            gpu,
+            fb_ptr,
+            fb_len,
+            width,
+            height,
+        },
+    ));
+    match crate::devices::framebuffer::FramebufferDevice::register(0, ops) {
+        Ok(()) => log::info!(
+            "virtio-gpu: initialized {}x{} framebuffer ({} bytes) at /dev/fb0",
+            width,
+            height,
+            fb_len
+        ),
+        Err(e) => warn!("virtio-gpu: failed to register /dev/fb0: {:?}", e),
     }
 }
 

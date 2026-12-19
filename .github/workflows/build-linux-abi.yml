@@ -125,7 +125,7 @@ jobs:
           symlink /sbin/init /system/bin/servicemanager
           EOF
 
-          echo "=== Phase 3: Booting Android 13 (/sbin/init -> /system/bin/servicemanager) on BlueOS Kernel ==="
+          echo "=== Phase 3 + 4: Booting Android 13 (/sbin/init -> /system/bin/servicemanager) + virtio-gpu (/dev/fb0) ==="
           timeout 25 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
@@ -134,7 +134,12 @@ jobs:
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \
             -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
             -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+            -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
+
+          echo "=== ART / APEX inventory in system.img ==="
+          debugfs -R "ls /system/apex" /tmp/aosp_work/system.img 2>&1 | grep -iE "art|runtime|vndk" || true
+          debugfs -R "ls /system/bin" /tmp/aosp_work/system.img 2>&1 | grep -iE "dalvik|app_process|surfaceflinger|sh" || true
 
       - name: Upload tiny kernel-only artifact
         uses: actions/upload-artifact@v4

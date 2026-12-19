@@ -36,10 +36,10 @@ impl BinderDevice {
     pub fn register_all() -> Result<(), ErrorKind> {
         for (name, minor) in [("binder", 50), ("hwbinder", 51), ("vndbinder", 52)] {
             let dev = Arc::new(Self { name, minor });
-            DeviceManager::get().register_device(String::from(name), dev)?;
+            let _ = DeviceManager::get().register_device(String::from(name), dev);
         }
-        DeviceManager::get().register_device(String::from("urandom"), Arc::new(UrandomDevice))?;
-        DeviceManager::get().register_device(String::from("kmsg"), Arc::new(KmsgDevice))?;
+        let _ = DeviceManager::get().register_device(String::from("urandom"), Arc::new(UrandomDevice));
+        let _ = DeviceManager::get().register_device(String::from("kmsg"), Arc::new(KmsgDevice));
         Ok(())
     }
 }

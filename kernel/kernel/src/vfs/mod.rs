@@ -90,6 +90,7 @@ pub fn vfs_init() -> Result<(), Error> {
     let devfs_mount_point = Dcache::new(devfs.root_inode(), dev_name, cwd.get_weak_ref());
     devfs_mount_point.mount(devfs)?;
     debug!("Mounted devfs at '/dev'");
+    let _ = crate::devices::binder::BinderDevice::register_all();
     devfs::init()?;
 
     #[cfg(not(enable_process))]
