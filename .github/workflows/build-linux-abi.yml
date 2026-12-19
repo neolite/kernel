@@ -98,44 +98,71 @@ jobs:
           dir.sysbin = /system/bin
           [system]
           additional.namespaces = system
-          namespace.default.isolated = false
+          namespace.default.isolated = true
+          namespace.default.visible = true
           namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64
+          namespace.default.permitted.paths = /system:/apex:/data:/sbin
           namespace.default.links = system
           namespace.default.link.system.allow_all_shared_libs = true
-          namespace.system.isolated = false
+          namespace.system.isolated = true
           namespace.system.visible = true
           namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          namespace.system.permitted.paths = /system:/apex:/data:/sbin
+          namespace.system.links = default
+          namespace.system.link.default.allow_all_shared_libs = true
           [art]
           additional.namespaces = system
-          namespace.default.isolated = false
+          namespace.default.isolated = true
+          namespace.default.visible = true
           namespace.default.search.paths = /system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.i18n/lib64
+          namespace.default.permitted.paths = /system:/apex:/data:/sbin
           namespace.default.links = system
           namespace.default.link.system.allow_all_shared_libs = true
-          namespace.system.isolated = false
+          namespace.system.isolated = true
           namespace.system.visible = true
           namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          namespace.system.permitted.paths = /system:/apex:/data:/sbin
+          namespace.system.links = default
+          namespace.system.link.default.allow_all_shared_libs = true
           [art2]
           additional.namespaces = system
-          namespace.default.isolated = false
+          namespace.default.isolated = true
+          namespace.default.visible = true
           namespace.default.search.paths = /system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.i18n/lib64
+          namespace.default.permitted.paths = /system:/apex:/data:/sbin
           namespace.default.links = system
           namespace.default.link.system.allow_all_shared_libs = true
-          namespace.system.isolated = false
+          namespace.system.isolated = true
           namespace.system.visible = true
           namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          namespace.system.permitted.paths = /system:/apex:/data:/sbin
+          namespace.system.links = default
+          namespace.system.link.default.allow_all_shared_libs = true
           [sysbin]
           additional.namespaces = system
-          namespace.default.isolated = false
+          namespace.default.isolated = true
+          namespace.default.visible = true
           namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          namespace.default.permitted.paths = /system:/apex:/data:/sbin
           namespace.default.links = system
           namespace.default.link.system.allow_all_shared_libs = true
-          namespace.system.isolated = false
+          namespace.system.isolated = true
           namespace.system.visible = true
           namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          namespace.system.permitted.paths = /system:/apex:/data:/sbin
+          namespace.system.links = default
+          namespace.system.link.default.allow_all_shared_libs = true
           LDCFG
 
-          # Wire bootstrap Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
-          debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
+          # Wire runtime Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
+          echo "=== Inspecting runtime linker64 ==="
+          debugfs -R "ls /system/apex/com.android.runtime/bin" /tmp/aosp_work/system.img 2>&1 || true
+          LINKER_TARGET="/system/bin/bootstrap/linker64"
+          if debugfs -R "stat /system/apex/com.android.runtime/bin/linker64" /tmp/aosp_work/system.img >/dev/null 2>&1; then
+            LINKER_TARGET="/system/apex/com.android.runtime/bin/linker64"
+          fi
+          echo "Using LINKER_TARGET=$LINKER_TARGET"
+          debugfs -w /tmp/aosp_work/system.img <<EOF || true
           mkdir /sbin
           mkdir /data
           mkdir /data/dalvik-cache
@@ -143,10 +170,13 @@ jobs:
           rm /sbin/init
           symlink /sbin/init /system/bin/toybox
           mkdir /linkerconfig
+          mkdir /linkerconfig/default
           mkdir /linkerconfig/bootstrap
           mkdir /linkerconfig/com.android.art
           rm /linkerconfig/ld.config.txt
           write /tmp/aosp_work/ld.config.txt /linkerconfig/ld.config.txt
+          rm /linkerconfig/default/ld.config.txt
+          write /tmp/aosp_work/ld.config.txt /linkerconfig/default/ld.config.txt
           rm /linkerconfig/bootstrap/ld.config.txt
           write /tmp/aosp_work/ld.config.txt /linkerconfig/bootstrap/ld.config.txt
           rm /linkerconfig/com.android.art/ld.config.txt
@@ -157,7 +187,8 @@ jobs:
           mkdir /apex/com.android.runtime/bin
           mkdir /apex/com.android.runtime/lib64
           mkdir /apex/com.android.runtime/lib64/bionic
-          symlink /apex/com.android.runtime/bin/linker64 /system/bin/bootstrap/linker64
+          rm /apex/com.android.runtime/bin/linker64
+          symlink /apex/com.android.runtime/bin/linker64 $LINKER_TARGET
           symlink /apex/com.android.runtime/lib64/bionic/libc.so /system/lib64/bootstrap/libc.so
           symlink /apex/com.android.runtime/lib64/bionic/libm.so /system/lib64/bootstrap/libm.so
           symlink /apex/com.android.runtime/lib64/bionic/libdl.so /system/lib64/bootstrap/libdl.so
