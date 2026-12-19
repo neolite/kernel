@@ -369,9 +369,9 @@ impl NativeDevice {
 }
 
 pub fn init() -> Result<(), Error> {
-    null::Null::register().map_err(Error::from)?;
-    zero::Zero::register().map_err(Error::from)?;
-    binder::BinderDevice::register_all().map_err(Error::from)?;
+    let _ = null::Null::register();
+    let _ = zero::Zero::register();
+    let _ = binder::BinderDevice::register_all();
     Ok(())
 }
 

@@ -265,13 +265,13 @@ fn init_virtio_gpu(transport: SomeTransport<'static>) {
         },
     ));
     match crate::devices::framebuffer::FramebufferDevice::register(0, ops) {
-        Ok(()) => log::info!(
-            "virtio-gpu: initialized {}x{} framebuffer ({} bytes) at /dev/fb0",
+        Ok(()) => crate::kprintln!(
+            "[virtio-gpu] initialized {}x{} framebuffer ({} bytes) at /dev/fb0",
             width,
             height,
             fb_len
         ),
-        Err(e) => warn!("virtio-gpu: failed to register /dev/fb0: {:?}", e),
+        Err(e) => crate::kprintln!("[virtio-gpu] failed to register /dev/fb0: {:?}", e),
     }
 }
 

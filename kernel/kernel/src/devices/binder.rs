@@ -15,6 +15,7 @@ const BINDER_SET_CONTEXT_MGR: u32 = 0x4004_6207;
 const BINDER_THREAD_EXIT: u32 = 0x4004_6208;
 const BINDER_VERSION: u32 = 0xc004_6209;
 const BINDER_SET_CONTEXT_MGR_EXT: u32 = 0x4018_620d;
+const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u32 = 0x4004_6210;
 const BINDER_CURRENT_PROTOCOL_VERSION: i32 = 8;
 
 #[repr(C)]
@@ -80,6 +81,7 @@ impl Device for BinderDevice {
             | BINDER_SET_IDLE_PRIORITY
             | BINDER_SET_CONTEXT_MGR
             | BINDER_SET_CONTEXT_MGR_EXT
+            | BINDER_ENABLE_ONEWAY_SPAM_DETECTION
             | BINDER_THREAD_EXIT => {
                 log::info!("binder({}): ioctl {:#x} ok", self.name, request);
                 Ok(())
