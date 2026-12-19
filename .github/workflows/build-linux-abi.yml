@@ -55,7 +55,7 @@ jobs:
           echo "=== Booting BusyBox ($EXT4) ==="
           timeout 45 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
-            -cpu cortex-a53 -smp 1 \
+            -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \
@@ -104,7 +104,7 @@ jobs:
           echo "=== Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
           timeout 45 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
-            -cpu cortex-a53 -smp 1 \
+            -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \

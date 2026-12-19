@@ -26,6 +26,7 @@ use core::{
 use embedded_io::ErrorKind;
 use libc::*;
 use spin::{Once, RwLock as SpinRwLock};
+pub mod binder;
 // Block storage subsystem: virtio backend or flash backend.
 #[cfg(any(virtio, enable_block))]
 pub mod block;
@@ -370,6 +371,7 @@ impl NativeDevice {
 pub fn init() -> Result<(), Error> {
     null::Null::register().map_err(Error::from)?;
     zero::Zero::register().map_err(Error::from)?;
+    binder::BinderDevice::register_all().map_err(Error::from)?;
     Ok(())
 }
 
