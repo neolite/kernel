@@ -1,8 +1,27 @@
 // Linux ABI filesystem syscalls (openat, faccessat, newfstatat, fstat, pread64).
 
+use crate::sync::SpinLock;
 use crate::syscall_handlers::{vfs_syscalls, Context};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
 use core::ffi::CStr;
 use libc::{c_char, c_int, mode_t};
+
+static FD_PATHS: SpinLock<BTreeMap<i32, String>> = SpinLock::new(BTreeMap::new());
+
+pub fn record_fd_path(fd: i32, path: &str) {
+    if fd >= 0 && path.starts_with('/') {
+        FD_PATHS.irqsave_lock().insert(fd, String::from(path));
+    }
+}
+
+pub fn lookup_fd_path(fd: i32) -> Option<String> {
+    FD_PATHS.irqsave_lock().get(&fd).cloned()
+}
+
+pub fn remove_fd_path(fd: i32) {
+    FD_PATHS.irqsave_lock().remove(&fd);
+}
 
 const AT_FDCWD: i32 = -100;
 const AT_EMPTY_PATH: i32 = 0x1000;
@@ -179,6 +198,7 @@ pub mod sys_openat {
             }
             return LINUX_ENOENT as usize;
         }
+        record_fd_path(fd, path_str);
         fd as usize
     }
 }

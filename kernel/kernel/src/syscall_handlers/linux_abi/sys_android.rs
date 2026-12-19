@@ -159,11 +159,23 @@ pub mod sys_readlinkat {
             }
             return n;
         }
-        // On Linux, readlinkat on an existing non-symlink returns -EINVAL (not -ENOENT).
-        // Bionic's realpath() relies on this when validating ld.config.txt paths!
-        let probe_fd = crate::vfs::syscalls::open(pathname, libc::O_RDONLY, 0);
-        if probe_fd >= 0 {
-            let _ = crate::vfs::syscalls::close(probe_fd);
+        // Bionic realpath_fd() calls readlink("/proc/self/fd/<N>")!
+        if let Some(fd_str) = path_str.strip_prefix("/proc/self/fd/") {
+            if let Ok(fd) = fd_str.parse::<i32>() {
+                if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
+                    let target = p.as_bytes();
+                    let n = target.len().min(bufsiz);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(target.as_ptr(), buf, n);
+                    }
+                    return n;
+                }
+            }
+        }
+        // On Linux, readlinkat on an existing non-symlink (file OR directory) returns -EINVAL.
+        // Bionic's realpath() relies on this when validating ld.config.txt dir.* paths!
+        let mut bk_stat = unsafe { core::mem::zeroed::<crate::vfs::syscalls::Stat>() };
+        if crate::vfs::syscalls::stat(pathname, &mut bk_stat) >= 0 {
             return LINUX_EINVAL as usize;
         }
         LINUX_ENOENT as usize
