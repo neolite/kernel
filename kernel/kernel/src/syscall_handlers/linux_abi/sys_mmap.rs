@@ -30,9 +30,9 @@ const LINUX_EINVAL: isize = -22;
 const LINUX_ENOMEM: isize = -12;
 const LINUX_EBADF: isize = -9;
 
-/// Large anonymous reservations (e.g. Android CFI shadow / Scudo arenas) use
+/// Large anonymous reservations (e.g. Android linker CFI shadow / Scudo arenas) use
 /// demand-zero paging instead of eagerly allocating physical RAM.
-const DEMAND_ANON_THRESHOLD: usize = 16 * 1024 * 1024;
+const DEMAND_ANON_THRESHOLD: usize = 4 * 1024 * 1024;
 
 #[inline]
 fn untag_user_addr(addr: usize) -> usize {
@@ -115,7 +115,7 @@ pub fn do_mmap(
         // Large non-executable anonymous reservations (e.g. Android linker CFI shadow
         // and Scudo allocator arenas) are backed by demand-zero anonymous VMAs so
         // gigabyte virtual reservations consume 0 physical RAM until touched.
-        if is_anon && !is_fixed && (prot & PROT_EXEC) == 0 && aligned_len > DEMAND_ANON_THRESHOLD {
+        if is_anon && !is_fixed && (prot & PROT_EXEC) == 0 && aligned_len >= DEMAND_ANON_THRESHOLD {
             let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
                 return LINUX_ENOMEM;
             };
@@ -132,33 +132,56 @@ pub fn do_mmap(
             if addr % PAGE_SIZE != 0 || addr == 0 {
                 return LINUX_EINVAL;
             }
-            if aspace.find_containing(addr).is_some() {
-                if aspace.is_anonymous_vma(addr) && is_anon {
-                    aspace.zero_anonymous_range(addr, aligned_len);
-                    return addr as isize;
+            let end = match addr.checked_add(aligned_len) {
+                Some(e) => e,
+                None => return LINUX_ENOMEM,
+            };
+            if aspace.is_anonymous_vma(addr) && is_anon {
+                aspace.zero_anonymous_range(addr, aligned_len);
+                return addr as isize;
+            }
+            // Prepare [addr, end) across any mix of existing VMAs and unmapped gaps.
+            let mut cur = addr;
+            while cur < end {
+                if let Some(vma) = aspace.find_containing(cur) {
+                    let chunk_end = end.min(vma.end());
+                    let chunk_len = chunk_end - cur;
+                    if vma.anonymous {
+                        aspace.zero_anonymous_range(cur, chunk_len);
+                    } else {
+                        if aspace.protect_image(cur, chunk_len, rw_flags).is_err() {
+                            log::warn!(
+                                "linux_abi: mmap ENOMEM(fixed-protect) cur={:#x} len={:#x} vma=[{:#x}..{:#x}]",
+                                cur, chunk_len, vma.start(), vma.end()
+                            );
+                            return LINUX_ENOMEM;
+                        }
+                        flush_tlb_and_icache(false);
+                        if aspace.zero_image(cur, chunk_len).is_err() {
+                            log::warn!(
+                                "linux_abi: mmap ENOMEM(fixed-zero) cur={:#x} len={:#x}",
+                                cur, chunk_len
+                            );
+                            return LINUX_ENOMEM;
+                        }
+                    }
+                    cur = chunk_end;
+                } else {
+                    // Find how far until the next VMA or `end`, page-by-page if needed.
+                    let mut gap_end = cur + PAGE_SIZE;
+                    while gap_end < end && aspace.find_containing(gap_end).is_none() {
+                        gap_end += PAGE_SIZE;
+                    }
+                    let gap_len = gap_end - cur;
+                    if aspace.load_image_range(cur, gap_len, rw_flags).is_err() {
+                        log::warn!(
+                            "linux_abi: mmap ENOMEM(fixed-load) cur={:#x} len={:#x} prot={:#x} flags={:#x} fd={}",
+                            cur, gap_len, prot, flags, fd
+                        );
+                        return LINUX_ENOMEM;
+                    }
+                    cur = gap_end;
                 }
-                // Subrange remap inside an existing image reservation (e.g. ld.so mapping .so segments).
-                if aspace.protect_image(addr, aligned_len, rw_flags).is_err() {
-                    log::warn!(
-                        "linux_abi: mmap ENOMEM(fixed-protect) addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={}",
-                        addr, aligned_len, prot, flags, fd
-                    );
-                    return LINUX_ENOMEM;
-                }
-                flush_tlb_and_icache(false);
-                if aspace.zero_image(addr, aligned_len).is_err() {
-                    log::warn!(
-                        "linux_abi: mmap ENOMEM(fixed-zero) addr={:#x} len={:#x}",
-                        addr, aligned_len
-                    );
-                    return LINUX_ENOMEM;
-                }
-            } else if aspace.load_image_range(addr, aligned_len, rw_flags).is_err() {
-                log::warn!(
-                    "linux_abi: mmap ENOMEM(fixed-load) addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={}",
-                    addr, aligned_len, prot, flags, fd
-                );
-                return LINUX_ENOMEM;
             }
             addr
         } else {
@@ -213,7 +236,13 @@ pub fn do_mmap(
                             break;
                         }
                         let n_usize = n as usize;
-                        if aspace.write_image(start + copied, &kbuf[..n_usize]).is_err() {
+                        let dst = start + copied;
+                        let write_res = if aspace.is_anonymous_vma(dst) {
+                            aspace.write_anonymous_bytes(dst, &kbuf[..n_usize])
+                        } else {
+                            aspace.write_image(dst, &kbuf[..n_usize])
+                        };
+                        if write_res.is_err() {
                             log::warn!(
                                 "linux_abi: mmap ENOMEM(write-image) start={:#x} copied={:#x} n={:#x}",
                                 start, copied, n_usize
@@ -233,7 +262,19 @@ pub fn do_mmap(
         }
 
         if target_flags != rw_flags {
-            let _ = aspace.protect_image(start, aligned_len, target_flags);
+            let end = start + aligned_len;
+            let mut cur = start;
+            while cur < end {
+                if let Some(vma) = aspace.find_containing(cur) {
+                    let chunk_end = end.min(vma.end());
+                    if !vma.anonymous {
+                        let _ = aspace.protect_image(cur, chunk_end - cur, target_flags);
+                    }
+                    cur = chunk_end;
+                } else {
+                    cur += PAGE_SIZE;
+                }
+            }
         }
         flush_tlb_and_icache((prot & PROT_EXEC) != 0);
         start as isize
