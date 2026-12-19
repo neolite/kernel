@@ -636,6 +636,7 @@ jobs:
               "ro.hardware.vulkan.level": "1",
               "ro.hardware.vulkan.version": "4198400",
               "service.sf.prime_shader_cache": "0",
+              "debug.renderengine.backend": "gles",
               "ro.hardware.gralloc": "default",
               "ro.hardware.hwcomposer": "blueos",
               "ro.build.version.sdk": "33",
@@ -1047,9 +1048,9 @@ jobs:
             aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -Wl,-z,max-page-size=4096 -O2 -o /tmp/aosp_work/gfx_init /tmp/aosp_work/gfx_init.c
             printf 'rm /sbin/init\nrm /system/bin/gfx_init\nwrite /tmp/aosp_work/gfx_init /system/bin/gfx_init\nsymlink /sbin/init /system/bin/gfx_init\n' | debugfs -w /tmp/aosp_work/system.img || true
           fi
-          timeout 85 qemu-system-aarch64 \
+          timeout 100 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 1024M \
-            -cpu cortex-a53 -smp 8 \
+            -cpu cortex-a53 -smp 4 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \
@@ -1057,37 +1058,6 @@ jobs:
             -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
-
-          if [ -f /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_mesa.so ]; then
-            echo "=== Stage 5b: Trying Mesa software EGL (ro.hardware.egl=mesa) + hwcomposer.blueos.so ==="
-            sed -i 's/"angle"/"mesa"/g' /tmp/aosp_work/android_properties.bin 2>/dev/null || true
-            EGL_DRV=mesa python3 - <<'MESAPY'
-          import os, struct
-          # Patch ro.hardware.egl from angle -> mesa in-place (wait: len 5 -> len 4, rebuild cleanly)
-          p = "/tmp/aosp_work/android_properties.bin"
-          data = bytearray(open(p, "rb").read())
-          idx = data.find(b"angle\x00")
-          if idx > 4:
-              data[idx:idx+6] = b"mesa\x00\x00"
-              # Update prop_info serial length byte (bits 24..31) at idx-4
-              serial = struct.unpack_from("<I", data, idx - 4)[0]
-              serial = (serial & 0x00ffffff) | (4 << 24)
-              struct.pack_into("<I", data, idx - 4, serial)
-              open(p, "wb").write(data)
-              print(f"Patched ro.hardware.egl=mesa at offset {idx}")
-          MESAPY
-            printf 'rm /system/etc/android_properties.bin\nwrite /tmp/aosp_work/android_properties.bin /system/etc/android_properties.bin\n' | debugfs -w /tmp/aosp_work/system.img || true
-            timeout 60 qemu-system-aarch64 \
-              -M virt,virtualization=on,gic-version=3 -m 1024M \
-              -cpu cortex-a53 -smp 8 \
-              -display none -monitor none -serial stdio \
-              -global virtio-mmio.force-legacy=false \
-              -device virtio-rng-device,bus=virtio-mmio-bus.1 \
-              -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
-              -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
-              -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
-              -kernel "$OUT_DIR/bin/linux_app" || true
-          fi
 
           echo "=== Phase 4: Native EL0 Android Bootanimation (/dev/fb0 + /dev/binder) ==="
           cat > /tmp/aosp_work/bootanim.c <<'ANIMC'
