@@ -819,7 +819,7 @@ fn execve_impl(
             Ok(a) => Arc::new(a),
             Err(_) => return -(libc::ENOMEM as c_long),
         };
-        let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
+        let stack_size = (blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize).max(256 * 1024);
         if new_aspace.init_user_stack(stack_size).is_err() {
             return -(libc::ENOMEM as c_long);
         }

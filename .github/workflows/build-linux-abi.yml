@@ -83,11 +83,21 @@ jobs:
           e2fsck -fy /tmp/aosp_work/system.img || true
           resize2fs /tmp/aosp_work/system.img
 
-          # Wire bootstrap Bionic linker64 & libs so Android 13 binaries run without apexd
+          cat > /tmp/aosp_work/ld.config.txt <<'LDCFG'
+          dir.system = /system/bin/
+          [system]
+          namespace.default.isolated = false
+          namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic
+          LDCFG
+
+          # Wire bootstrap Bionic linker64, libs, and ld.config.txt so Android 13 binaries run cleanly
           debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
           mkdir /sbin
           rm /sbin/init
           symlink /sbin/init /system/bin/toybox
+          mkdir /linkerconfig
+          rm /linkerconfig/ld.config.txt
+          write /tmp/aosp_work/ld.config.txt /linkerconfig/ld.config.txt
           mkdir /apex/com.android.runtime
           mkdir /apex/com.android.runtime/bin
           mkdir /apex/com.android.runtime/lib64
@@ -98,15 +108,25 @@ jobs:
           symlink /apex/com.android.runtime/lib64/bionic/libdl.so /system/lib64/bootstrap/libdl.so
           EOF
 
-          debugfs -R "ls -l /sbin" /tmp/aosp_work/system.img || true
-          debugfs -R "ls -l /system/bin/bootstrap" /tmp/aosp_work/system.img || true
+          echo "=== Phase 2: Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
+          timeout 25 qemu-system-aarch64 \
+            -M virt,virtualization=on,gic-version=3 -m 512M \
+            -cpu cortex-a53 -smp 8 \
+            -display none -monitor none -serial stdio \
+            -global virtio-mmio.force-legacy=false \
+            -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+            -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
+            -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+            -kernel "$OUT_DIR/bin/linux_app" || true
 
-          debugfs -R "dump /system/bin/bootstrap/linker64 /tmp/aosp_work/linker64" /tmp/aosp_work/system.img || true
-          echo "=== Disassembly of linker64 around 0xf75c8 ==="
-          aarch64-none-elf-objdump -d --start-address=0xf7580 --stop-address=0xf75f0 /tmp/aosp_work/linker64 || true
+          # Switch /sbin/init to Android 13 servicemanager to test /dev/binder (Phase 3)!
+          debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
+          rm /sbin/init
+          symlink /sbin/init /system/bin/servicemanager
+          EOF
 
-          echo "=== Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
-          timeout 30 qemu-system-aarch64 \
+          echo "=== Phase 3: Booting Android 13 (/sbin/init -> /system/bin/servicemanager) on BlueOS Kernel ==="
+          timeout 25 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \

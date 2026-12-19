@@ -56,7 +56,8 @@ pub fn init_user_app() {
     let aspace = proc.address_space().clone();
 
     // Allocate backing once. Each candidate builds its frame from the loaded ELF.
-    let stack_size = blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize;
+    // Give EL0 user processes a 256 KiB demand-paged stack (Android linker64 needs >12 KiB).
+    let stack_size = (blueos_kconfig::CONFIG_MAIN_THREAD_STACK_SIZE as usize).max(256 * 1024);
     if let Err(err) = aspace.init_user_stack(stack_size) {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
         return;
