@@ -422,6 +422,11 @@ pub fn register_thread_tid(thread_id: usize, tid: i32) {
     THREAD_TIDS.irqsave_lock().insert(thread_id, tid);
 }
 
+pub fn lookup_child_tid() -> Option<i32> {
+    let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
+    THREAD_TIDS.irqsave_lock().get(&th_id).copied()
+}
+
 pub mod sys_gettid {
     use super::*;
 

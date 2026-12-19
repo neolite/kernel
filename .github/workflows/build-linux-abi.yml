@@ -97,7 +97,7 @@ jobs:
           dir.art2 = /apex/com.android.art/bin
           dir.sysbin = /system/bin
           LDCFG
-          ALL_PATHS="/system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/apex/com.android.i18n/lib64:/system/apex/com.android.conscrypt/lib64:/apex/com.android.conscrypt/lib64:/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64"
+          ALL_PATHS="/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64:/apex/com.android.i18n/lib64:/system/apex/com.android.conscrypt/lib64:/apex/com.android.conscrypt/lib64:/system/apex/com.android.vndk.current/lib64:/system/system_ext/lib64:/system/product/lib64"
           for sec in system art art2 sysbin; do
             cat >> /tmp/aosp_work/ld.config.txt <<SECEOF
           [$sec]
@@ -456,7 +456,7 @@ jobs:
           rm /sbin/init
           symlink /sbin/init /system/bin/surfaceflinger
           EOF
-          timeout 15 qemu-system-aarch64 \
+          timeout 25 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \

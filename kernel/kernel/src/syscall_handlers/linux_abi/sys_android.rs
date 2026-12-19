@@ -37,6 +37,18 @@ pub mod sys_futex {
             return LINUX_EFAULT as usize;
         }
         let cmd = op & 0x7f;
+        if let Some(tid) = super::super::sys_basic::lookup_child_tid() {
+            static LOG_CNT: AtomicU32 = AtomicU32::new(0);
+            if LOG_CNT.fetch_add(1, Ordering::Relaxed) < 12 {
+                log::info!(
+                    "linux_abi: child tid={} futex(uaddr={:#x}, op={:#x}, val={:#x})",
+                    tid,
+                    uaddr as usize,
+                    op,
+                    val
+                );
+            }
+        }
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
