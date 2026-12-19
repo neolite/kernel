@@ -146,7 +146,7 @@ pub fn do_mmap(
                 if let Some(vma) = aspace.find_containing(cur) {
                     let chunk_end = end.min(vma.end());
                     let chunk_len = chunk_end - cur;
-                    if vma.anonymous {
+                    if aspace.is_anonymous_vma(cur) {
                         aspace.zero_anonymous_range(cur, chunk_len);
                     } else {
                         if aspace.protect_image(cur, chunk_len, rw_flags).is_err() {
@@ -267,7 +267,7 @@ pub fn do_mmap(
             while cur < end {
                 if let Some(vma) = aspace.find_containing(cur) {
                     let chunk_end = end.min(vma.end());
-                    if !vma.anonymous {
+                    if !aspace.is_anonymous_vma(cur) {
                         let _ = aspace.protect_image(cur, chunk_end - cur, target_flags);
                     }
                     cur = chunk_end;
