@@ -728,10 +728,8 @@ pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
             return -(libc::EAGAIN as c_long);
         }
 
-        debug_assert_eq!(
-            scheduler::queue_ready_thread(thread::IDLE, child_thread),
-            Ok(())
-        );
+        let queued = scheduler::queue_ready_thread(thread::IDLE, child_thread);
+        debug_assert_eq!(queued, Ok(()));
 
         child_pid
     }
@@ -818,10 +816,8 @@ pub(crate) fn clone_thread(
             unsafe { core::ptr::write(child_tidptr as *mut i32, tid) };
         }
 
-        debug_assert_eq!(
-            scheduler::queue_ready_thread(thread::IDLE, child_thread),
-            Ok(())
-        );
+        let queued = scheduler::queue_ready_thread(thread::IDLE, child_thread);
+        debug_assert_eq!(queued, Ok(()));
 
         tid as c_long
     }
