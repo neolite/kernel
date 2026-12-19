@@ -339,7 +339,6 @@ pub struct Context {
     pub elr: usize,
     pub spsr: usize,
     pub sp_el0: usize,
-    pub tpidr_el0: usize,
     pub v0: [u64; 2],
     pub v1: [u64; 2],
     pub v2: [u64; 2],
@@ -374,6 +373,8 @@ pub struct Context {
     pub v31: [u64; 2],
     pub fpcr: u64,
     pub fpsr: u64,
+    pub tpidr_el0: usize,
+    pub _pad_align: usize,
 }
 
 impl Context {
