@@ -45,7 +45,7 @@ fn current_pid() -> usize {
     #[cfg(user_mode)]
     {
         crate::process::current_process()
-            .map(|p| p.pid().0 as usize)
+            .map(|p| (p.pid().0 as usize).saturating_sub(1).max(1))
             .unwrap_or(1)
     }
     #[cfg(not(user_mode))]
@@ -137,7 +137,12 @@ pub mod sys_clone {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, _flags, usize, child_stack, usize);
-        fork_with_stack(child_stack) as usize
+        let ret = fork_with_stack(child_stack);
+        if ret > 1 {
+            (ret - 1) as usize
+        } else {
+            ret as usize
+        }
     }
 }
 
