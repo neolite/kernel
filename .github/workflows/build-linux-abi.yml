@@ -78,7 +78,7 @@ jobs:
           mkdir -p /tmp/aosp_work
           URL=$(python3 -c 'import json, urllib.request; d=json.loads(urllib.request.urlopen("https://ota.waydro.id/system/lineage/waydroid_arm64_only/VANILLA.json").read()); print(d["response"][0]["url"])')
           echo "Downloading Waydroid Android 13 ARM64: $URL"
-          curl -L --fail --silent --show-error "$URL" -o /tmp/aosp_work/system.zip
+          curl --retry 5 --retry-all-errors --connect-timeout 20 -C - -L --fail --silent --show-error "$URL" -o /tmp/aosp_work/system.zip
           python3 -c 'import zipfile; zipfile.ZipFile("/tmp/aosp_work/system.zip").extract("system.img", "/tmp/aosp_work")'
           rm -f /tmp/aosp_work/system.zip
 
@@ -457,7 +457,7 @@ jobs:
           echo "=== Stage 5: Booting Multi-Process Android 13 Graphics Stack (servicemanager + hwservicemanager + surfaceflinger + vendor EGL/HAL) ==="
           echo "--- Downloading Waydroid ARM64 vendor.img (EGL/SwiftShader/Mesa + HWC + Gralloc) ---"
           VENDOR_URL="https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-20.0-20261022-MAINLINE-waydroid_arm64-vendor.zip/download"
-          curl -fSL "$VENDOR_URL" -o /tmp/aosp_work/vendor.zip
+          curl --retry 5 --retry-all-errors --connect-timeout 20 -C - -fSL "$VENDOR_URL" -o /tmp/aosp_work/vendor.zip
           python3 -c 'import zipfile; zipfile.ZipFile("/tmp/aosp_work/vendor.zip").extract("vendor.img", "/tmp/aosp_work")'
           rm -f /tmp/aosp_work/vendor.zip
           mkdir -p /tmp/aosp_work/vendor_fs
