@@ -1050,7 +1050,7 @@ jobs:
           fi
           timeout 100 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 1024M \
-            -cpu cortex-a53 -smp 4 \
+            -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \
