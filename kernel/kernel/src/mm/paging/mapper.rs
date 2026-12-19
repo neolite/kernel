@@ -316,16 +316,16 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             if self.leaf_entry(va).is_some() {
                 return Err("owned range already mapped");
             }
-            if src_mapper.leaf_entry(va).is_none() {
-                return Err("source range is not fully populated");
-            }
         }
         let result = (|| {
             unsafe { self.prepare_range(virt, len) }?;
             for va in (start..end).step_by(P::PAGE_SIZE) {
-                let src_phys = src_mapper
-                    .translate(va)
-                    .ok_or("source page disappeared during clone")?;
+                let Some(src_entry) = src_mapper.leaf_entry(va) else {
+                    continue;
+                };
+                let Some(src_phys) = src_mapper.translate(va) else {
+                    continue;
+                };
                 let frame = self
                     .allocator
                     .alloc_frame()
@@ -344,6 +344,27 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
                             .expect("return unpublished frame");
                     }
                     return Err(e);
+                }
+                // Preserve per-page permissions (e.g. RX code vs RW data) from the parent PTE.
+                #[cfg(target_arch = "aarch64")]
+                {
+                    const OA_MASK: usize = 0x0000_FFFF_FFFF_F000;
+                    let mut table = self.root_addr;
+                    for level in 0..P::LEVELS {
+                        if let Ok(ptr) = Self::entry_ptr(table, va, level) {
+                            if level == P::LEVELS - 1 {
+                                let preserved =
+                                    (src_entry & !OA_MASK) | (frame.into_raw() & OA_MASK);
+                                unsafe { ptr.write(preserved) };
+                            } else if let Some(next) = P::table_address(unsafe { ptr.read() }) {
+                                table = next;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
             Ok(())
