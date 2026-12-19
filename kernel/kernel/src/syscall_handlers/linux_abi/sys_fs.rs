@@ -12,6 +12,51 @@ const LINUX_EBADF: isize = -9;
 const LINUX_EFAULT: isize = -14;
 const LINUX_EINVAL: isize = -22;
 
+fn write_synthetic_dev_file(dev_path: &[u8], content: &[u8]) -> Option<i32> {
+    let wfd = vfs_syscalls::open(
+        dev_path.as_ptr() as *const c_char,
+        libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+        0o644,
+    );
+    if wfd < 0 {
+        return None;
+    }
+    let _ = vfs_syscalls::write(wfd, content.as_ptr(), content.len());
+    let _ = vfs_syscalls::lseek(wfd, 0, libc::SEEK_SET);
+    Some(wfd)
+}
+
+fn try_open_synthetic_proc(path: &str) -> Option<i32> {
+    match path {
+        "/proc/self/maps" | "/proc/1/maps" => {
+            #[cfg(paging)]
+            let maps = crate::scheduler::current_thread()
+                .process()
+                .map(|p| p.address_space().format_proc_maps())
+                .unwrap_or_default();
+            #[cfg(not(paging))]
+            let maps = alloc::string::String::new();
+            write_synthetic_dev_file(b"/dev/.proc_maps\0", maps.as_bytes())
+        }
+        "/proc/cpuinfo" => {
+            let info = b"processor\t: 0\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 1\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 2\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 3\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 4\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 5\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 6\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 7\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\n";
+            write_synthetic_dev_file(b"/dev/.proc_cpuinfo\0", info)
+        }
+        "/proc/meminfo" => {
+            let info = b"MemTotal:         524288 kB\nMemFree:          400000 kB\nMemAvailable:     400000 kB\n";
+            write_synthetic_dev_file(b"/dev/.proc_meminfo\0", info)
+        }
+        "/proc/self/stat" | "/proc/1/stat" => {
+            let info = b"1 (dalvikvm64) R 0 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
+            write_synthetic_dev_file(b"/dev/.proc_stat\0", info)
+        }
+        "/proc/self/cmdline" | "/proc/1/cmdline" => {
+            write_synthetic_dev_file(b"/dev/.proc_cmdline\0", b"dalvikvm64\0")
+        }
+        _ => None,
+    }
+}
+
 // Linux AArch64 asm-generic struct stat (128 bytes).
 #[repr(C)]
 #[derive(Default)]
@@ -112,6 +157,9 @@ pub mod sys_openat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
+        if let Some(fd) = try_open_synthetic_proc(path_str) {
+            return fd as usize;
+        }
         if dirfd != AT_FDCWD && !path_str.starts_with('/') {
             log::warn!(
                 "linux_abi: openat relative to dirfd={} path={}",

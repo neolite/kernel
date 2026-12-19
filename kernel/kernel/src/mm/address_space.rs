@@ -350,6 +350,37 @@ impl AddressSpace {
         }
     }
 
+    #[cfg(paging)]
+    pub fn format_proc_maps(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let state = self.state.irqsave_lock();
+        let mut out = alloc::string::String::new();
+        for (_, vma) in state.vmas.iter() {
+            let r = if vma.flags().contains(MemFlags::READ) { 'r' } else { '-' };
+            let w = if vma.flags().contains(MemFlags::WRITE) { 'w' } else { '-' };
+            let x = if vma.flags().contains(MemFlags::EXECUTE) { 'x' } else { '-' };
+            let label = if state
+                .user_stack
+                .is_some_and(|s| vma.start() <= s.bottom() && vma.end() >= s.top())
+            {
+                "[stack]"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{:08x}-{:08x} {}{}{}p 00000000 00:00 0 {}",
+                vma.start(),
+                vma.end(),
+                r,
+                w,
+                x,
+                label
+            );
+        }
+        out
+    }
+
     fn validate_range(&self, start: usize, end: usize) -> Result<(), error::Error> {
         if start >= end || end > self.user_end() {
             return Err(error::code::EINVAL);

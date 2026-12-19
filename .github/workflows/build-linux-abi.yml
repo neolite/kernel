@@ -199,10 +199,46 @@ jobs:
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
 
-          # Switch /sbin/init to Android 13 dalvikvm64 (standalone ART JVM!)
-          printf 'rm /sbin/init\nsymlink /sbin/init /system/apex/com.android.art/bin/dalvikvm64\n' | debugfs -w /tmp/aosp_work/system.img || true
+          # Build a tiny zero-.bss EL0 launcher that execs dalvikvm64 -XXlib:libart.so -Xnoimage-dex2oat -Xusejit:false -showversion!
+          cat > /tmp/aosp_work/run_art.c <<'RUNARTC'
+          static inline long sc3(long n, long a0, long a1, long a2) {
+              register long x8 __asm__("x8") = n;
+              register long x0 __asm__("x0") = a0;
+              register long x1 __asm__("x1") = a1;
+              register long x2 __asm__("x2") = a2;
+              __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1),"r"(x2),"r"(x8) : "memory");
+              return x0;
+          }
+          void _start(void) {
+              const char *path = "/system/apex/com.android.art/bin/dalvikvm64";
+              const char *argv[] = {
+                  "dalvikvm64",
+                  "-XXlib:libart.so",
+                  "-Xnoimage-dex2oat",
+                  "-Xusejit:false",
+                  "-Xbootclasspath:/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar",
+                  "-showversion",
+                  0
+              };
+              const char *envp[] = {
+                  "ANDROID_ROOT=/system",
+                  "ANDROID_DATA=/data",
+                  "ANDROID_ART_ROOT=/apex/com.android.art",
+                  "ANDROID_I18N_ROOT=/apex/com.android.i18n",
+                  "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
+                  "LD_LIBRARY_PATH=/system/lib64:/apex/com.android.art/lib64",
+                  0
+              };
+              sc3(221, (long)path, (long)argv, (long)envp);
+              sc3(94, 42, 0, 0);
+          }
+          RUNARTC
+          if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null); then
+            aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -Wl,-z,max-page-size=4096 -O2 -o /tmp/aosp_work/run_art /tmp/aosp_work/run_art.c
+            printf 'rm /sbin/init\nrm /system/bin/run_art\nwrite /tmp/aosp_work/run_art /system/bin/run_art\nsymlink /sbin/init /system/bin/run_art\n' | debugfs -w /tmp/aosp_work/system.img || true
+          fi
 
-          echo "=== Stage 1 ART Verification: Booting Android 13 dalvikvm64 ==="
+          echo "=== Stage 2 ART Verification: Booting Android 13 dalvikvm64 -XXlib:libart.so -showversion ==="
           timeout 25 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
