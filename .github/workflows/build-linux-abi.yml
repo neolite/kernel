@@ -48,12 +48,12 @@ jobs:
           gn gen "$OUT_DIR" --args='board="qemu_virt64_aarch64" build_type="debug" syscall_mode="linux_abi"'
           ninja -C "$OUT_DIR" kernel/kernel:linux_abi
 
-      - name: Smoke-boot in QEMU (8s)
+      - name: Smoke-boot in QEMU (20s)
         run: |
           OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
           ls -la "$OUT_DIR/bin"
           cat "$OUT_DIR/bin/linux_app_runner-qemu.sh"
-          timeout 8 "$OUT_DIR/bin/linux_app_runner-qemu.sh" || true
+          timeout 20 "$OUT_DIR/bin/linux_app_runner-qemu.sh" || true
 
       - name: Collect runnable artifacts
         run: |

@@ -312,7 +312,7 @@ macro_rules! syscall_table {
                         ctx.args[4],
                         ctx.args[5]
                     );
-                    return (-(libc::ENOSYS as isize)) as usize;
+                    return (-38isize) as usize; // Linux -ENOSYS
                 }
             }
         }
@@ -1253,20 +1253,36 @@ syscall_table! {
 #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
 syscall_table! {
     (Mmap, sys_mmap),
+    (Mprotect, sys_mprotect),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
+    (Openat, sys_openat),
+    (Faccessat, sys_faccessat),
+    (Newfstatat, sys_newfstatat),
+    (Fstat, sys_fstat),
+    (Pread64, sys_pread64),
     (Write, sys_write),
     (Writev, sys_writev),
     (Read, read),
     (Close, close),
     (Lseek, lseek),
     (Ioctl, ioctl),
+    (Fcntl, fcntl),
     (Exit, sys_exit),
     (ExitGroup, sys_exit),
     (SetTidAddress, sys_set_tid_address),
+    (SetRobustList, sys_set_robust_list),
+    (Rseq, sys_rseq),
     (Getpid, sys_getpid),
     (Getppid, sys_getppid),
     (Gettid, sys_gettid),
+    (Getuid, sys_getuid),
+    (Geteuid, sys_getuid),
+    (Getgid, sys_getuid),
+    (Getegid, sys_getuid),
+    (Uname, sys_uname),
+    (Getrandom, sys_getrandom),
+    (Prlimit64, sys_prlimit64),
     (ClockGettime, clock_gettime),
     (Getcwd, getcwd),
     (Chdir, chdir),

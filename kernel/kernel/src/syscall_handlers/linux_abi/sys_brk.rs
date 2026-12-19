@@ -12,12 +12,67 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::syscall_handlers::Context;
+use crate::{mm::MemFlags, scheduler, sync::SpinLock, syscall_handlers::Context};
+
+const PAGE_SIZE: usize = 4096;
+const HEAP_MAX_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+
+struct BrkState {
+    base: usize,
+    cur: usize,
+    limit: usize,
+}
+
+static BRK_STATE: SpinLock<BrkState> = SpinLock::new(BrkState {
+    base: 0,
+    cur: 0,
+    limit: 0,
+});
+
+fn ensure_heap_initialized(state: &mut BrkState) -> bool {
+    if state.base != 0 {
+        return true;
+    }
+    #[cfg(paging)]
+    {
+        let thread = scheduler::current_thread();
+        let Some(proc) = thread.process() else {
+            return false;
+        };
+        let aspace = proc.address_space();
+        let Some(start) = aspace.find_free_range(HEAP_MAX_SIZE, PAGE_SIZE) else {
+            return false;
+        };
+        let end = start + HEAP_MAX_SIZE;
+        let flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        if aspace.reserve_anonymous(start, end, flags).is_err() {
+            return false;
+        }
+        state.base = start;
+        state.cur = start;
+        state.limit = end;
+        true
+    }
+    #[cfg(not(paging))]
+    {
+        false
+    }
+}
 
 #[inline]
 pub fn do_brk(heap_end: usize) -> isize {
-    log::warn!("linux_abi: brk({:#x}) -> -ENOSYS", heap_end);
-    -(libc::ENOSYS as isize)
+    let mut state = BRK_STATE.irqsave_lock();
+    if !ensure_heap_initialized(&mut state) {
+        return -12; // -ENOMEM
+    }
+    if heap_end == 0 {
+        return state.cur as isize;
+    }
+    if heap_end < state.base || heap_end > state.limit {
+        return state.cur as isize;
+    }
+    state.cur = heap_end;
+    state.cur as isize
 }
 
 #[inline]

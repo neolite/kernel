@@ -12,11 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::syscall_handlers::Context;
+use crate::{scheduler, syscall_handlers::Context};
+
+const PAGE_SIZE: usize = 4096;
 
 #[inline]
 pub fn do_munmap(addr: usize, length: usize) -> isize {
-    log::warn!("linux_abi: munmap(addr={:#x}, len={:#x}) -> 0", addr, length);
+    if length == 0 {
+        return 0;
+    }
+    let aligned_len = (length.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+    #[cfg(paging)]
+    {
+        let thread = scheduler::current_thread();
+        if let Some(proc) = thread.process() {
+            proc.address_space().release_image(addr, aligned_len);
+            #[cfg(target_arch = "aarch64")]
+            crate::arch::mmu::flush_tlb_all_inner_shareable();
+        }
+    }
+    #[cfg(not(paging))]
+    {
+        let _ = (addr, aligned_len);
+    }
     0
 }
 
