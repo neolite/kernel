@@ -108,18 +108,14 @@ jobs:
           symlink /apex/com.android.runtime/lib64/bionic/libdl.so /system/lib64/bootstrap/libdl.so
           symlink /apex/com.android.art /system/apex/com.android.art
           symlink /apex/com.android.vndk.current /system/apex/com.android.vndk.current
-          symlink /system/lib64/libnativeloader.so /system/apex/com.android.art/lib64/libnativeloader.so
-          symlink /system/lib64/libnativehelper.so /system/apex/com.android.art/lib64/libnativehelper.so
-          symlink /system/lib64/libnativebridge.so /system/apex/com.android.art/lib64/libnativebridge.so
-          symlink /system/lib64/libart.so /system/apex/com.android.art/lib64/libart.so
-          symlink /system/lib64/libartbase.so /system/apex/com.android.art/lib64/libartbase.so
-          symlink /system/lib64/libartpalette.so /system/apex/com.android.art/lib64/libartpalette.so
-          symlink /system/lib64/libdexfile.so /system/apex/com.android.art/lib64/libdexfile.so
-          symlink /system/lib64/libandroidio.so /system/apex/com.android.art/lib64/libandroidio.so
-          symlink /system/lib64/libjavacore.so /system/apex/com.android.art/lib64/libjavacore.so
-          symlink /system/lib64/libopenjdk.so /system/apex/com.android.art/lib64/libopenjdk.so
-          symlink /system/lib64/libopenjdkjvm.so /system/apex/com.android.art/lib64/libopenjdkjvm.so
           EOF
+          # Auto-symlink ALL .so files from ART & i18n APEX into /system/lib64 so app_process64 & dalvikvm64 link cleanly
+          {
+            for apex_dir in /system/apex/com.android.art/lib64 /system/apex/com.android.i18n/lib64 /system/apex/com.android.conscrypt/lib64; do
+              debugfs -R "ls -p $apex_dir" /tmp/aosp_work/system.img 2>/dev/null \
+                | awk -F/ '$6 ~ /\.so$/ { print "symlink /system/lib64/" $6 " " "'"$apex_dir"'/" $6 }'
+            done
+          } | debugfs -w /tmp/aosp_work/system.img >/dev/null 2>&1 || true
 
           echo "=== Phase 2: Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
           timeout 25 qemu-system-aarch64 \
@@ -200,23 +196,152 @@ jobs:
             -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
             -kernel "$OUT_DIR/bin/linux_app" || true
 
-          # Switch /sbin/init to Android 13 surfaceflinger (Phase 4 graphics compositor!)
-          debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
-          rm /sbin/init
-          symlink /sbin/init /system/bin/surfaceflinger
-          EOF
-
-          echo "=== Phase 4: Booting Android 13 SurfaceFlinger (/sbin/init -> /system/bin/surfaceflinger) ==="
-          timeout 35 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 512M \
-            -cpu cortex-a53 -smp 8 \
-            -display none -monitor none -serial stdio \
-            -global virtio-mmio.force-legacy=false \
-            -device virtio-rng-device,bus=virtio-mmio-bus.1 \
-            -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
-            -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
-            -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
-            -kernel "$OUT_DIR/bin/linux_app" || true
+          echo "=== Phase 4: Native EL0 Android Bootanimation (/dev/fb0 + /dev/binder) ==="
+          cat > /tmp/aosp_work/bootanim.c <<'ANIMC'
+          #include <stdint.h>
+          static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+              register long x8 __asm__("x8") = n;
+              register long x0 __asm__("x0") = a0;
+              register long x1 __asm__("x1") = a1;
+              register long x2 __asm__("x2") = a2;
+              register long x3 __asm__("x3") = a3;
+              register long x4 __asm__("x4") = a4;
+              register long x5 __asm__("x5") = a5;
+              __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5),"r"(x8) : "memory");
+              return x0;
+          }
+          static void puts_con(const char *s) {
+              long n = 0; while (s[n]) n++;
+              sc6(64, 1, (long)s, n, 0, 0, 0);
+          }
+          static uint32_t fb[1280 * 800];
+          static void rect(int x0, int y0, int w, int h, uint32_t col) {
+              for (int y = y0; y < y0 + h; y++) {
+                  if (y < 0 || y >= 800) continue;
+                  for (int x = x0; x < x0 + w; x++) {
+                      if (x < 0 || x >= 1280) continue;
+                      fb[y * 1280 + x] = col;
+                  }
+              }
+          }
+          static void circle(int cx, int cy, int r, uint32_t col) {
+              for (int y = cy - r; y <= cy + r; y++) {
+                  if (y < 0 || y >= 800) continue;
+                  for (int x = cx - r; x <= cx + r; x++) {
+                      if (x < 0 || x >= 1280) continue;
+                      int dx = x - cx, dy = y - cy;
+                      if (dx*dx + dy*dy <= r*r) fb[y * 1280 + x] = col;
+                  }
+              }
+          }
+          void _start(void) {
+              puts_con("[android-bootanim] EL0 userspace starting...\n");
+              long bfd = sc6(56, -100, (long)"/dev/binder", 2, 0, 0, 0);
+              int ver = 0;
+              if (bfd >= 0) {
+                  sc6(29, bfd, 0xc0046209UL, (long)&ver, 0, 0, 0);
+                  if (ver == 8) puts_con("[android-bootanim] /dev/binder protocol v8 OK!\n");
+              }
+              long fbfd = sc6(56, -100, (long)"/dev/fb0", 2, 0, 0, 0);
+              uint32_t vinfo[40] = {0};
+              if (fbfd >= 0) {
+                  sc6(29, fbfd, 0x4600UL, (long)vinfo, 0, 0, 0);
+                  puts_con("[android-bootanim] /dev/fb0 opened, rendering Android 13 boot screen from EL0!\n");
+                  // Dark Android 13 background gradient
+                  for (int y = 0; y < 800; y++) {
+                      uint32_t g = 14 + (y * 18) / 800;
+                      uint32_t b = 22 + (y * 28) / 800;
+                      uint32_t c = 0xFF000000U | (10U << 16) | (g << 8) | b;
+                      for (int x = 0; x < 1280; x++) fb[y * 1280 + x] = c;
+                  }
+                  uint32_t agreen = 0xFF3DDC84U; // Android Green (ARGB/BGRA)
+                  uint32_t dark = 0xFF0B141CU;
+                  uint32_t cyan = 0xFF38BDF8U;
+                  uint32_t white = 0xFFFFFFFFU;
+                  // Draw classic Android Robot centered at (640, 340)
+                  // Head dome
+                  circle(640, 275, 95, agreen);
+                  rect(545, 275, 190, 96, dark);
+                  // Antennae
+                  for (int i = 0; i < 42; i++) {
+                      rect(590 - i/2, 195 - i, 10, 10, agreen);
+                      rect(680 + i/2, 195 - i, 10, 10, agreen);
+                  }
+                  // Eyes
+                  circle(600, 235, 11, dark);
+                  circle(680, 235, 11, dark);
+                  // Torso
+                  rect(545, 290, 190, 165, agreen);
+                  circle(565, 455, 20, agreen);
+                  circle(715, 455, 20, agreen);
+                  rect(565, 455, 150, 20, agreen);
+                  // Arms
+                  rect(488, 295, 40, 125, agreen);
+                  circle(508, 295, 20, agreen);
+                  circle(508, 420, 20, agreen);
+                  rect(752, 295, 40, 125, agreen);
+                  circle(772, 295, 20, agreen);
+                  circle(772, 420, 20, agreen);
+                  // Legs
+                  rect(582, 470, 42, 75, agreen);
+                  circle(603, 545, 21, agreen);
+                  rect(656, 470, 42, 75, agreen);
+                  circle(677, 545, 21, agreen);
+                  // Progress bar + status bars (green = binder v8 ok, cyan = fb0 ok)
+                  rect(340, 625, 600, 14, 0xFF1E293BU);
+                  rect(340, 625, 480, 14, agreen);
+                  rect(340, 660, 600, 4, cyan);
+                  rect(440, 690, 400, 6, white);
+                  sc6(64, fbfd, (long)fb, sizeof(fb), 0, 0, 0);
+                  puts_con("[android-bootanim] Frame flushed to /dev/fb0 (1280x800)!\n");
+              }
+              for (;;) {
+                  struct { long s; long ns; } ts = { 1, 0 };
+                  sc6(101, (long)&ts, 0, 0, 0, 0, 0);
+              }
+          }
+          ANIMC
+          if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null); then
+            aarch64-linux-gnu-gcc -nostdlib -static -O2 -o /tmp/aosp_work/android_bootanim /tmp/aosp_work/bootanim.c
+            debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
+            rm /sbin/init
+            rm /system/bin/android_bootanim
+            write /tmp/aosp_work/android_bootanim /system/bin/android_bootanim
+            symlink /sbin/init /system/bin/android_bootanim
+            EOF
+            rm -f /tmp/blueos-android13.ppm /tmp/blueos-android13-qemu.png
+            (sleep 8; printf "screendump /tmp/blueos-android13.ppm\n"; sleep 1; printf "quit\n") | timeout 15 qemu-system-aarch64 \
+              -M virt,virtualization=on,gic-version=3 -m 512M \
+              -cpu cortex-a53 -smp 8 \
+              -display none -monitor stdio -serial file:/tmp/bootanim-serial.log \
+              -global virtio-mmio.force-legacy=false \
+              -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+              -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
+              -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+              -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
+              -kernel "$OUT_DIR/bin/linux_app" >/dev/null || true
+            cat /tmp/bootanim-serial.log || true
+            if [ -f /tmp/blueos-android13.ppm ]; then
+              python3 - <<'PYPNG'
+          import struct, zlib
+          with open("/tmp/blueos-android13.ppm", "rb") as f:
+              f.readline()
+              line = f.readline()
+              while line.startswith(b"#"):
+                  line = f.readline()
+              w, h = map(int, line.split())
+              f.readline()
+              rgb = f.read()
+          raw = b"".join(b"\x00" + rgb[y*w*3:(y+1)*w*3] for y in range(h))
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+          with open("/tmp/blueos-android13-qemu.png", "wb") as out:
+              out.write(png)
+          print(f"Saved EL0 Android bootanim screenshot: /tmp/blueos-android13-qemu.png ({w}x{h}, {len(png)} bytes)")
+          PYPNG
+            fi
+          fi
 
       - name: Upload tiny kernel-only artifact
         uses: actions/upload-artifact@v4

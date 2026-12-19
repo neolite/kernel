@@ -310,18 +310,22 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
     }
 
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
+        const LINUX_FBIOGET_VSCREENINFO: u32 = 0x4600;
+        const LINUX_FBIOPUT_VSCREENINFO: u32 = 0x4601;
+        const LINUX_FBIOGET_FSCREENINFO: u32 = 0x4602;
+        const LINUX_FBIOPAN_DISPLAY: u32 = 0x4606;
         match request {
-            req if req == FBIOGET_FSCREENINFO => {
+            req if req == FBIOGET_FSCREENINFO || req == LINUX_FBIOGET_FSCREENINFO => {
                 let fixed_info = self.ops.read().fixed_info()?;
                 unsafe { store_user_fixed_info(arg as *mut FramebufferFixedInfo, &fixed_info) }
             }
-            req if req == FBIOGET_VSCREENINFO => {
+            req if req == FBIOGET_VSCREENINFO || req == LINUX_FBIOGET_VSCREENINFO => {
                 let variable_info = self.ops.read().variable_info()?;
                 unsafe {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &variable_info)
                 }
             }
-            req if req == FBIOPUT_VSCREENINFO => {
+            req if req == FBIOPUT_VSCREENINFO || req == LINUX_FBIOPUT_VSCREENINFO => {
                 let requested_info =
                     unsafe { load_user_variable_info(arg as *const FramebufferVariableInfo)? };
                 let effective_info = self.ops.write().set_variable_info(&requested_info)?;
@@ -329,6 +333,7 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &effective_info)
                 }
             }
+            LINUX_FBIOPAN_DISPLAY => Ok(()),
             _ => Err(ErrorKind::InvalidData),
         }
     }
