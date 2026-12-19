@@ -22,7 +22,7 @@ pub(super) mod sys_munmap;
 pub(super) use sys_android::{
     sys_clock_getres, sys_clock_gettime, sys_dup, sys_dup3, sys_epoll_create1, sys_epoll_ctl,
     sys_epoll_pwait, sys_eventfd2, sys_fstatfs, sys_ftruncate, sys_futex, sys_getrlimit,
-    sys_gettimeofday, sys_kill,
+    sys_getrusage, sys_gettimeofday, sys_kill,
     sys_madvise, sys_memfd_create, sys_mkdirat, sys_noop_zero, sys_pipe2, sys_prctl,
     sys_readlinkat, sys_rt_tgsigqueueinfo, sys_sched_getaffinity, sys_sched_getparam,
     sys_sched_getscheduler, sys_sigaltstack, sys_statfs, sys_sysinfo, sys_tgkill,
@@ -34,5 +34,8 @@ pub(super) use sys_basic::{
     sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_set_robust_list, sys_set_tid_address, sys_setpgid,
     sys_setsid, sys_socket, sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
 };
-pub(super) use sys_fs::{sys_faccessat, sys_fstat, sys_newfstatat, sys_openat, sys_pread64};
+pub(super) use sys_fs::{
+    sys_faccessat, sys_fstat, sys_getdents64, sys_newfstatat, sys_openat, sys_pread64,
+    sys_pwrite64, sys_renameat2, sys_statx,
+};
 pub(super) use sys_mmap::{sys_mprotect, sys_mremap};

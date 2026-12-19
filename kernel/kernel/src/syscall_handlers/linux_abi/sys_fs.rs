@@ -255,3 +255,196 @@ pub mod sys_pread64 {
         n as usize
     }
 }
+
+pub mod sys_pwrite64 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            fd,
+            i32,
+            buf,
+            *const u8,
+            count,
+            usize,
+            offset,
+            i64
+        );
+        if buf.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let saved = vfs_syscalls::lseek(fd, 0, libc::SEEK_CUR);
+        if vfs_syscalls::lseek(fd, offset, libc::SEEK_SET) < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        let n = vfs_syscalls::write(fd, buf, count);
+        if saved >= 0 {
+            let _ = vfs_syscalls::lseek(fd, saved, libc::SEEK_SET);
+        }
+        n as usize
+    }
+}
+
+pub mod sys_getdents64 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, dirp, *mut u8, count, usize);
+        if dirp.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        if count < 24 {
+            return LINUX_EINVAL as usize;
+        }
+        let mut kbuf = alloc::vec![0u8; count.min(4096)];
+        let n = vfs_syscalls::getdents(fd, kbuf.as_mut_ptr(), kbuf.len());
+        if n <= 0 {
+            if n == 0 {
+                return 0;
+            }
+            return LINUX_EBADF as usize;
+        }
+        let total = n as usize;
+        let mut src_off = 0usize;
+        let mut dst_off = 0usize;
+        let name_off = crate::vfs::dirent::Dirent::NAME_OFFSET;
+        while src_off + name_off <= total {
+            let d_ino = unsafe {
+                core::ptr::read_unaligned(kbuf.as_ptr().add(src_off) as *const libc::ino_t)
+            } as u64;
+            let d_off = unsafe {
+                core::ptr::read_unaligned(
+                    kbuf.as_ptr()
+                        .add(src_off + core::mem::offset_of!(libc::dirent, d_off))
+                        as *const libc::off_t,
+                )
+            } as i64;
+            let bk_reclen = unsafe {
+                core::ptr::read_unaligned(
+                    kbuf.as_ptr()
+                        .add(src_off + core::mem::offset_of!(libc::dirent, d_reclen))
+                        as *const u16,
+                )
+            } as usize;
+            let d_type = unsafe {
+                *kbuf
+                    .as_ptr()
+                    .add(src_off + core::mem::offset_of!(libc::dirent, d_type))
+            };
+            if bk_reclen == 0 || src_off + bk_reclen > total {
+                break;
+            }
+            let name_slice = &kbuf[src_off + name_off..src_off + bk_reclen];
+            let name_len = name_slice
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_slice.len());
+            let linux_reclen = (19 + name_len + 1 + 7) & !7;
+            if dst_off + linux_reclen > count {
+                break;
+            }
+            unsafe {
+                let p = dirp.add(dst_off);
+                core::ptr::write_bytes(p, 0, linux_reclen);
+                core::ptr::write_unaligned(p as *mut u64, d_ino);
+                core::ptr::write_unaligned(p.add(8) as *mut i64, d_off);
+                core::ptr::write_unaligned(p.add(16) as *mut u16, linux_reclen as u16);
+                *p.add(18) = d_type;
+                core::ptr::copy_nonoverlapping(name_slice.as_ptr(), p.add(19), name_len);
+                *p.add(19 + name_len) = 0;
+            }
+            dst_off += linux_reclen;
+            src_off += bk_reclen;
+        }
+        dst_off
+    }
+}
+
+pub mod sys_statx {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            dirfd,
+            i32,
+            pathname,
+            *const c_char,
+            flags,
+            i32,
+            _mask,
+            u32,
+            statxbuf,
+            *mut u8
+        );
+        if statxbuf.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let mut bk_stat = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
+        let empty_path = !pathname.is_null() && unsafe { *pathname } == 0;
+        let ok = if (flags & AT_EMPTY_PATH) != 0 && empty_path {
+            vfs_syscalls::fstat(dirfd, &mut bk_stat) == 0
+        } else if !pathname.is_null() {
+            vfs_syscalls::stat(pathname, &mut bk_stat) == 0
+        } else {
+            false
+        };
+        if !ok {
+            return LINUX_ENOENT as usize;
+        }
+        unsafe {
+            core::ptr::write_bytes(statxbuf, 0, 256);
+            // stx_mask (offset 0) = STATX_BASIC_STATS (0x7ff)
+            core::ptr::write_unaligned(statxbuf.add(0) as *mut u32, 0x7ff);
+            // stx_blksize (offset 4)
+            core::ptr::write_unaligned(statxbuf.add(4) as *mut u32, bk_stat.st_blksize as u32);
+            // stx_nlink (offset 16)
+            core::ptr::write_unaligned(statxbuf.add(16) as *mut u32, bk_stat.st_nlink as u32);
+            // stx_uid (offset 20), stx_gid (offset 24)
+            core::ptr::write_unaligned(statxbuf.add(20) as *mut u32, bk_stat.st_uid as u32);
+            core::ptr::write_unaligned(statxbuf.add(24) as *mut u32, bk_stat.st_gid as u32);
+            // stx_mode (offset 28)
+            core::ptr::write_unaligned(statxbuf.add(28) as *mut u16, bk_stat.st_mode as u16);
+            // stx_ino (offset 32)
+            core::ptr::write_unaligned(statxbuf.add(32) as *mut u64, bk_stat.st_ino as u64);
+            // stx_size (offset 40)
+            core::ptr::write_unaligned(statxbuf.add(40) as *mut u64, bk_stat.st_size as u64);
+            // stx_blocks (offset 48)
+            core::ptr::write_unaligned(statxbuf.add(48) as *mut u64, bk_stat.st_blocks as u64);
+        }
+        0
+    }
+}
+
+pub mod sys_renameat2 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _olddirfd,
+            i32,
+            oldpath,
+            *const c_char,
+            _newdirfd,
+            i32,
+            newpath,
+            *const c_char
+        );
+        if oldpath.is_null() || newpath.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        if vfs_syscalls::rename(oldpath, newpath) < 0 {
+            return LINUX_ENOENT as usize;
+        }
+        0
+    }
+}

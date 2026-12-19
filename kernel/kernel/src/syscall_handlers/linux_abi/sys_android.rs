@@ -40,24 +40,34 @@ pub mod sys_futex {
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
-                let cur = unsafe { (*uaddr).load(Ordering::SeqCst) };
-                if cur != val {
-                    return LINUX_EAGAIN as usize;
-                }
-                let ticks = if !timeout.is_null() {
+                let tick = if !timeout.is_null() {
                     let ts = unsafe { core::ptr::read(timeout) };
                     let ms = (ts.tv_sec.max(0) as u64)
                         .saturating_mul(1000)
                         .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
-                    (ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64) / 1000).max(1) as usize
+                    let ticks =
+                        (ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64) / 1000).max(1)
+                            as usize;
+                    time::Tick(ticks)
                 } else {
-                    1
+                    time::Tick(blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize * 5)
                 };
-                scheduler::suspend_me_for::<()>(time::Tick(ticks), None);
-                0
+                match crate::sync::atomic_wait::atomic_wait_u32(unsafe { &*uaddr }, val, tick) {
+                    Ok(()) => 0,
+                    Err(e) if e == crate::error::code::EAGAIN => LINUX_EAGAIN as usize,
+                    Err(e) if e == crate::error::code::ETIMEDOUT => (-110isize) as usize, // -ETIMEDOUT
+                    Err(_) => LINUX_EINVAL as usize,
+                }
             }
             // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
-            1 | 10 => 0,
+            1 | 10 => {
+                let n = crate::sync::atomic_wait::atomic_wake_addr(
+                    uaddr as usize,
+                    (val as usize).max(1),
+                )
+                .unwrap_or(0);
+                n
+            }
             _ => LINUX_ENOSYS as usize,
         }
     }
@@ -669,6 +679,22 @@ pub mod sys_gettimeofday {
                 *tz.add(0) = 0;
                 *tz.add(1) = 0;
             }
+        }
+        0
+    }
+}
+
+pub mod sys_getrusage {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _who, i32, usage, *mut u8);
+        if usage.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        unsafe {
+            core::ptr::write_bytes(usage, 0, 144);
         }
         0
     }

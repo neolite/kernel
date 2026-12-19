@@ -188,7 +188,22 @@ jobs:
           EOF
 
           echo "=== Phase 3b: Booting Android 13 ART (/sbin/init -> /system/bin/app_process64) ==="
-          timeout 20 qemu-system-aarch64 \
+          timeout 25 qemu-system-aarch64 \
+            -M virt,virtualization=on,gic-version=3 -m 512M \
+            -cpu cortex-a53 -smp 8 \
+            -display none -monitor none -serial stdio \
+            -global virtio-mmio.force-legacy=false \
+            -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+            -drive "file=/tmp/aosp_work/system.img,if=none,format=raw,snapshot=on,id=hd" \
+            -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+            -device virtio-gpu-device,bus=virtio-mmio-bus.4 \
+            -kernel "$OUT_DIR/bin/linux_app" || true
+
+          # Switch /sbin/init to Android 13 dalvikvm64 (standalone ART JVM!)
+          printf 'rm /sbin/init\nsymlink /sbin/init /system/apex/com.android.art/bin/dalvikvm64\n' | debugfs -w /tmp/aosp_work/system.img || true
+
+          echo "=== Stage 1 ART Verification: Booting Android 13 dalvikvm64 ==="
+          timeout 25 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \

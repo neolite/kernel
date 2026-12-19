@@ -192,6 +192,96 @@ pub fn atomic_wake(atom: &AtomicUsize, how_many: usize) -> Result<usize, Error> 
     Ok(woken)
 }
 
+pub fn atomic_wait_u32(
+    atom: &core::sync::atomic::AtomicU32,
+    val: u32,
+    timeout: Tick,
+) -> Result<(), Error> {
+    let current_val = atom.load(Ordering::Acquire);
+    if current_val != val {
+        return Err(code::EAGAIN);
+    }
+    let mut w = EntryListHead::lock();
+    let current_val = atom.load(Ordering::Acquire);
+    if current_val != val {
+        return Err(code::EAGAIN);
+    }
+    let addr = (atom as *const _ as usize) & 0x00ff_ffff_ffff_ffff;
+    let mut entry = None;
+    for e in ArcListIterator::new(w.get_list_mut(), None) {
+        if e.addr() == addr {
+            entry = Some(e);
+            break;
+        }
+    }
+    let entry = entry.map_or_else(
+        || {
+            let entry = Arc::new(AtomicWaitEntry::new(addr));
+            entry.init();
+            w.insert(entry.clone());
+            entry
+        },
+        |e| unsafe { Arc::clone_from(e) },
+    );
+    let t = scheduler::current_thread();
+    let mut we = entry.pending.lock();
+    we.take_irq_guard(w.get_guard_mut());
+    drop(w);
+    let reached_deadline;
+    with_iou!(|borrowed_wait_entry| {
+        let mut wait_entry = WaitEntry::new(t);
+        borrowed_wait_entry =
+            wait_queue::insert(we.deref_mut(), &mut wait_entry, InsertMode::InsertToEnd).unwrap();
+        reached_deadline = scheduler::suspend_me_for(timeout, Some(we));
+        w = EntryListHead::lock();
+        we = entry.pending.lock();
+        borrowed_wait_entry = we.pop(borrowed_wait_entry).unwrap();
+    });
+    if we.is_empty() {
+        w.detach(&mut entry.clone());
+    }
+    if reached_deadline {
+        return Err(code::ETIMEDOUT);
+    }
+    Ok(())
+}
+
+pub fn atomic_wake_addr(addr: usize, how_many: usize) -> Result<usize, Error> {
+    if how_many == 0 {
+        return Ok(0);
+    }
+    let addr = addr & 0x00ff_ffff_ffff_ffff;
+    let mut woken = 0;
+    let mut w = EntryListHead::lock();
+    let mut entry = None;
+    for e in ArcListIterator::new(w.get_list_mut(), None) {
+        if e.addr() == addr {
+            entry = Some(unsafe { Arc::clone_from(e) });
+            break;
+        }
+    }
+    let Some(entry) = entry else {
+        return Ok(0);
+    };
+    let mut we = entry.pending.lock();
+    we.take_irq_guard(w.get_guard_mut());
+    drop(w);
+    for next in we.iter() {
+        if scheduler::queue_ready_thread(thread::SUSPENDED, next.thread.clone()).is_err() {
+            continue;
+        }
+        woken += 1;
+        if woken == how_many {
+            break;
+        }
+    }
+    drop(we);
+    if woken > 0 {
+        scheduler::yield_me_now_or_later();
+    }
+    Ok(woken)
+}
+
 #[cfg(cortex_m)]
 #[cfg(test)]
 mod tests {
