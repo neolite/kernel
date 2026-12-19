@@ -191,6 +191,15 @@ pub mod sys_openat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
+        if path_str == "/dev/__properties__" {
+            let real = b"/system/etc/android_properties.bin\0";
+            let fd = vfs_syscalls::open(real.as_ptr() as *const c_char, libc::O_RDONLY, 0);
+            if fd < 0 {
+                return LINUX_ENOENT as usize;
+            }
+            record_fd_path(fd, "/system/etc/android_properties.bin");
+            return fd as usize;
+        }
         if let Some(fd) = try_open_synthetic_proc(path_str) {
             return fd as usize;
         }
@@ -235,6 +244,14 @@ pub mod sys_faccessat {
             Err(_) => return LINUX_EINVAL as usize,
         };
         if path_str == "/proc/self/exe" || path_str == "/init" {
+            return 0;
+        }
+        if path_str == "/dev/__properties__" {
+            let real = b"/system/etc/android_properties.bin\0";
+            let mut bk_stat = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
+            if vfs_syscalls::stat(real.as_ptr() as *const c_char, &mut bk_stat) < 0 {
+                return LINUX_ENOENT as usize;
+            }
             return 0;
         }
         if dirfd != AT_FDCWD && !path_str.starts_with('/') {
@@ -318,6 +335,11 @@ pub mod sys_newfstatat {
             let mut exe = super::super::sys_android::get_current_exe_path();
             exe.push('\0');
             if vfs_syscalls::stat(exe.as_ptr() as *const c_char, &mut bk_stat) < 0 {
+                return LINUX_ENOENT as usize;
+            }
+        } else if path_str == "/dev/__properties__" {
+            let real = b"/system/etc/android_properties.bin\0";
+            if vfs_syscalls::stat(real.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;
             }
         } else {

@@ -452,8 +452,106 @@ jobs:
             -kernel "$OUT_DIR/bin/linux_app" || true
 
           echo "=== Stage 5: Booting Multi-Process Android 13 Graphics Stack (servicemanager + hwservicemanager + surfaceflinger) ==="
-          echo "--- Graphics HAL / EGL / bootanimation inventory in system.img ---"
-          printf 'ls /system/bin/hw\nls /system/lib64/egl\nls /system/lib64/hw\nstat /system/bin/bootanimation\n' | debugfs /tmp/aosp_work/system.img 2>&1 | head -n 60 || true
+          python3 - <<'PROPPY'
+          import struct
+
+          PA_SIZE = 128 * 1024
+          HEADER_SIZE = 128
+          PROP_VALUE_MAX = 92
+          buf = bytearray(PA_SIZE)
+          # prop_area header: bytes_used, serial, magic, version
+          # data_[0..20] = root prop_bt, data_[20..112] = dirty_backup_area
+          used = 20 + PROP_VALUE_MAX  # 112 (4-byte aligned)
+
+          def alloc_obj(size):
+              global used
+              off = used
+              used += (size + 3) & ~3
+              return off
+
+          def read_u32(off):
+              return struct.unpack_from("<I", buf, HEADER_SIZE + off)[0]
+
+          def write_u32(off, val):
+              struct.pack_into("<I", buf, HEADER_SIZE + off, val)
+
+          def bt_name(off):
+              nlen = read_u32(off)
+              return bytes(buf[HEADER_SIZE + off + 20 : HEADER_SIZE + off + 20 + nlen])
+
+          def cmp_prop(a, b):
+              if len(a) != len(b):
+                  return -1 if len(a) < len(b) else 1
+              return -1 if a < b else (1 if a > b else 0)
+
+          def new_bt(seg):
+              off = alloc_obj(20 + len(seg) + 1)
+              struct.pack_into("<IIIII", buf, HEADER_SIZE + off, len(seg), 0, 0, 0, 0)
+              buf[HEADER_SIZE + off + 20 : HEADER_SIZE + off + 20 + len(seg)] = seg
+              buf[HEADER_SIZE + off + 20 + len(seg)] = 0
+              return off
+
+          def new_prop_info(name_b, val_b):
+              off = alloc_obj(96 + len(name_b) + 1)
+              serial = (len(val_b) & 0xff) << 24
+              struct.pack_into("<I", buf, HEADER_SIZE + off, serial)
+              buf[HEADER_SIZE + off + 4 : HEADER_SIZE + off + 4 + len(val_b)] = val_b
+              buf[HEADER_SIZE + off + 96 : HEADER_SIZE + off + 96 + len(name_b)] = name_b
+              buf[HEADER_SIZE + off + 96 + len(name_b)] = 0
+              return off
+
+          def add_prop(name, val):
+              name_b = name.encode("utf-8")
+              val_b = val.encode("utf-8")[:PROP_VALUE_MAX - 1]
+              cur = 0  # root prop_bt at data_ offset 0
+              for seg in name_b.split(b"."):
+                  child = read_u32(cur + 16)
+                  if child == 0:
+                      child = new_bt(seg)
+                      write_u32(cur + 16, child)
+                      cur = child
+                      continue
+                  node = child
+                  while True:
+                      c = cmp_prop(seg, bt_name(node))
+                      if c == 0:
+                          cur = node
+                          break
+                      field = 8 if c < 0 else 12  # left=8, right=12
+                      nxt = read_u32(node + field)
+                      if nxt == 0:
+                          nxt = new_bt(seg)
+                          write_u32(node + field, nxt)
+                          cur = nxt
+                          break
+                      node = nxt
+              pi = new_prop_info(name_b, val_b)
+              write_u32(cur + 4, pi)
+
+          props = {
+              "hwservicemanager.ready": "true",
+              "ro.property_service.version": "2",
+              "ro.sf.lcd_density": "320",
+              "debug.sf.nobootanimation": "0",
+              "ro.surface_flinger.use_color_management": "false",
+              "ro.surface_flinger.protected_contents": "false",
+              "ro.surface_flinger.has_wide_color_display": "false",
+              "ro.surface_flinger.has_HDR_display": "false",
+              "ro.hardware.egl": "swiftshader",
+              "ro.hardware.gralloc": "default",
+              "ro.hardware.hwcomposer": "drm",
+              "ro.build.version.sdk": "33",
+              "ro.build.version.release": "13",
+              "sys.boot_completed": "0",
+          }
+          for k, v in props.items():
+              add_prop(k, v)
+          struct.pack_into("<IIII", buf, 0, used, 0, 0x504f5250, 0xfc6ed0ab)
+          with open("/tmp/aosp_work/android_properties.bin", "wb") as f:
+              f.write(buf)
+          print(f"Built /tmp/aosp_work/android_properties.bin ({len(props)} props, {used} bytes used)")
+          PROPPY
+          printf 'rm /system/etc/android_properties.bin\nwrite /tmp/aosp_work/android_properties.bin /system/etc/android_properties.bin\n' | debugfs -w /tmp/aosp_work/system.img || true
           cat > /tmp/aosp_work/gfx_init.c <<'GFXINITC'
           static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
               register long x8 __asm__("x8") = n;
