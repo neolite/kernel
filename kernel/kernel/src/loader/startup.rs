@@ -62,7 +62,7 @@ pub enum StartupError {
 
 /// ELF auxiliary-vector entries shared by flat and paged startup stacks.
 pub struct ElfAuxv {
-    entries: [AuxvEntry; 6],
+    entries: [AuxvEntry; 13],
     first: usize,
     end: usize,
 }
@@ -104,6 +104,13 @@ impl ElfAuxv {
             (auxv::AT_PHNUM, phnum),
             (auxv::AT_ENTRY, entry),
             (auxv::AT_BASE, base),
+            (11, 0),   // AT_UID
+            (12, 0),   // AT_EUID
+            (13, 0),   // AT_GID
+            (14, 0),   // AT_EGID
+            (16, 0),   // AT_HWCAP
+            (17, 100), // AT_CLKTCK
+            (23, 0),   // AT_SECURE
             (auxv::AT_PAGESZ, page_size.unwrap_or_default()),
         ]
         .map(AuxvEntry::from);

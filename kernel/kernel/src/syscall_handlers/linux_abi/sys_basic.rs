@@ -340,7 +340,7 @@ pub mod sys_set_tid_address {
 
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
-        scheduler::current_thread_id() as usize
+        current_pid()
     }
 }
 
@@ -367,7 +367,7 @@ pub mod sys_gettid {
 
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
-        scheduler::current_thread_id() as usize
+        current_pid()
     }
 }
 
