@@ -234,6 +234,9 @@ pub mod sys_faccessat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
+        if path_str == "/proc/self/exe" || path_str == "/init" {
+            return 0;
+        }
         if dirfd != AT_FDCWD && !path_str.starts_with('/') {
             return LINUX_ENOENT as usize;
         }

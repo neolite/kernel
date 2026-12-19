@@ -267,7 +267,9 @@ pub fn do_mmap(
             while cur < end {
                 if let Some(vma) = aspace.find_containing(cur) {
                     let chunk_end = end.min(vma.end());
-                    if !aspace.is_anonymous_vma(cur) {
+                    if aspace.is_anonymous_vma(cur) {
+                        aspace.protect_anonymous_pages(cur, chunk_end - cur, target_flags);
+                    } else {
                         let _ = aspace.protect_image(cur, chunk_end - cur, target_flags);
                     }
                     cur = chunk_end;
@@ -316,7 +318,11 @@ pub mod sys_mprotect {
             if let Some(proc) = thread.process() {
                 let aspace = proc.address_space();
                 let target_flags = prot_to_mem_flags(prot);
-                let _ = aspace.protect_image(addr, aligned_len, target_flags);
+                if aspace.is_anonymous_vma(addr) {
+                    aspace.protect_anonymous_pages(addr, aligned_len, target_flags);
+                } else {
+                    let _ = aspace.protect_image(addr, aligned_len, target_flags);
+                }
                 flush_tlb_and_icache((prot & PROT_EXEC) != 0);
             }
         }

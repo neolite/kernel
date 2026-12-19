@@ -165,6 +165,26 @@ impl AddressSpace {
         Ok(())
     }
 
+    pub fn protect_anonymous_pages(&self, start: usize, len: usize, flags: MemFlags) {
+        let mut state = self.state.irqsave_lock();
+        let page = PageEntry::PAGE_SIZE;
+        let end = start.saturating_add(len);
+        let mut va = start & !(page - 1);
+        while va < end {
+            if state.mapper.translate(va).is_some() {
+                let _ = unsafe {
+                    state.mapper.reprotect_range(
+                        VirtualAddress::new(va),
+                        page,
+                        attributes(flags),
+                        || {},
+                    )
+                };
+            }
+            va = va.saturating_add(page);
+        }
+    }
+
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         self.state.irqsave_lock().resolve_page_fault(fault)
     }
