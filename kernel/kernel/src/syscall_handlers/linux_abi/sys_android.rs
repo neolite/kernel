@@ -155,7 +155,7 @@ pub mod sys_readlinkat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
-        if path_str == "/proc/self/exe" {
+        if path_str == "/proc/self/exe" || path_str == "/init" {
             let exe = CURRENT_EXE_PATH.irqsave_lock();
             let target = if exe.is_empty() {
                 b"/sbin/init".as_slice()
