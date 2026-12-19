@@ -458,7 +458,7 @@ jobs:
           echo "--- Downloading Waydroid ARM64 vendor.img (EGL/SwiftShader/Mesa + HWC + Gralloc) ---"
           VENDOR_URL="https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-20.0-20261022-MAINLINE-waydroid_arm64-vendor.zip/download"
           curl -fSL "$VENDOR_URL" -o /tmp/aosp_work/vendor.zip
-          unzip -q -o /tmp/aosp_work/vendor.zip vendor.img -d /tmp/aosp_work/
+          python3 -c 'import zipfile; zipfile.ZipFile("/tmp/aosp_work/vendor.zip").extract("vendor.img", "/tmp/aosp_work")'
           rm -f /tmp/aosp_work/vendor.zip
           mkdir -p /tmp/aosp_work/vendor_fs
           debugfs -R "rdump / /tmp/aosp_work/vendor_fs" /tmp/aosp_work/vendor.img >/dev/null 2>&1 || true
