@@ -616,6 +616,8 @@ jobs:
               "ro.hardware.hwcomposer": "drm",
               "ro.build.version.sdk": "33",
               "ro.build.version.release": "13",
+              "ro.vndk.version": "33",
+              "sys.use_memfd": "true",
               "sys.boot_completed": "0",
           }
           for k, v in props.items():
