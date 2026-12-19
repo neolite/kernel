@@ -301,7 +301,7 @@ jobs:
                   "-Xms16m",
                   "-Xmx64m",
                   "-verbose:startup",
-                  "-Xbootclasspath:/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar",
+                  "-Xbootclasspath:/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar",
                   "-cp",
                   "/data/hello.dex",
                   "Hello",
@@ -326,7 +326,7 @@ jobs:
           fi
 
           echo "=== Stage 2 ART Verification: Running Java Hello.dex inside Android 13 dalvikvm64 ==="
-          timeout 75 qemu-system-aarch64 \
+          timeout 110 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
