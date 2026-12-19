@@ -53,9 +53,9 @@ jobs:
           OUT_DIR="out/qemu_virt64_aarch64.release.linux_abi"
           EXT4=$(ls "$OUT_DIR"/gen/kernel/kernel/tests/linux_abi/*.ext4 | head -n 1)
           echo "=== Booting BusyBox ($EXT4) ==="
-          timeout 90 qemu-system-aarch64 \
+          timeout 45 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
-            -cpu cortex-a53 -smp 8 \
+            -cpu cortex-a53 -smp 1 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \
@@ -102,9 +102,9 @@ jobs:
           debugfs -R "ls -l /system/bin/bootstrap" /tmp/aosp_work/system.img || true
 
           echo "=== Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
-          timeout 90 qemu-system-aarch64 \
+          timeout 45 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
-            -cpu cortex-a53 -smp 8 \
+            -cpu cortex-a53 -smp 1 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
             -device virtio-rng-device,bus=virtio-mmio-bus.1 \

@@ -229,6 +229,45 @@ pub mod sys_sched_getaffinity {
     }
 }
 
+pub mod sys_sched_getscheduler {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0 // SCHED_OTHER
+    }
+}
+
+pub mod sys_sched_getparam {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _pid, i32, param, *mut i32);
+        if !param.is_null() {
+            unsafe {
+                core::ptr::write(param, 0);
+            }
+        }
+        0
+    }
+}
+
+pub mod sys_sigaltstack {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _ss, *const u8, old_ss, *mut u8);
+        if !old_ss.is_null() {
+            unsafe {
+                core::ptr::write_bytes(old_ss, 0, 24);
+            }
+        }
+        0
+    }
+}
+
 pub mod sys_fstatfs {
     use super::*;
 
