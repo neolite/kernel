@@ -21,7 +21,7 @@ Experimental fork of Vivo's Rust-based **BlueOS Kernel** extending `qemu_virt64_
 | **Phase 1** | Linux BusyBox `/sbin/init` | **Done** | Boots `/sbin/init`, `fork()`/`clone()`, `execve()`, `wait4()`, ext4 rootfs, 8-core SMP (`-smp 8`), 512 MB RAM |
 | **Phase 2** | Android 13 Bionic + `toybox` | **Done** | Real AOSP `linker64` + `libc.so` + Scudo (`TCR_EL1.TBI0` hardware tagged pointers) + LLVM CFI (`mremap` + demand-zero `mmap`) → runs `/system/bin/toybox::main()` |
 | **Phase 3** | Android 13 `/dev/binder` + `servicemanager` | **Done** | Kernel `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`, `/dev/urandom`, `/dev/kmsg` + `eventfd2`/`epoll`/`timerfd` → **`servicemanager` opens `/dev/binder`, registers as Context Manager (`BINDER_SET_CONTEXT_MGR_EXT`), and runs live in its `Looper` event loop** |
-| **Phase 3b** | Android 13 ART (`app_process64`) | **Done (Booting)** | Links 100+ Android 13 framework/ART `.so`s (`libart.so`, `libandroid_runtime.so`, `libskia.so`, `libicu.so`), passes `ANDROID_DATA` + `/data/dalvik-cache/arm64` + `fchownat`/`fchmodat` + `CLONE_VM` pthreads without errors |
+| **Phase 3b** | Android 13 ART (`dalvikvm64` + `app_process64`) | **Done** | **`dalvikvm64` loads `libart.so` (`JNI_CreateJavaVM`), prints `ART version 2.1.0 arm64`, and exits cleanly with status 0**; `app_process64` links 100+ Android 13 framework `.so`s |
 | **Phase 4** | Graphics (`virtio-gpu` `/dev/fb0`) + EL0 `android_bootanim` | **Done (Framebuffer)** | **`VirtIOGpu` 1280×800 RGBA framebuffer live at `/dev/fb0`**; native EL0 `android_bootanim` opens `/dev/binder` (v8) + `/dev/fb0` (`FBIOGET_VSCREENINFO`), renders Android Robot via `mmap` + `write()` and flushes directly to QEMU `virtio-gpu` |
 
 ## Verified QEMU Boot Output (Android 13 on BlueOS Kernel)
@@ -48,6 +48,14 @@ toybox: Unknown command /sbin/init (see "toybox --help")
 [INFO] binder(binder): ioctl 0x40046205 ok   # BINDER_SET_MAX_THREADS
 [INFO] binder(binder): ioctl 0x4018620d ok   # BINDER_SET_CONTEXT_MGR_EXT
 # Running live in Looper::pollOnce() Binder event loop until QEMU timeout
+```
+
+### Phase 3b — Android 13 ART JVM (`dalvikvm64` + `libart.so`)
+```text
+[INFO] execve: replacing image with /system/apex/com.android.art/bin/dalvikvm64
+[INFO] execve: new image at pc=0x58e00 sp=0x7ffffffc30
+ART version 2.1.0 arm64
+[INFO] linux_abi: pid=1 exited with status 0
 ```
 
 ### Phase 4 — Native EL0 `android_bootanim` rendering to `/dev/fb0` + `/dev/binder`
