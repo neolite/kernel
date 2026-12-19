@@ -38,6 +38,7 @@ impl UnixPipe {
 struct UnixSocket {
     bound_path: Option<Vec<u8>>,
     listening: bool,
+    is_logd: bool,
     accept_queue: VecDeque<i32>,
     rx: Option<Arc<SpinLock<UnixPipe>>>,
     tx: Option<Arc<SpinLock<UnixPipe>>>,
@@ -102,13 +103,32 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
     if buf.is_null() {
         return LINUX_EFAULT;
     }
-    let tx = {
+    let (tx, is_logd) = {
         let tbl = UNIX_TABLE.irqsave_lock();
         match tbl.sockets.get(&fd) {
-            Some(s) => s.tx.clone(),
+            Some(s) => (s.tx.clone(), s.is_logd),
             None => return LINUX_EBADF,
         }
     };
+    if is_logd {
+        // Print printable logcat payload from /dev/socket/logdw directly to console!
+        let data = unsafe { core::slice::from_raw_parts(buf, len) };
+        if data.len() > 11 {
+            let msg = &data[11..];
+            let mut text = alloc::string::String::new();
+            for &b in msg {
+                if (0x20..=0x7e).contains(&b) {
+                    text.push(b as char);
+                } else if b == 0 && !text.is_empty() && !text.ends_with(' ') {
+                    text.push(' ');
+                }
+            }
+            if !text.trim().is_empty() {
+                log::info!("[logcat] {}", text.trim());
+            }
+        }
+        return len as isize;
+    }
     let Some(tx) = tx else {
         return LINUX_ENOTCONN;
     };
@@ -180,6 +200,7 @@ pub mod sys_socket {
             UnixSocket {
                 bound_path: None,
                 listening: false,
+                is_logd: false,
                 accept_queue: VecDeque::new(),
                 rx: None,
                 tx: None,
@@ -212,6 +233,7 @@ pub mod sys_socketpair {
             UnixSocket {
                 bound_path: None,
                 listening: false,
+                is_logd: false,
                 accept_queue: VecDeque::new(),
                 rx: Some(p10.clone()),
                 tx: Some(p01.clone()),
@@ -222,6 +244,7 @@ pub mod sys_socketpair {
             UnixSocket {
                 bound_path: None,
                 listening: false,
+                is_logd: false,
                 accept_queue: VecDeque::new(),
                 rx: Some(p01),
                 tx: Some(p10),
@@ -281,6 +304,13 @@ pub mod sys_connect {
             return LINUX_EINVAL as usize;
         };
         let mut tbl = UNIX_TABLE.irqsave_lock();
+        if path.as_slice() == b"/dev/socket/logdw" {
+            if let Some(client) = tbl.sockets.get_mut(&fd) {
+                client.is_logd = true;
+                return 0;
+            }
+            return LINUX_EBADF as usize;
+        }
         let Some(&server_fd) = tbl.listeners.get(&path) else {
             return LINUX_ENOENT as usize;
         };
@@ -300,6 +330,7 @@ pub mod sys_connect {
             UnixSocket {
                 bound_path: None,
                 listening: false,
+                is_logd: false,
                 accept_queue: VecDeque::new(),
                 rx: Some(c2s),
                 tx: Some(s2c),
