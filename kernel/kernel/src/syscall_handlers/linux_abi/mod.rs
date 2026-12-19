@@ -24,7 +24,8 @@ pub(super) use sys_android::{
     sys_epoll_pwait, sys_eventfd2, sys_fstatfs, sys_ftruncate, sys_futex, sys_getrlimit, sys_kill,
     sys_madvise, sys_memfd_create, sys_mkdirat, sys_noop_zero, sys_pipe2, sys_prctl,
     sys_readlinkat, sys_rt_tgsigqueueinfo, sys_sched_getaffinity, sys_sched_getparam,
-    sys_sched_getscheduler, sys_sigaltstack, sys_statfs, sys_sysinfo, sys_tgkill, sys_unlinkat,
+    sys_sched_getscheduler, sys_sigaltstack, sys_statfs, sys_sysinfo, sys_tgkill,
+    sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime, sys_unlinkat,
 };
 pub(super) use sys_basic::{
     sys_clock_nanosleep, sys_clone, sys_exit, sys_getpgid, sys_getpid, sys_getppid, sys_getrandom,

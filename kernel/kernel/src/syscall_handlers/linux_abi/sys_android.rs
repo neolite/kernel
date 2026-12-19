@@ -596,3 +596,51 @@ pub mod sys_getrlimit {
         0
     }
 }
+
+pub mod sys_timerfd_create {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        let path = b"/dev/null\0";
+        let fd = crate::syscall_handlers::vfs_syscalls::open(
+            path.as_ptr() as *const c_char,
+            libc::O_RDWR,
+            0,
+        );
+        if fd < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        fd as usize
+    }
+}
+
+pub mod sys_timerfd_settime {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _fd, i32, _flags, i32, _new_val, *const u8, old_val, *mut u8);
+        if !old_val.is_null() {
+            unsafe {
+                core::ptr::write_bytes(old_val, 0, 32);
+            }
+        }
+        0
+    }
+}
+
+pub mod sys_timerfd_gettime {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _fd, i32, curr_val, *mut u8);
+        if !curr_val.is_null() {
+            unsafe {
+                core::ptr::write_bytes(curr_val, 0, 32);
+            }
+        }
+        0
+    }
+}

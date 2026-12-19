@@ -24,7 +24,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 
-const COPY_BUFFER_SIZE: usize = 4096;
+const COPY_BUFFER_SIZE: usize = 32768;
 
 #[must_use = "dropping a prepared image releases its allocation"]
 pub(crate) struct AllocatedImage<R: ElfReader, A: ImageMapping> {
@@ -103,7 +103,7 @@ impl<R: ElfReader, A: ImageMapping> AllocatedImage<R, A> {
             }
             Some(entry)
         };
-        let mut scratch = [0; COPY_BUFFER_SIZE];
+        let mut scratch = alloc::vec![0u8; COPY_BUFFER_SIZE];
         for segment in &self.segments {
             let offset =
                 AllocationOffset::new(segment.vaddr().checked_sub(self.image_range.start())?);

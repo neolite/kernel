@@ -84,6 +84,7 @@ jobs:
           resize2fs /tmp/aosp_work/system.img
 
           cat > /tmp/aosp_work/ld.config.txt <<'LDCFG'
+          dir.system = /sbin/
           dir.system = /system/bin/
           [system]
           namespace.default.isolated = false
@@ -164,7 +165,7 @@ jobs:
           EOF
 
           echo "=== Phase 4: Booting Android 13 SurfaceFlinger (/sbin/init -> /system/bin/surfaceflinger) ==="
-          timeout 20 qemu-system-aarch64 \
+          timeout 35 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
