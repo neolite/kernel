@@ -92,9 +92,10 @@ jobs:
           resize2fs /tmp/aosp_work/system.img
 
           cat > /tmp/aosp_work/ld.config.txt <<'LDCFG'
-          dir.system = /sbin/
-          dir.art = /system/apex/com.android.art/bin/
-          dir.sysbin = /system/bin/
+          dir.system = /sbin
+          dir.art = /system/apex/com.android.art/bin
+          dir.art2 = /apex/com.android.art/bin
+          dir.sysbin = /system/bin
           [system]
           additional.namespaces = system
           namespace.default.isolated = false
@@ -105,6 +106,15 @@ jobs:
           namespace.system.visible = true
           namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
           [art]
+          additional.namespaces = system
+          namespace.default.isolated = false
+          namespace.default.search.paths = /system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.i18n/lib64
+          namespace.default.links = system
+          namespace.default.link.system.allow_all_shared_libs = true
+          namespace.system.isolated = false
+          namespace.system.visible = true
+          namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/system/apex/com.android.art/lib64:/system/apex/com.android.i18n/lib64
+          [art2]
           additional.namespaces = system
           namespace.default.isolated = false
           namespace.default.search.paths = /system/apex/com.android.art/lib64:/apex/com.android.art/lib64:/system/lib64:/system/lib64/bootstrap:/apex/com.android.runtime/lib64/bionic:/system/apex/com.android.i18n/lib64
@@ -133,8 +143,16 @@ jobs:
           rm /sbin/init
           symlink /sbin/init /system/bin/toybox
           mkdir /linkerconfig
+          mkdir /linkerconfig/bootstrap
+          mkdir /linkerconfig/com.android.art
           rm /linkerconfig/ld.config.txt
           write /tmp/aosp_work/ld.config.txt /linkerconfig/ld.config.txt
+          rm /linkerconfig/bootstrap/ld.config.txt
+          write /tmp/aosp_work/ld.config.txt /linkerconfig/bootstrap/ld.config.txt
+          rm /linkerconfig/com.android.art/ld.config.txt
+          write /tmp/aosp_work/ld.config.txt /linkerconfig/com.android.art/ld.config.txt
+          rm /system/etc/ld.config.txt
+          write /tmp/aosp_work/ld.config.txt /system/etc/ld.config.txt
           mkdir /apex/com.android.runtime
           mkdir /apex/com.android.runtime/bin
           mkdir /apex/com.android.runtime/lib64

@@ -159,6 +159,13 @@ pub mod sys_readlinkat {
             }
             return n;
         }
+        // On Linux, readlinkat on an existing non-symlink returns -EINVAL (not -ENOENT).
+        // Bionic's realpath() relies on this when validating ld.config.txt paths!
+        let probe_fd = crate::vfs::syscalls::open(pathname, libc::O_RDONLY, 0);
+        if probe_fd >= 0 {
+            let _ = crate::vfs::syscalls::close(probe_fd);
+            return LINUX_EINVAL as usize;
+        }
         LINUX_ENOENT as usize
     }
 }
