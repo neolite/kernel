@@ -29,7 +29,7 @@ struct BinderWriteRead {
 
 pub struct BinderDevice {
     name: &'static str,
-    minor: u32,
+    minor: usize,
 }
 
 impl BinderDevice {
