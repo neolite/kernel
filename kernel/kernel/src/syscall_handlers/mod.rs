@@ -1434,6 +1434,7 @@ syscall_table! {
     (Getrandom, sys_getrandom),
     (Prlimit64, sys_prlimit64),
     (ClockGettime, sys_clock_gettime),
+    (Gettimeofday, sys_gettimeofday),
     (Getcwd, getcwd),
     (Chdir, chdir),
     (Execve, execve),

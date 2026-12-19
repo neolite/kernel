@@ -303,12 +303,7 @@ jobs:
           ANIMC
           if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null); then
             aarch64-linux-gnu-gcc -nostdlib -static -O2 -o /tmp/aosp_work/android_bootanim /tmp/aosp_work/bootanim.c
-            debugfs -w /tmp/aosp_work/system.img <<'EOF' || true
-            rm /sbin/init
-            rm /system/bin/android_bootanim
-            write /tmp/aosp_work/android_bootanim /system/bin/android_bootanim
-            symlink /sbin/init /system/bin/android_bootanim
-            EOF
+            printf 'rm /sbin/init\nrm /system/bin/android_bootanim\nwrite /tmp/aosp_work/android_bootanim /system/bin/android_bootanim\nsymlink /sbin/init /system/bin/android_bootanim\n' | debugfs -w /tmp/aosp_work/system.img || true
             rm -f /tmp/blueos-android13.ppm /tmp/blueos-android13-qemu.png
             (sleep 8; printf "screendump /tmp/blueos-android13.ppm\n"; sleep 1; printf "quit\n") | timeout 15 qemu-system-aarch64 \
               -M virt,virtualization=on,gic-version=3 -m 512M \
@@ -322,7 +317,7 @@ jobs:
               -kernel "$OUT_DIR/bin/linux_app" >/dev/null || true
             cat /tmp/bootanim-serial.log || true
             if [ -f /tmp/blueos-android13.ppm ]; then
-              python3 - <<'PYPNG'
+              python3 -c '
           import struct, zlib
           with open("/tmp/blueos-android13.ppm", "rb") as f:
               f.readline()
@@ -339,7 +334,7 @@ jobs:
           with open("/tmp/blueos-android13-qemu.png", "wb") as out:
               out.write(png)
           print(f"Saved EL0 Android bootanim screenshot: /tmp/blueos-android13-qemu.png ({w}x{h}, {len(png)} bytes)")
-          PYPNG
+          '
             fi
           fi
 

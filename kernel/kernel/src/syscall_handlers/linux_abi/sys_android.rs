@@ -644,3 +644,26 @@ pub mod sys_timerfd_gettime {
         0
     }
 }
+
+pub mod sys_gettimeofday {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, tv, *mut i64, tz, *mut i32);
+        let micros = time::Tick::now().as_micros() as i64;
+        if !tv.is_null() {
+            unsafe {
+                *tv.add(0) = 1_767_225_600i64 + (micros / 1_000_000);
+                *tv.add(1) = micros % 1_000_000;
+            }
+        }
+        if !tz.is_null() {
+            unsafe {
+                *tz.add(0) = 0;
+                *tz.add(1) = 0;
+            }
+        }
+        0
+    }
+}
