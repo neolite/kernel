@@ -62,6 +62,10 @@ struct BinderTransactionData {
     offsets_buffer: u64,
 }
 
+const BINDER_TYPE_BINDER: u32 = 0x7362_2a85;
+const BINDER_TYPE_WEAK_BINDER: u32 = 0x7762_2a85;
+const BINDER_TYPE_HANDLE: u32 = 0x7368_2a85;
+const BINDER_TYPE_WEAK_HANDLE: u32 = 0x7768_2a85;
 const BINDER_TYPE_PTR: u32 = 0x7074_2a85;
 const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 1;
 
@@ -204,6 +208,7 @@ impl BinderDevice {
     fn alloc_and_write_rx(
         &self,
         pid: u32,
+        sender_pid: u32,
         mut data: Vec<u8>,
         offsets: &[u8],
         mut sg_buffers: Vec<SgBuffer>,
@@ -238,6 +243,26 @@ impl BinderDevice {
         } else {
             data_addr + data_aligned
         };
+
+        // Translate BINDER_TYPE_BINDER -> BINDER_TYPE_HANDLE so receivers get a valid handle
+        // instead of dereferencing the sender's raw BBinder* pointer across address spaces.
+        let num_objs = offsets.len() / 8;
+        for i in 0..num_objs {
+            let obj_off = u64::from_le_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+            if obj_off + 24 <= data.len() {
+                let hdr = u32::from_le_bytes(data[obj_off..obj_off + 4].try_into().unwrap());
+                if hdr == BINDER_TYPE_BINDER || hdr == BINDER_TYPE_WEAK_BINDER {
+                    let new_hdr = if hdr == BINDER_TYPE_BINDER {
+                        BINDER_TYPE_HANDLE
+                    } else {
+                        BINDER_TYPE_WEAK_HANDLE
+                    };
+                    data[obj_off..obj_off + 4].copy_from_slice(&new_hdr.to_le_bytes());
+                    data[obj_off + 8..obj_off + 12].copy_from_slice(&sender_pid.to_le_bytes());
+                    data[obj_off + 12..obj_off + 24].fill(0);
+                }
+            }
+        }
 
         // Assign receiver mmap addresses for each HIDL BINDER_TYPE_PTR scatter-gather buffer
         // and patch both the BinderBufferObject in `data` and any parent buffer pointer.
@@ -527,6 +552,7 @@ impl Device for BinderDevice {
                             let offsets_len = msg.offsets.len() as u64;
                             let (data_buf, off_buf) = self.alloc_and_write_rx(
                                 pid,
+                                msg.sender_pid as u32,
                                 msg.payload,
                                 &msg.offsets,
                                 msg.sg_buffers,

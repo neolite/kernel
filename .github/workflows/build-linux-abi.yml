@@ -659,6 +659,9 @@ jobs:
               spawn("/system/bin/hwservicemanager");
               struct { long s; long ns; } ts3 = { 3, 0 };
               sc5(101, (long)&ts3, 0, 0, 0, 0);
+              spawn("/vendor/bin/hw/android.hardware.configstore@1.1-service");
+              struct { long s; long ns; } ts1 = { 1, 0 };
+              sc5(101, (long)&ts1, 0, 0, 0, 0);
               puts_con("[gfx-init] Launching real Android 13 /system/bin/surfaceflinger!\n");
               const char *sf = "/system/bin/surfaceflinger";
               const char *argv[] = { sf, 0 };
