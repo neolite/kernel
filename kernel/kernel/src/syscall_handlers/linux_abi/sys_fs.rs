@@ -193,8 +193,11 @@ pub mod sys_openat {
             log::info!("linux_abi: openat({}) -> fd={}", path_str, fd);
         }
         if fd < 0 {
-            if path_str.ends_with(".so") && !path_str.contains("libld_preload") {
-                log::info!("linux_abi: missing .so: {}", path_str);
+            if (path_str.ends_with(".so") && !path_str.contains("libld_preload"))
+                || path_str.contains("config")
+                || path_str.contains("public.libraries")
+            {
+                log::info!("linux_abi: missing file: {}", path_str);
             }
             return LINUX_ENOENT as usize;
         }
@@ -219,11 +222,10 @@ pub mod sys_faccessat {
         if dirfd != AT_FDCWD && !path_str.starts_with('/') {
             return LINUX_ENOENT as usize;
         }
-        let fd = vfs_syscalls::open(pathname, libc::O_RDONLY, 0);
-        if fd < 0 {
+        let mut bk_stat = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
+        if vfs_syscalls::stat(pathname, &mut bk_stat) < 0 {
             return LINUX_ENOENT as usize;
         }
-        let _ = vfs_syscalls::close(fd);
         0
     }
 }
