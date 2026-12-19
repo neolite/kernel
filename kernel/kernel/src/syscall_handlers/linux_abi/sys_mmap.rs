@@ -30,9 +30,9 @@ const LINUX_EINVAL: isize = -22;
 const LINUX_ENOMEM: isize = -12;
 const LINUX_EBADF: isize = -9;
 
-/// Large anonymous reservations (e.g. Android linker CFI shadow / Scudo arenas) use
-/// demand-zero paging instead of eagerly allocating physical RAM.
-const DEMAND_ANON_THRESHOLD: usize = 4 * 1024 * 1024;
+/// Anonymous reservations >= 256 KiB (e.g. 1 MiB pthread stacks, CFI shadow, Scudo arenas)
+/// use demand-zero paging instead of eagerly allocating physical RAM.
+const DEMAND_ANON_THRESHOLD: usize = 256 * 1024;
 
 #[inline]
 fn untag_user_addr(addr: usize) -> usize {
