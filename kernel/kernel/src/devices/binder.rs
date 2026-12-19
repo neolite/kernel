@@ -32,9 +32,16 @@ const BC_INCREFS: u32 = 0x4004_6304;
 const BC_ACQUIRE: u32 = 0x4004_6305;
 const BC_RELEASE: u32 = 0x4004_6306;
 const BC_DECREFS: u32 = 0x4004_6307;
+const BC_INCREFS_DONE: u32 = 0x4010_6308;
+const BC_ACQUIRE_DONE: u32 = 0x4010_6309;
 const BC_REGISTER_LOOPER: u32 = 0x0000_630b;
 const BC_ENTER_LOOPER: u32 = 0x0000_630c;
 const BC_EXIT_LOOPER: u32 = 0x0000_630d;
+const BC_REQUEST_DEATH_NOTIFICATION: u32 = 0x4010_630e;
+const BC_CLEAR_DEATH_NOTIFICATION: u32 = 0x4010_630f;
+const BC_DEAD_BINDER_DONE: u32 = 0x4008_6310;
+const BC_TRANSACTION_SG: u32 = 0x4048_6311;
+const BC_REPLY_SG: u32 = 0x4048_6312;
 
 const BR_TRANSACTION: u32 = 0x8040_7202;
 const BR_REPLY: u32 = 0x8040_7203;
@@ -270,16 +277,18 @@ impl Device for BinderDevice {
                         };
                         off += 4;
                         match cmd {
-                            BC_TRANSACTION | BC_REPLY => {
+                            BC_TRANSACTION | BC_REPLY | BC_TRANSACTION_SG | BC_REPLY_SG => {
+                                let is_sg = cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG;
                                 let sz = core::mem::size_of::<BinderTransactionData>();
-                                if off + sz <= wsize {
+                                let extra = if is_sg { 8 } else { 0 };
+                                if off + sz + extra <= wsize {
                                     let tr = unsafe {
                                         core::ptr::read_unaligned(
                                             (bwr.write_buffer as usize + off)
                                                 as *const BinderTransactionData,
                                         )
                                     };
-                                    off += sz;
+                                    off += sz + extra;
                                     let mut payload = Vec::new();
                                     let dlen = (tr.data_size as usize).min(65536);
                                     if dlen > 0 && tr.data_buffer != 0 {
@@ -304,7 +313,7 @@ impl Device for BinderDevice {
                                             );
                                         }
                                     }
-                                    let is_reply = cmd == BC_REPLY;
+                                    let is_reply = cmd == BC_REPLY || cmd == BC_REPLY_SG;
                                     let target_pid = if is_reply {
                                         self.last_caller_pid.load(Ordering::SeqCst)
                                     } else {
@@ -346,12 +355,17 @@ impl Device for BinderDevice {
                                     break;
                                 }
                             }
-                            BC_FREE_BUFFER => off = (off + 8).min(wsize),
+                            BC_FREE_BUFFER | BC_DEAD_BINDER_DONE => off = (off + 8).min(wsize),
                             BC_INCREFS | BC_ACQUIRE | BC_RELEASE | BC_DECREFS => {
                                 off = (off + 4).min(wsize)
                             }
+                            BC_INCREFS_DONE
+                            | BC_ACQUIRE_DONE
+                            | BC_REQUEST_DEATH_NOTIFICATION
+                            | BC_CLEAR_DEATH_NOTIFICATION => off = (off + 16).min(wsize),
                             BC_REGISTER_LOOPER | BC_ENTER_LOOPER | BC_EXIT_LOOPER => {}
                             _ => {
+                                log::warn!("binder({}): unknown BC cmd {:#x}", self.name, cmd);
                                 off = wsize;
                                 break;
                             }
