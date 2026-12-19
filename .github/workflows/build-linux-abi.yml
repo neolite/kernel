@@ -217,8 +217,7 @@ jobs:
               long n = 0; while (s[n]) n++;
               sc6(64, 1, (long)s, n, 0, 0, 0);
           }
-          static uint32_t fb[1280 * 800];
-          static void rect(int x0, int y0, int w, int h, uint32_t col) {
+          static void rect(uint32_t *fb, int x0, int y0, int w, int h, uint32_t col) {
               for (int y = y0; y < y0 + h; y++) {
                   if (y < 0 || y >= 800) continue;
                   for (int x = x0; x < x0 + w; x++) {
@@ -227,7 +226,7 @@ jobs:
                   }
               }
           }
-          static void circle(int cx, int cy, int r, uint32_t col) {
+          static void circle(uint32_t *fb, int cx, int cy, int r, uint32_t col) {
               for (int y = cy - r; y <= cy + r; y++) {
                   if (y < 0 || y >= 800) continue;
                   for (int x = cx - r; x <= cx + r; x++) {
@@ -247,55 +246,47 @@ jobs:
               }
               long fbfd = sc6(56, -100, (long)"/dev/fb0", 2, 0, 0, 0);
               uint32_t vinfo[40] = {0};
-              if (fbfd >= 0) {
+              uint32_t *fb = (uint32_t *)sc6(222, 0, 1280 * 800 * 4, 3, 0x22, -1, 0);
+              if (fbfd >= 0 && (long)fb > 0) {
                   sc6(29, fbfd, 0x4600UL, (long)vinfo, 0, 0, 0);
                   puts_con("[android-bootanim] /dev/fb0 opened, rendering Android 13 boot screen from EL0!\n");
-                  // Dark Android 13 background gradient
                   for (int y = 0; y < 800; y++) {
                       uint32_t g = 14 + (y * 18) / 800;
                       uint32_t b = 22 + (y * 28) / 800;
                       uint32_t c = 0xFF000000U | (10U << 16) | (g << 8) | b;
                       for (int x = 0; x < 1280; x++) fb[y * 1280 + x] = c;
                   }
-                  uint32_t agreen = 0xFF3DDC84U; // Android Green (ARGB/BGRA)
+                  uint32_t agreen = 0xFF3DDC84U;
                   uint32_t dark = 0xFF0B141CU;
                   uint32_t cyan = 0xFF38BDF8U;
                   uint32_t white = 0xFFFFFFFFU;
-                  // Draw classic Android Robot centered at (640, 340)
-                  // Head dome
-                  circle(640, 275, 95, agreen);
-                  rect(545, 275, 190, 96, dark);
-                  // Antennae
+                  circle(fb, 640, 275, 95, agreen);
+                  rect(fb, 545, 275, 190, 96, dark);
                   for (int i = 0; i < 42; i++) {
-                      rect(590 - i/2, 195 - i, 10, 10, agreen);
-                      rect(680 + i/2, 195 - i, 10, 10, agreen);
+                      rect(fb, 590 - i/2, 195 - i, 10, 10, agreen);
+                      rect(fb, 680 + i/2, 195 - i, 10, 10, agreen);
                   }
-                  // Eyes
-                  circle(600, 235, 11, dark);
-                  circle(680, 235, 11, dark);
-                  // Torso
-                  rect(545, 290, 190, 165, agreen);
-                  circle(565, 455, 20, agreen);
-                  circle(715, 455, 20, agreen);
-                  rect(565, 455, 150, 20, agreen);
-                  // Arms
-                  rect(488, 295, 40, 125, agreen);
-                  circle(508, 295, 20, agreen);
-                  circle(508, 420, 20, agreen);
-                  rect(752, 295, 40, 125, agreen);
-                  circle(772, 295, 20, agreen);
-                  circle(772, 420, 20, agreen);
-                  // Legs
-                  rect(582, 470, 42, 75, agreen);
-                  circle(603, 545, 21, agreen);
-                  rect(656, 470, 42, 75, agreen);
-                  circle(677, 545, 21, agreen);
-                  // Progress bar + status bars (green = binder v8 ok, cyan = fb0 ok)
-                  rect(340, 625, 600, 14, 0xFF1E293BU);
-                  rect(340, 625, 480, 14, agreen);
-                  rect(340, 660, 600, 4, cyan);
-                  rect(440, 690, 400, 6, white);
-                  sc6(64, fbfd, (long)fb, sizeof(fb), 0, 0, 0);
+                  circle(fb, 600, 235, 11, dark);
+                  circle(fb, 680, 235, 11, dark);
+                  rect(fb, 545, 290, 190, 165, agreen);
+                  circle(fb, 565, 455, 20, agreen);
+                  circle(fb, 715, 455, 20, agreen);
+                  rect(fb, 565, 455, 150, 20, agreen);
+                  rect(fb, 488, 295, 40, 125, agreen);
+                  circle(fb, 508, 295, 20, agreen);
+                  circle(fb, 508, 420, 20, agreen);
+                  rect(fb, 752, 295, 40, 125, agreen);
+                  circle(fb, 772, 295, 20, agreen);
+                  circle(fb, 772, 420, 20, agreen);
+                  rect(fb, 582, 470, 42, 75, agreen);
+                  circle(fb, 603, 545, 21, agreen);
+                  rect(fb, 656, 470, 42, 75, agreen);
+                  circle(fb, 677, 545, 21, agreen);
+                  rect(fb, 340, 625, 600, 14, 0xFF1E293BU);
+                  rect(fb, 340, 625, 480, 14, agreen);
+                  rect(fb, 340, 660, 600, 4, cyan);
+                  rect(fb, 440, 690, 400, 6, white);
+                  sc6(64, fbfd, (long)fb, 1280 * 800 * 4, 0, 0, 0);
                   puts_con("[android-bootanim] Frame flushed to /dev/fb0 (1280x800)!\n");
               }
               for (;;) {
