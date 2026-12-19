@@ -108,6 +108,17 @@ jobs:
           symlink /apex/com.android.runtime/lib64/bionic/libdl.so /system/lib64/bootstrap/libdl.so
           symlink /apex/com.android.art /system/apex/com.android.art
           symlink /apex/com.android.vndk.current /system/apex/com.android.vndk.current
+          symlink /system/lib64/libnativeloader.so /system/apex/com.android.art/lib64/libnativeloader.so
+          symlink /system/lib64/libnativehelper.so /system/apex/com.android.art/lib64/libnativehelper.so
+          symlink /system/lib64/libnativebridge.so /system/apex/com.android.art/lib64/libnativebridge.so
+          symlink /system/lib64/libart.so /system/apex/com.android.art/lib64/libart.so
+          symlink /system/lib64/libartbase.so /system/apex/com.android.art/lib64/libartbase.so
+          symlink /system/lib64/libartpalette.so /system/apex/com.android.art/lib64/libartpalette.so
+          symlink /system/lib64/libdexfile.so /system/apex/com.android.art/lib64/libdexfile.so
+          symlink /system/lib64/libandroidio.so /system/apex/com.android.art/lib64/libandroidio.so
+          symlink /system/lib64/libjavacore.so /system/apex/com.android.art/lib64/libjavacore.so
+          symlink /system/lib64/libopenjdk.so /system/apex/com.android.art/lib64/libopenjdk.so
+          symlink /system/lib64/libopenjdkjvm.so /system/apex/com.android.art/lib64/libopenjdkjvm.so
           EOF
 
           echo "=== Phase 2: Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="

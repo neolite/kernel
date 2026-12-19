@@ -10,6 +10,10 @@
 
 Experimental fork of Vivo's Rust-based **BlueOS Kernel** extending `qemu_virt64_aarch64` (`linux_abi` mode) to boot real **Linux BusyBox** and **Android 13 (LineageOS 20 / Waydroid ARM64)** userspace binaries directly on BlueOS Kernel in QEMU.
 
+<div align="center">
+  <img src="./images/blueos-android13-qemu.png" width="760" alt="BlueOS Kernel + Android 13 ARM64 on QEMU VirtIO-GPU 1280x800" />
+</div>
+
 ## Porting Progress (Phases 1–4)
 
 | Phase | Target | Status | Details |
