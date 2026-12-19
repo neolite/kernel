@@ -173,7 +173,7 @@ jobs:
           } | debugfs -w /tmp/aosp_work/system.img >/dev/null 2>&1 || true
 
           echo "=== Phase 2: Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
-          timeout 25 qemu-system-aarch64 \
+          timeout 8 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
@@ -240,7 +240,7 @@ jobs:
           EOF
 
           echo "=== Phase 3b: Booting Android 13 ART (/sbin/init -> /system/bin/app_process64) ==="
-          timeout 25 qemu-system-aarch64 \
+          timeout 10 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
@@ -281,7 +281,7 @@ jobs:
           void _start(void) {
               const char *path = "/system/apex/com.android.art/bin/dalvikvm64";
               const char *argv[] = {
-                  "dalvikvm64",
+                  "/system/apex/com.android.art/bin/dalvikvm64",
                   "-XXlib:libart.so",
                   "-Xnoimage-dex2oat",
                   "-Xusejit:false",
