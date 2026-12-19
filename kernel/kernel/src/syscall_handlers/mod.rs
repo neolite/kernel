@@ -659,10 +659,15 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 
 /// `fork` implementation: duplicate the current process.
 fn fork_impl() -> core::ffi::c_long {
+    fork_with_stack(0)
+}
+
+pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
     use core::ffi::c_long;
 
     #[cfg(not(all(user_mode, enable_vfs)))]
     {
+        let _ = child_stack;
         -(libc::ENOSYS as c_long)
     }
     #[cfg(all(user_mode, enable_vfs))]
@@ -688,10 +693,16 @@ fn fork_impl() -> core::ffi::c_long {
 
         let mut child_ctx: ArchContext = unsafe { core::ptr::read(parent_ctx) };
         child_ctx.x0 = 0;
+        let sp = if child_stack != 0 {
+            child_ctx.sp_el0 = child_stack;
+            child_stack
+        } else {
+            parent_ctx.sp_el0
+        };
 
         let child_thread = Builder::new(Entry::User {
             pc: parent_ctx.elr,
-            sp: parent_ctx.sp_el0,
+            sp,
         })
         .build();
 
@@ -1270,6 +1281,19 @@ syscall_table! {
     (Fcntl, fcntl),
     (Exit, sys_exit),
     (ExitGroup, sys_exit),
+    (Clone, sys_clone),
+    (Wait4, sys_wait4),
+    (ClockNanosleep, sys_clock_nanosleep),
+    (Nanosleep, sys_nanosleep),
+    (RtSigprocmask, sys_rt_sigprocmask),
+    (RtSigaction, sys_rt_sigaction),
+    (RtSigtimedwait, sys_rt_sigtimedwait),
+    (Setsid, sys_setsid),
+    (Setpgid, sys_setpgid),
+    (Getpgid, sys_getpgid),
+    (Reboot, sys_reboot),
+    (Umask, sys_umask),
+    (Socket, sys_socket),
     (SetTidAddress, sys_set_tid_address),
     (SetRobustList, sys_set_robust_list),
     (Rseq, sys_rseq),

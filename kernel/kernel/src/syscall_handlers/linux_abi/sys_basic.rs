@@ -1,15 +1,28 @@
 // Basic Linux ABI syscall handlers bridged to BlueKernel primitives.
 
-use crate::{scheduler, syscall_handlers::vfs_syscalls, syscall_handlers::Context};
+use crate::{
+    scheduler,
+    syscall_handlers::{fork_with_stack, vfs_syscalls, Context},
+    time,
+};
 
+const LINUX_ECHILD: isize = -10;
+const LINUX_EAGAIN: isize = -11;
 const LINUX_EFAULT: isize = -14;
 const LINUX_EINVAL: isize = -22;
 const LINUX_ENOSYS: isize = -38;
+const LINUX_EAFNOSUPPORT: isize = -97;
 
 #[repr(C)]
 struct IoVec {
     iov_base: *const u8,
     iov_len: usize,
+}
+
+#[repr(C)]
+struct LinuxTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
 }
 
 #[repr(C)]
@@ -26,6 +39,19 @@ fn copy_str(dst: &mut [u8; 65], src: &[u8]) {
     let n = src.len().min(64);
     dst[..n].copy_from_slice(&src[..n]);
     dst[n] = 0;
+}
+
+fn current_pid() -> usize {
+    #[cfg(user_mode)]
+    {
+        crate::process::current_process()
+            .map(|p| p.pid().0 as usize)
+            .unwrap_or(1)
+    }
+    #[cfg(not(user_mode))]
+    {
+        1
+    }
 }
 
 fn write_fd(fd: i32, buf: *const u8, len: usize) -> isize {
@@ -95,9 +121,212 @@ pub mod sys_exit {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, status, i32);
-        log::info!("linux_abi: process exited with status {}", status);
+        log::info!(
+            "linux_abi: pid={} exited with status {}",
+            current_pid(),
+            status
+        );
         scheduler::retire_me();
         0
+    }
+}
+
+pub mod sys_clone {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _flags, usize, child_stack, usize);
+        fork_with_stack(child_stack) as usize
+    }
+}
+
+pub mod sys_wait4 {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _pid, isize, _wstatus, *mut i32, options, i32);
+        const WNOHANG: i32 = 1;
+        if (options & WNOHANG) != 0 {
+            return 0;
+        }
+        scheduler::suspend_me_for::<()>(time::Tick(10), None);
+        LINUX_ECHILD as usize
+    }
+}
+
+fn sleep_timespec(ts_ptr: *const LinuxTimespec) -> isize {
+    if ts_ptr.is_null() {
+        return LINUX_EFAULT;
+    }
+    let ts = unsafe { core::ptr::read(ts_ptr) };
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return LINUX_EINVAL;
+    }
+    let ms = (ts.tv_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000_000);
+    let ticks = (ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64) / 1000).max(1) as usize;
+    scheduler::suspend_me_for::<()>(time::Tick(ticks), None);
+    0
+}
+
+pub mod sys_clock_nanosleep {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _clock_id,
+            i32,
+            _flags,
+            i32,
+            rqtp,
+            *const LinuxTimespec
+        );
+        sleep_timespec(rqtp) as usize
+    }
+}
+
+pub mod sys_nanosleep {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, rqtp, *const LinuxTimespec);
+        sleep_timespec(rqtp) as usize
+    }
+}
+
+pub mod sys_rt_sigprocmask {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _how,
+            i32,
+            _set,
+            *const u64,
+            oldset,
+            *mut u64
+        );
+        if !oldset.is_null() {
+            unsafe {
+                core::ptr::write(oldset, 0);
+            }
+        }
+        0
+    }
+}
+
+pub mod sys_rt_sigaction {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _signum,
+            i32,
+            _act,
+            *const u8,
+            oldact,
+            *mut u8
+        );
+        if !oldact.is_null() {
+            unsafe {
+                core::ptr::write_bytes(oldact, 0, 32);
+            }
+        }
+        0
+    }
+}
+
+pub mod sys_rt_sigtimedwait {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _set,
+            *const u64,
+            _info,
+            *mut u8,
+            timeout,
+            *const LinuxTimespec
+        );
+        if !timeout.is_null() {
+            let _ = sleep_timespec(timeout);
+        }
+        LINUX_EAGAIN as usize
+    }
+}
+
+pub mod sys_setsid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        current_pid()
+    }
+}
+
+pub mod sys_setpgid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0
+    }
+}
+
+pub mod sys_getpgid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        current_pid()
+    }
+}
+
+pub mod sys_reboot {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0
+    }
+}
+
+pub mod sys_umask {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0o022
+    }
+}
+
+pub mod sys_socket {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, domain, i32);
+        if domain == 1 {
+            // AF_UNIX not implemented yet; fail cleanly so syslog/init falls back to console.
+            return LINUX_EAFNOSUPPORT as usize;
+        }
+        LINUX_ENOSYS as usize
     }
 }
 
@@ -142,7 +371,7 @@ pub mod sys_getpid {
 
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
-        1
+        current_pid()
     }
 }
 

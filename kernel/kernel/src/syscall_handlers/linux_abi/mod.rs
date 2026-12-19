@@ -19,8 +19,10 @@ pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
 
 pub(super) use sys_basic::{
-    sys_exit, sys_getpid, sys_getppid, sys_getrandom, sys_gettid, sys_getuid, sys_prlimit64,
-    sys_rseq, sys_set_robust_list, sys_set_tid_address, sys_uname, sys_write, sys_writev,
+    sys_clock_nanosleep, sys_clone, sys_exit, sys_getpgid, sys_getpid, sys_getppid, sys_getrandom,
+    sys_gettid, sys_getuid, sys_nanosleep, sys_prlimit64, sys_reboot, sys_rseq, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_set_robust_list, sys_set_tid_address, sys_setpgid,
+    sys_setsid, sys_socket, sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
 };
 pub(super) use sys_fs::{sys_faccessat, sys_fstat, sys_newfstatat, sys_openat, sys_pread64};
 pub(super) use sys_mmap::sys_mprotect;
