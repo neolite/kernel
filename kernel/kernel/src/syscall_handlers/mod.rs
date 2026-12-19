@@ -299,8 +299,18 @@ macro_rules! syscall_table {
         pub(crate) fn dispatch_syscall(ctx: &Context) -> usize {
             use linux_syscalls::LinuxSysno;
             match ctx.nr {
-                $(val if val == LinuxSysno::$nr as usize =>
-                    return $crate::syscalls::$mod::handle_context(ctx) as usize,)*
+                $(val if val == LinuxSysno::$nr as usize => {
+                    let ret = $crate::syscalls::$mod::handle_context(ctx) as usize;
+                    if (ret as isize) < 0 && val != 293 {
+                        log::info!(
+                            "linux_abi: {}({}) -> err={}",
+                            stringify!($nr),
+                            val,
+                            ret as isize
+                        );
+                    }
+                    return ret;
+                })*
                 _ => {
                     log::warn!(
                         "linux_abi: unimplemented syscall nr={} args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",

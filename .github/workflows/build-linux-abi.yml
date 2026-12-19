@@ -48,12 +48,12 @@ jobs:
           gn gen "$OUT_DIR" --args='board="qemu_virt64_aarch64" build_type="release" syscall_mode="linux_abi"'
           ninja -C "$OUT_DIR" kernel/kernel:linux_abi
 
-      - name: Phase 1 Test - Boot BusyBox rootfs in QEMU (90s, 512M RAM)
+      - name: Phase 1 Test - Boot BusyBox rootfs in QEMU (20s, 512M RAM)
         run: |
           OUT_DIR="out/qemu_virt64_aarch64.release.linux_abi"
           EXT4=$(ls "$OUT_DIR"/gen/kernel/kernel/tests/linux_abi/*.ext4 | head -n 1)
           echo "=== Booting BusyBox ($EXT4) ==="
-          timeout 45 qemu-system-aarch64 \
+          timeout 20 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
@@ -101,8 +101,12 @@ jobs:
           debugfs -R "ls -l /sbin" /tmp/aosp_work/system.img || true
           debugfs -R "ls -l /system/bin/bootstrap" /tmp/aosp_work/system.img || true
 
+          debugfs -R "dump /system/bin/bootstrap/linker64 /tmp/aosp_work/linker64" /tmp/aosp_work/system.img || true
+          echo "=== Disassembly of linker64 around 0xf75c8 ==="
+          aarch64-none-elf-objdump -d --start-address=0xf7580 --stop-address=0xf75f0 /tmp/aosp_work/linker64 || true
+
           echo "=== Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
-          timeout 45 qemu-system-aarch64 \
+          timeout 30 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \

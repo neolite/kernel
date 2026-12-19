@@ -159,7 +159,20 @@ pub mod sys_kill {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, pid, i32, sig, i32);
-        log::warn!("linux_abi: kill(pid={}, sig={})", pid, sig);
+        #[cfg(user_mode)]
+        if pid > 0 {
+            let bk_pid = crate::process::Pid((pid + 1) as u32);
+            let alive = crate::process::ProcessManager::get()
+                .process_table()
+                .get(bk_pid)
+                .is_some_and(|p| p.state() == crate::process::ProcessState::Alive);
+            if !alive {
+                return (-3isize) as usize; // Linux -ESRCH
+            }
+        }
+        if sig != 0 {
+            log::warn!("linux_abi: kill(pid={}, sig={})", pid, sig);
+        }
         0
     }
 }
