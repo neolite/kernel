@@ -295,6 +295,12 @@ pub mod sys_newfstatat {
             if vfs_syscalls::fstat(dirfd, &mut bk_stat) < 0 {
                 return LINUX_EBADF as usize;
             }
+        } else if path_str == "/proc/self/exe" {
+            let mut exe = super::super::sys_android::get_current_exe_path();
+            exe.push('\0');
+            if vfs_syscalls::stat(exe.as_ptr() as *const c_char, &mut bk_stat) < 0 {
+                return LINUX_ENOENT as usize;
+            }
         } else {
             if dirfd != AT_FDCWD && !path_str.starts_with('/') {
                 return LINUX_ENOENT as usize;

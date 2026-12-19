@@ -122,6 +122,15 @@ pub fn set_current_exe_path(path: &str) {
     exe.push_str(path);
 }
 
+pub fn get_current_exe_path() -> alloc::string::String {
+    let exe = CURRENT_EXE_PATH.irqsave_lock();
+    if exe.is_empty() {
+        alloc::string::String::from("/sbin/init")
+    } else {
+        exe.clone()
+    }
+}
+
 pub mod sys_readlinkat {
     use super::*;
 
