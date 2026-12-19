@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod sys_android;
 pub(super) mod sys_basic;
 pub(super) mod sys_brk;
 pub(super) mod sys_fs;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
 
+pub(super) use sys_android::{
+    sys_clock_getres, sys_fstatfs, sys_futex, sys_kill, sys_madvise, sys_prctl, sys_readlinkat,
+    sys_sched_getaffinity, sys_sysinfo, sys_tgkill,
+};
 pub(super) use sys_basic::{
     sys_clock_nanosleep, sys_clone, sys_exit, sys_getpgid, sys_getpid, sys_getppid, sys_getrandom,
     sys_gettid, sys_getuid, sys_nanosleep, sys_prlimit64, sys_reboot, sys_rseq, sys_rt_sigaction,

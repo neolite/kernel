@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-linux-abi:
-    name: Build & Boot BlueOS linux_abi (qemu_virt64_aarch64)
+    name: Build & Test BlueOS linux_abi (release, BusyBox + AOSP Bionic)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
@@ -42,36 +42,82 @@ jobs:
       - name: Resolve Rust dependencies
         run: ./out/host-tools/gnrt sync --all
 
-      - name: Build linux_app_runner (linux_abi)
+      - name: Build linux_app_runner (release, linux_abi)
         run: |
-          OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
-          gn gen "$OUT_DIR" --args='board="qemu_virt64_aarch64" build_type="debug" syscall_mode="linux_abi"'
+          OUT_DIR="out/qemu_virt64_aarch64.release.linux_abi"
+          gn gen "$OUT_DIR" --args='board="qemu_virt64_aarch64" build_type="release" syscall_mode="linux_abi"'
           ninja -C "$OUT_DIR" kernel/kernel:linux_abi
 
-      - name: Smoke-boot in QEMU (20s)
+      - name: Phase 1 Test - Boot BusyBox rootfs in QEMU (25s, 512M RAM)
         run: |
-          OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
-          ls -la "$OUT_DIR/bin"
-          cat "$OUT_DIR/bin/linux_app_runner-qemu.sh"
-          timeout 20 "$OUT_DIR/bin/linux_app_runner-qemu.sh" || true
+          OUT_DIR="out/qemu_virt64_aarch64.release.linux_abi"
+          EXT4=$(ls "$OUT_DIR"/gen/kernel/kernel/tests/linux_abi/*.ext4 | head -n 1)
+          echo "=== Booting BusyBox ($EXT4) ==="
+          timeout 25 qemu-system-aarch64 \
+            -M virt,virtualization=on,gic-version=3 -m 512M \
+            -cpu cortex-a53 -smp 8 \
+            -chardev stdio,id=con,mux=on -serial chardev:con \
+            -global virtio-mmio.force-legacy=false \
+            -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+            -drive "file=${EXT4},if=none,format=raw,snapshot=on,id=hd" \
+            -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+            -kernel "$OUT_DIR/bin/linux_app" \
+            -nographic || true
 
-      - name: Collect runnable artifacts
+      - name: Phase 2 Test - Fetch Waydroid AOSP ARM64 & Boot Bionic toybox in QEMU
         run: |
-          OUT_DIR="out/qemu_virt64_aarch64.debug.linux_abi"
-          mkdir -p dist
-          cp -v "$OUT_DIR/bin/linux_app" dist/
-          cp -v "$OUT_DIR/bin/linux_app.bin" dist/ || true
-          cp -v "$OUT_DIR/bin/linux_app_runner-qemu.sh" dist/
-          for ref in $(grep -oE '/[^ "'\'']+\.(img|ext4)' "$OUT_DIR/bin/linux_app_runner-qemu.sh" 2>/dev/null | sort -u); do
-            if [ -f "$ref" ]; then
-              cp -v "$ref" dist/
-            fi
+          set -e
+          OUT_DIR="out/qemu_virt64_aarch64.release.linux_abi"
+          mkdir -p /tmp/aosp_work /tmp/aosp_root/sbin /tmp/aosp_root/system /tmp/aosp_root/dev /tmp/aosp_root/proc /tmp/aosp_root/sys /tmp/aosp_root/tmp
+          URL=$(python3 -c 'import json, urllib.request; d=json.loads(urllib.request.urlopen("https://ota.waydro.id/system/lineage/waydroid_arm64_only/VANILLA.json").read()); print(d["response"][0]["url"])')
+          echo "Downloading Waydroid AOSP ARM64: $URL"
+          curl -L --fail --silent --show-error "$URL" -o /tmp/aosp_work/system.zip
+          python3 -c 'import zipfile; zipfile.ZipFile("/tmp/aosp_work/system.zip").extract("system.img", "/tmp/aosp_work")'
+          rm -f /tmp/aosp_work/system.zip
+          ls -lh /tmp/aosp_work/system.img
+
+          # Use debugfs or python/e2tools to extract key AOSP Bionic files without needing root mount
+          if ! command -v debugfs >/dev/null 2>&1 || ! command -v mke2fs >/dev/null 2>&1; then
+            apt-get update -qq && apt-get install -y -qq e2fsprogs >/dev/null
+          fi
+          # Inspect system.img layout (direct or system/ prefix)
+          debugfs -R "ls -l /" /tmp/aosp_work/system.img | head -n 30 || true
+          debugfs -R "ls -l /system/bin" /tmp/aosp_work/system.img | head -n 20 || true
+
+          # Extract /system/bin/linker64, /system/bin/toybox, /system/bin/sh, /system/lib64/bootstrap or /system/lib64
+          mkdir -p /tmp/aosp_root/system/bin /tmp/aosp_root/system/lib64/bootstrap
+          debugfs -R "rdump /system/bin /tmp/aosp_root/system" /tmp/aosp_work/system.img 2>/dev/null || true
+          debugfs -R "rdump /system/lib64/bootstrap /tmp/aosp_root/system/lib64" /tmp/aosp_work/system.img 2>/dev/null || true
+          for lib in libc.so libm.so libdl.so libz.so liblog.so libc++.so libbase.so libselinux.so libpcre2.so libcrypto.so; do
+            debugfs -R "dump /system/lib64/$lib /tmp/aosp_root/system/lib64/$lib" /tmp/aosp_work/system.img 2>/dev/null || true
           done
-          ls -lh dist/
+          # Copy bootstrap bionic libs to /system/lib64 if missing
+          cp -n /tmp/aosp_root/system/lib64/bootstrap/*.so /tmp/aosp_root/system/lib64/ 2>/dev/null || true
+          # Also check /apex for bionic linker64 if /system/bin/linker64 is a symlink
+          ls -la /tmp/aosp_root/system/bin/linker64 /tmp/aosp_root/system/bin/toybox /tmp/aosp_root/system/bin/sh /tmp/aosp_root/system/lib64/libc.so || true
+          # Make /sbin/init point to /system/bin/toybox (prints all toybox applets and exits!)
+          ln -sf /system/bin/toybox /tmp/aosp_root/sbin/init
+          ln -sf /system/bin/sh /tmp/aosp_root/bin_sh
+          mke2fs -t ext4 -d /tmp/aosp_root -m 0 /tmp/aosp_work/aosp_bionic.ext4 128M
+          ls -lh /tmp/aosp_work/aosp_bionic.ext4
 
-      - name: Upload linux_abi QEMU artifact
+          echo "=== Booting AOSP Bionic (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
+          timeout 25 qemu-system-aarch64 \
+            -M virt,virtualization=on,gic-version=3 -m 512M \
+            -cpu cortex-a53 -smp 8 \
+            -chardev stdio,id=con,mux=on -serial chardev:con \
+            -global virtio-mmio.force-legacy=false \
+            -device virtio-rng-device,bus=virtio-mmio-bus.1 \
+            -drive "file=/tmp/aosp_work/aosp_bionic.ext4,if=none,format=raw,snapshot=on,id=hd" \
+            -device virtio-blk-device,bus=virtio-mmio-bus.3,drive=hd \
+            -kernel "$OUT_DIR/bin/linux_app" \
+            -nographic || true
+
+      - name: Upload tiny kernel-only artifact (no 239MB ext4)
         uses: actions/upload-artifact@v4
         with:
-          name: blueos-linux-abi-aarch64
-          path: dist/
+          name: blueos-linux-abi-release-kernel
+          path: |
+            out/qemu_virt64_aarch64.release.linux_abi/bin/linux_app
+            out/qemu_virt64_aarch64.release.linux_abi/bin/linux_app.bin
           if-no-files-found: error

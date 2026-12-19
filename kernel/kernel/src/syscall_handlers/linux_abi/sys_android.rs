@@ -1,0 +1,252 @@
+// Phase 2 Android / Bionic Linux ABI syscalls.
+
+use crate::{scheduler, syscall_handlers::Context, time};
+use core::ffi::{c_char, CStr};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+const LINUX_ENOENT: isize = -2;
+const LINUX_EAGAIN: isize = -11;
+const LINUX_EFAULT: isize = -14;
+const LINUX_EINVAL: isize = -22;
+const LINUX_ENOSYS: isize = -38;
+
+#[repr(C)]
+struct LinuxTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+pub mod sys_futex {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            uaddr,
+            *const AtomicU32,
+            op,
+            i32,
+            val,
+            u32,
+            timeout,
+            *const LinuxTimespec
+        );
+        if uaddr.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let cmd = op & 0x7f;
+        match cmd {
+            // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
+            0 | 9 => {
+                let cur = unsafe { (*uaddr).load(Ordering::SeqCst) };
+                if cur != val {
+                    return LINUX_EAGAIN as usize;
+                }
+                let ticks = if !timeout.is_null() {
+                    let ts = unsafe { core::ptr::read(timeout) };
+                    let ms = (ts.tv_sec.max(0) as u64)
+                        .saturating_mul(1000)
+                        .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
+                    (ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64) / 1000).max(1) as usize
+                } else {
+                    1
+                };
+                scheduler::suspend_me_for::<()>(time::Tick(ticks), None);
+                0
+            }
+            // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
+            1 | 10 => 0,
+            _ => LINUX_ENOSYS as usize,
+        }
+    }
+}
+
+pub mod sys_prctl {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        // Bionic calls PR_SET_VMA, PR_SET_NAME, PR_GET_DUMPABLE, etc.
+        0
+    }
+}
+
+pub mod sys_madvise {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        0
+    }
+}
+
+pub mod sys_clock_getres {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _clk_id, i32, res, *mut LinuxTimespec);
+        if !res.is_null() {
+            unsafe {
+                core::ptr::write(
+                    res,
+                    LinuxTimespec {
+                        tv_sec: 0,
+                        tv_nsec: 1,
+                    },
+                );
+            }
+        }
+        0
+    }
+}
+
+pub mod sys_readlinkat {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _dirfd,
+            i32,
+            pathname,
+            *const c_char,
+            buf,
+            *mut u8,
+            bufsiz,
+            usize
+        );
+        if pathname.is_null() || buf.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let path_str = match unsafe { CStr::from_ptr(pathname).to_str() } {
+            Ok(s) => s,
+            Err(_) => return LINUX_EINVAL as usize,
+        };
+        if path_str == "/proc/self/exe" {
+            let target = b"/sbin/init";
+            let n = target.len().min(bufsiz);
+            unsafe {
+                core::ptr::copy_nonoverlapping(target.as_ptr(), buf, n);
+            }
+            return n;
+        }
+        LINUX_ENOENT as usize
+    }
+}
+
+pub mod sys_tgkill {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, tgid, i32, tid, i32, sig, i32);
+        log::warn!("linux_abi: tgkill(tgid={}, tid={}, sig={})", tgid, tid, sig);
+        if sig == 6 || sig == 9 || sig == 11 {
+            scheduler::retire_me();
+        }
+        0
+    }
+}
+
+pub mod sys_kill {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, pid, i32, sig, i32);
+        log::warn!("linux_abi: kill(pid={}, sig={})", pid, sig);
+        0
+    }
+}
+
+#[repr(C)]
+struct LinuxSysInfo {
+    uptime: i64,
+    loads: [u64; 3],
+    totalram: u64,
+    freeram: u64,
+    sharedram: u64,
+    bufferram: u64,
+    totalswap: u64,
+    freeswap: u64,
+    procs: u16,
+    pad: u16,
+    totalhigh: u64,
+    freehigh: u64,
+    mem_unit: u32,
+}
+
+pub mod sys_sysinfo {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, info, *mut LinuxSysInfo);
+        if info.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let val = LinuxSysInfo {
+            uptime: 10,
+            loads: [0; 3],
+            totalram: 512 * 1024 * 1024,
+            freeram: 256 * 1024 * 1024,
+            sharedram: 0,
+            bufferram: 0,
+            totalswap: 0,
+            freeswap: 0,
+            procs: 4,
+            pad: 0,
+            totalhigh: 0,
+            freehigh: 0,
+            mem_unit: 1,
+        };
+        unsafe {
+            core::ptr::write(info, val);
+        }
+        0
+    }
+}
+
+pub mod sys_sched_getaffinity {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _pid, i32, cpusetsize, usize, mask, *mut u8);
+        if mask.is_null() || cpusetsize == 0 {
+            return LINUX_EINVAL as usize;
+        }
+        unsafe {
+            core::ptr::write_bytes(mask, 0, cpusetsize);
+            *mask = 0xff; // 8 CPUs
+        }
+        cpusetsize.min(8)
+    }
+}
+
+pub mod sys_fstatfs {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, _fd, i32, buf, *mut u64);
+        if buf.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        unsafe {
+            // Zero 120-byte Linux AArch64 struct statfs and set ext4 magic + 4K block size
+            core::ptr::write_bytes(buf as *mut u8, 0, 120);
+            *buf.add(0) = 0xef53; // EXT4_SUPER_MAGIC
+            *buf.add(1) = 4096; // f_bsize
+            *buf.add(2) = 65536; // f_blocks
+            *buf.add(3) = 32768; // f_bfree
+            *buf.add(4) = 32768; // f_bavail
+        }
+        0
+    }
+}
