@@ -321,6 +321,32 @@ pub mod sys_sched_getscheduler {
     }
 }
 
+pub mod sys_sched_get_priority_max {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, policy, i32);
+        match policy {
+            1 | 2 => 99, // SCHED_FIFO | SCHED_RR
+            _ => 0,
+        }
+    }
+}
+
+pub mod sys_sched_get_priority_min {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, policy, i32);
+        match policy {
+            1 | 2 => 1, // SCHED_FIFO | SCHED_RR
+            _ => 0,
+        }
+    }
+}
+
 pub mod sys_sched_getparam {
     use super::*;
 

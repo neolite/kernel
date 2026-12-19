@@ -62,6 +62,29 @@ struct BinderTransactionData {
     offsets_buffer: u64,
 }
 
+const BINDER_TYPE_PTR: u32 = 0x7074_2a85;
+const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BinderBufferObject {
+    hdr_type: u32,
+    flags: u32,
+    buffer: u64,
+    length: u64,
+    parent: u64,
+    parent_offset: u64,
+}
+
+struct SgBuffer {
+    obj_index: usize,
+    payload_off: usize,
+    flags: u32,
+    parent: u64,
+    parent_offset: u64,
+    bytes: Vec<u8>,
+}
+
 struct QueuedBinderMsg {
     is_reply: bool,
     code: u32,
@@ -69,6 +92,7 @@ struct QueuedBinderMsg {
     sender_pid: i32,
     payload: Vec<u8>,
     offsets: Vec<u8>,
+    sg_buffers: Vec<SgBuffer>,
 }
 
 struct BinderMmapRegion {
@@ -177,8 +201,20 @@ impl BinderDevice {
         Ok(())
     }
 
-    fn alloc_and_write_rx(&self, pid: u32, data: &[u8], offsets: &[u8]) -> (u64, u64) {
-        let total = ((data.len() + 7) & !7) + ((offsets.len() + 7) & !7);
+    fn alloc_and_write_rx(
+        &self,
+        pid: u32,
+        mut data: Vec<u8>,
+        offsets: &[u8],
+        mut sg_buffers: Vec<SgBuffer>,
+    ) -> (u64, u64) {
+        let data_aligned = (data.len() + 7) & !7;
+        let off_aligned = (offsets.len() + 7) & !7;
+        let mut sg_total = 0usize;
+        for sg in &sg_buffers {
+            sg_total += (sg.bytes.len() + 7) & !7;
+        }
+        let total = data_aligned + off_aligned + sg_total;
         if total == 0 {
             return (0, 0);
         }
@@ -200,16 +236,55 @@ impl BinderDevice {
         let offsets_addr = if offsets.is_empty() {
             0
         } else {
-            data_addr + ((data.len() + 7) & !7)
+            data_addr + data_aligned
         };
+
+        // Assign receiver mmap addresses for each HIDL BINDER_TYPE_PTR scatter-gather buffer
+        // and patch both the BinderBufferObject in `data` and any parent buffer pointer.
+        let mut sg_addrs: Vec<(usize, u64)> = Vec::with_capacity(sg_buffers.len());
+        let mut sg_cursor = data_addr + data_aligned + off_aligned;
+        for sg in &sg_buffers {
+            let rx_addr = if sg.bytes.is_empty() { 0 } else { sg_cursor as u64 };
+            sg_addrs.push((sg.obj_index, rx_addr));
+            if sg.payload_off + core::mem::size_of::<BinderBufferObject>() <= data.len() {
+                // Patch `buffer` field (offset +8 in BinderBufferObject)
+                let ptr_bytes = rx_addr.to_le_bytes();
+                data[sg.payload_off + 8..sg.payload_off + 16].copy_from_slice(&ptr_bytes);
+            }
+            sg_cursor += (sg.bytes.len() + 7) & !7;
+        }
+        // Second pass: patch parent pointers for BINDER_BUFFER_FLAG_HAS_PARENT
+        for i in 0..sg_buffers.len() {
+            if (sg_buffers[i].flags & BINDER_BUFFER_FLAG_HAS_PARENT) != 0 {
+                let parent_idx = sg_buffers[i].parent as usize;
+                let parent_off = sg_buffers[i].parent_offset as usize;
+                let child_rx_addr = sg_addrs[i].1;
+                for j in 0..sg_buffers.len() {
+                    if sg_buffers[j].obj_index == parent_idx
+                        && parent_off + 8 <= sg_buffers[j].bytes.len()
+                    {
+                        sg_buffers[j].bytes[parent_off..parent_off + 8]
+                            .copy_from_slice(&child_rx_addr.to_le_bytes());
+                        break;
+                    }
+                }
+            }
+        }
+
         #[cfg(all(enable_process, paging))]
         if let Some(proc) = crate::process::current_process() {
             let aspace = proc.address_space();
             if !data.is_empty() {
-                let _ = aspace.write_image(data_addr, data);
+                let _ = aspace.write_image(data_addr, &data);
             }
             if !offsets.is_empty() {
                 let _ = aspace.write_image(offsets_addr, offsets);
+            }
+            for (i, sg) in sg_buffers.iter().enumerate() {
+                let rx_addr = sg_addrs[i].1 as usize;
+                if rx_addr != 0 && !sg.bytes.is_empty() {
+                    let _ = aspace.write_image(rx_addr, &sg.bytes);
+                }
             }
         }
         (data_addr as u64, offsets_addr as u64)
@@ -313,6 +388,47 @@ impl Device for BinderDevice {
                                             );
                                         }
                                     }
+                                    let mut sg_buffers = Vec::new();
+                                    let num_objs = offsets.len() / 8;
+                                    for obj_index in 0..num_objs {
+                                        let obj_off = u64::from_le_bytes(
+                                            offsets[obj_index * 8..obj_index * 8 + 8]
+                                                .try_into()
+                                                .unwrap(),
+                                        ) as usize;
+                                        if obj_off + core::mem::size_of::<BinderBufferObject>()
+                                            <= payload.len()
+                                        {
+                                            let bo = unsafe {
+                                                core::ptr::read_unaligned(
+                                                    payload.as_ptr().add(obj_off)
+                                                        as *const BinderBufferObject,
+                                                )
+                                            };
+                                            if bo.hdr_type == BINDER_TYPE_PTR {
+                                                let blen = (bo.length as usize).min(65536);
+                                                let mut bytes = Vec::new();
+                                                if blen > 0 && bo.buffer != 0 {
+                                                    bytes.resize(blen, 0);
+                                                    unsafe {
+                                                        core::ptr::copy_nonoverlapping(
+                                                            bo.buffer as *const u8,
+                                                            bytes.as_mut_ptr(),
+                                                            blen,
+                                                        );
+                                                    }
+                                                }
+                                                sg_buffers.push(SgBuffer {
+                                                    obj_index,
+                                                    payload_off: obj_off,
+                                                    flags: bo.flags,
+                                                    parent: bo.parent,
+                                                    parent_offset: bo.parent_offset,
+                                                    bytes,
+                                                });
+                                            }
+                                        }
+                                    }
                                     let is_reply = cmd == BC_REPLY || cmd == BC_REPLY_SG;
                                     let target_pid = if is_reply {
                                         self.last_caller_pid.load(Ordering::SeqCst)
@@ -328,14 +444,15 @@ impl Device for BinderDevice {
                                         }
                                     };
                                     log::info!(
-                                        "binder({}): {} pid={} -> pid={} code={} len={} off={}",
+                                        "binder({}): {} pid={} -> pid={} code={} len={} off={} sg={}",
                                         self.name,
                                         if is_reply { "BC_REPLY" } else { "BC_TRANSACTION" },
                                         pid,
                                         target_pid,
                                         tr.code,
                                         dlen,
-                                        olen
+                                        olen,
+                                        sg_buffers.len()
                                     );
                                     if target_pid != 0 {
                                         let mut qs = self.queues.irqsave_lock();
@@ -347,6 +464,7 @@ impl Device for BinderDevice {
                                                 sender_pid: pid as i32,
                                                 payload,
                                                 offsets,
+                                                sg_buffers,
                                             },
                                         );
                                     }
@@ -405,8 +523,14 @@ impl Device for BinderDevice {
                     if let Some(msg) = next_msg {
                         let sz = core::mem::size_of::<BinderTransactionData>();
                         if rcons + 4 + sz <= rsize && bwr.read_buffer != 0 {
-                            let (data_buf, off_buf) =
-                                self.alloc_and_write_rx(pid, &msg.payload, &msg.offsets);
+                            let payload_len = msg.payload.len() as u64;
+                            let offsets_len = msg.offsets.len() as u64;
+                            let (data_buf, off_buf) = self.alloc_and_write_rx(
+                                pid,
+                                msg.payload,
+                                &msg.offsets,
+                                msg.sg_buffers,
+                            );
                             let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
                             let tr = BinderTransactionData {
                                 target_handle: 0,
@@ -415,8 +539,8 @@ impl Device for BinderDevice {
                                 flags: msg.flags,
                                 sender_pid: msg.sender_pid,
                                 sender_euid: 0,
-                                data_size: msg.payload.len() as u64,
-                                offsets_size: msg.offsets.len() as u64,
+                                data_size: payload_len,
+                                offsets_size: offsets_len,
                                 data_buffer: data_buf,
                                 offsets_buffer: off_buf,
                             };
