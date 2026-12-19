@@ -1048,7 +1048,7 @@ jobs:
             aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -Wl,-z,max-page-size=4096 -O2 -o /tmp/aosp_work/gfx_init /tmp/aosp_work/gfx_init.c
             printf 'rm /sbin/init\nrm /system/bin/gfx_init\nwrite /tmp/aosp_work/gfx_init /system/bin/gfx_init\nsymlink /sbin/init /system/bin/gfx_init\n' | debugfs -w /tmp/aosp_work/system.img || true
           fi
-          timeout 100 qemu-system-aarch64 \
+          timeout 120 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 1024M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \

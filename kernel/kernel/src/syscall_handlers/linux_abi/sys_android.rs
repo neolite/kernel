@@ -530,6 +530,7 @@ pub mod sys_epoll_pwait {
         };
         let start_us = time::Tick::now().as_micros() as u64;
         let max_us = max_wait_ms.saturating_mul(1000);
+        let mut spins = 0u32;
         loop {
             let watched = EPOLL_WATCHES
                 .irqsave_lock()
@@ -562,7 +563,13 @@ pub mod sys_epoll_pwait {
             if ready > 0 || (time::Tick::now().as_micros() as u64).saturating_sub(start_us) >= max_us {
                 return ready;
             }
-            scheduler::yield_me();
+            if spins < 8 {
+                scheduler::yield_me();
+                spins += 1;
+            } else {
+                let coarse = ((50u64 * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000).max(1) as usize;
+                scheduler::suspend_me_for::<()>(time::Tick(coarse), None);
+            }
         }
     }
 }
