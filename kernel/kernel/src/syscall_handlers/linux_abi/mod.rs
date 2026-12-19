@@ -15,7 +15,7 @@
 pub(super) mod sys_android;
 pub(super) mod sys_basic;
 pub(super) mod sys_brk;
-pub(super) mod sys_fs;
+pub(crate) mod sys_fs;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
 pub(super) mod sys_unix_sock;

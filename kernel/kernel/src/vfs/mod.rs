@@ -32,7 +32,7 @@ mod ext4;
 #[cfg(fatfs)]
 mod fatfs;
 pub mod fd_manager;
-mod file;
+pub(crate) mod file;
 mod fs;
 mod inode;
 mod inode_mode;
