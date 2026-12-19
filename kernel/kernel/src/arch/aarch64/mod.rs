@@ -217,6 +217,8 @@ macro_rules! aarch64_save_context {
         str x8, [sp, #{spsr}]
         mrs x8, sp_el0
         str x8, [sp, #{sp_el0}]
+        mrs x8, tpidr_el0
+        str x8, [sp, #{tpidr_el0}]
         stp q0, q1, [sp, #{v0}]
         stp q2, q3, [sp, #{v2}]
         stp q4, q5, [sp, #{v4}]
@@ -278,6 +280,8 @@ macro_rules! aarch64_restore_context {
 1:
         ldr x8, [sp, #{sp_el0}]
         msr sp_el0, x8
+        ldr x8, [sp, #{tpidr_el0}]
+        msr tpidr_el0, x8
 2:
         ldp x0, x1, [sp, #{x0}]
         ldp x2, x3, [sp, #{x2}]
@@ -335,6 +339,7 @@ pub struct Context {
     pub elr: usize,
     pub spsr: usize,
     pub sp_el0: usize,
+    pub tpidr_el0: usize,
     pub v0: [u64; 2],
     pub v1: [u64; 2],
     pub v2: [u64; 2],
