@@ -46,6 +46,8 @@ const BC_REPLY_SG: u32 = 0x4048_6312;
 const BR_TRANSACTION: u32 = 0x8040_7202;
 const BR_REPLY: u32 = 0x8040_7203;
 const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
+const BR_INCREFS: u32 = 0x8010_7207;
+const BR_ACQUIRE: u32 = 0x8010_7208;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -154,9 +156,9 @@ impl BinderObjectTable {
         }
     }
 
-    fn get_or_create_node(&mut self, owner_pid: u32, ptr: u64, cookie: u64) -> u64 {
+    fn get_or_create_node(&mut self, owner_pid: u32, ptr: u64, cookie: u64) -> (u64, bool) {
         if let Some(&id) = self.owner_ptr_to_node.get(&(owner_pid, ptr)) {
-            return id;
+            return (id, false);
         }
         let id = self.next_node_id;
         self.next_node_id += 1;
@@ -170,7 +172,7 @@ impl BinderObjectTable {
             },
         );
         self.owner_ptr_to_node.insert((owner_pid, ptr), id);
-        id
+        (id, true)
     }
 
     fn get_or_create_handle(&mut self, target_pid: u32, node_id: u64) -> u32 {
@@ -295,6 +297,7 @@ pub struct BinderDevice {
     reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
     reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
     objects: SpinLock<BinderObjectTable>,
+    pending_refs: SpinLock<BTreeMap<u32, VecDeque<(u64, u64)>>>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
 
@@ -309,6 +312,7 @@ impl BinderDevice {
                 reply_queues: SpinLock::new(BTreeMap::new()),
                 reply_stacks: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
+                pending_refs: SpinLock::new(BTreeMap::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
             BINDER_DEVICES.irqsave_lock().insert(name, dev.clone());
@@ -378,7 +382,15 @@ impl BinderDevice {
                                 data[obj_off + 16..obj_off + 24].try_into().unwrap(),
                             );
                             if sender_pid != pid {
-                                let node_id = objs.get_or_create_node(sender_pid, ptr, cookie);
+                                let (node_id, is_new) =
+                                    objs.get_or_create_node(sender_pid, ptr, cookie);
+                                if is_new {
+                                    self.pending_refs
+                                        .irqsave_lock()
+                                        .entry(sender_pid)
+                                        .or_default()
+                                        .push_back((ptr, cookie));
+                                }
                                 let handle = objs.get_or_create_handle(pid, node_id);
                                 let new_hdr = if hdr == BINDER_TYPE_BINDER {
                                     BINDER_TYPE_HANDLE
@@ -679,7 +691,34 @@ impl Device for BinderDevice {
                                             let hdr = u32::from_le_bytes(
                                                 payload[obj_off..obj_off + 4].try_into().unwrap(),
                                             );
-                                            if hdr == BINDER_TYPE_FD && obj_off + 24 <= payload.len()
+                                            if (hdr == BINDER_TYPE_BINDER
+                                                || hdr == BINDER_TYPE_WEAK_BINDER)
+                                                && obj_off + 24 <= payload.len()
+                                            {
+                                                // Pre-register exported BinderNode at send time so BR_INCREFS/BR_ACQUIRE
+                                                // is delivered to the owner BEFORE registerAsService() drops its local sp<T>!
+                                                let ptr = u64::from_le_bytes(
+                                                    payload[obj_off + 8..obj_off + 16]
+                                                        .try_into()
+                                                        .unwrap(),
+                                                );
+                                                let cookie = u64::from_le_bytes(
+                                                    payload[obj_off + 16..obj_off + 24]
+                                                        .try_into()
+                                                        .unwrap(),
+                                                );
+                                                let (_id, is_new) = self
+                                                    .objects
+                                                    .irqsave_lock()
+                                                    .get_or_create_node(pid, ptr, cookie);
+                                                if is_new {
+                                                    self.pending_refs
+                                                        .irqsave_lock()
+                                                        .entry(pid)
+                                                        .or_default()
+                                                        .push_back((ptr, cookie));
+                                                }
+                                            } else if hdr == BINDER_TYPE_FD && obj_off + 24 <= payload.len()
                                             {
                                                 let sender_fd = i32::from_le_bytes(
                                                     payload[obj_off + 8..obj_off + 12]
@@ -855,6 +894,28 @@ impl Device for BinderDevice {
                     // Deliver pending BR_* events into read_buffer
                     let mut rcons = 0usize;
                     let rsize = bwr.read_size as usize;
+                    // First deliver any pending BR_INCREFS + BR_ACQUIRE for nodes owned by this process
+                    // so IPCThreadState keeps exported HAL services (ConfigStore, IAllocator, IComposer) alive.
+                    while rcons + 40 <= rsize && bwr.read_buffer != 0 {
+                        let next_ref = self
+                            .pending_refs
+                            .irqsave_lock()
+                            .get_mut(&pid)
+                            .and_then(|q| q.pop_front());
+                        let Some((ptr, cookie)) = next_ref else {
+                            break;
+                        };
+                        unsafe {
+                            let base = bwr.read_buffer as usize + rcons;
+                            core::ptr::write_unaligned(base as *mut u32, BR_INCREFS);
+                            core::ptr::write_unaligned((base + 4) as *mut u64, ptr);
+                            core::ptr::write_unaligned((base + 12) as *mut u64, cookie);
+                            core::ptr::write_unaligned((base + 20) as *mut u32, BR_ACQUIRE);
+                            core::ptr::write_unaligned((base + 24) as *mut u64, ptr);
+                            core::ptr::write_unaligned((base + 32) as *mut u64, cookie);
+                        }
+                        rcons += 40;
+                    }
                     if send_complete && rcons + 4 <= rsize && bwr.read_buffer != 0 {
                         unsafe {
                             core::ptr::write_unaligned(
