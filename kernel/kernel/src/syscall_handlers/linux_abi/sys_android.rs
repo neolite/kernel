@@ -672,7 +672,8 @@ pub mod sys_memfd_create {
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
         let id = MEMFD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = alloc::format!("/dev/.memfd_{}\0", id);
+        let name = alloc::format!("/dev/.memfd_{}", id);
+        let path = alloc::format!("{}\0", name);
         let fd = crate::syscall_handlers::vfs_syscalls::open(
             path.as_ptr() as *const c_char,
             libc::O_CREAT | libc::O_RDWR,
@@ -681,7 +682,57 @@ pub mod sys_memfd_create {
         if fd < 0 {
             return LINUX_EINVAL as usize;
         }
+        super::super::sys_fs::record_fd_path(fd, &name);
         fd as usize
+    }
+}
+
+pub mod sys_fcntl_linux {
+    use super::*;
+
+    const F_DUPFD_CLOEXEC: usize = 1030;
+    const F_ADD_SEALS: usize = 1033;
+    const F_GET_SEALS: usize = 1034;
+
+    static MEMFD_SEALS: crate::sync::SpinLock<
+        alloc::collections::BTreeMap<alloc::string::String, usize>,
+    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, cmd, usize, arg, usize);
+        match cmd {
+            F_DUPFD_CLOEXEC => {
+                let r = crate::syscall_handlers::vfs_syscalls::fcntl(
+                    fd,
+                    libc::F_DUPFD,
+                    arg as libc::c_ulong,
+                );
+                if r < 0 {
+                    return (-9isize) as usize; // -EBADF
+                }
+                if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
+                    super::super::sys_fs::record_fd_path(r, &p);
+                }
+                r as usize
+            }
+            F_ADD_SEALS => {
+                if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
+                    let mut map = MEMFD_SEALS.irqsave_lock();
+                    *map.entry(p).or_insert(0) |= arg;
+                }
+                0
+            }
+            F_GET_SEALS => {
+                if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
+                    if let Some(&seals) = MEMFD_SEALS.irqsave_lock().get(&p) {
+                        return seals;
+                    }
+                }
+                0
+            }
+            _ => crate::syscall_handlers::fcntl::handle_context(ctx) as usize,
+        }
     }
 }
 

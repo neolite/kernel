@@ -1399,7 +1399,7 @@ syscall_table! {
     (Close, sys_close_linux),
     (Lseek, lseek),
     (Ioctl, sys_ioctl_linux),
-    (Fcntl, fcntl),
+    (Fcntl, sys_fcntl_linux),
     (Exit, sys_exit),
     (ExitGroup, sys_exit),
     (Clone, sys_clone),
