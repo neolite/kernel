@@ -669,6 +669,34 @@ pub mod sys_memfd_create {
 
     static MEMFD_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+    #[cfg(paging)]
+    static MEMFD_PAGES: crate::sync::SpinLock<
+        alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<crate::mm::PhysicalAddress>>,
+    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+    /// Ensure `/dev/.memfd_*` has at least `page_offset + num_pages` shared physical frames
+    /// and return the slice for `MAP_SHARED` zero-copy mapping across processes.
+    #[cfg(paging)]
+    pub fn get_or_alloc_pages(
+        path: &str,
+        page_offset: usize,
+        num_pages: usize,
+    ) -> Option<alloc::vec::Vec<crate::mm::PhysicalAddress>> {
+        let need = page_offset.checked_add(num_pages)?;
+        let mut map = MEMFD_PAGES.irqsave_lock();
+        let frames = map.entry(alloc::string::String::from(path)).or_default();
+        let alloc = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance();
+        while frames.len() < need {
+            let pa = alloc.alloc_frame()?;
+            let kva = crate::mm::kernel_phys_to_virt(pa);
+            unsafe {
+                core::ptr::write_bytes(kva.into_raw() as *mut u8, 0, 4096);
+            }
+            frames.push(pa);
+        }
+        Some(frames[page_offset..need].to_vec())
+    }
+
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
         let id = MEMFD_SEQ.fetch_add(1, Ordering::Relaxed);

@@ -23,6 +23,7 @@ const PAGE_SIZE: usize = 4096;
 const PROT_READ: usize = 0x1;
 const PROT_WRITE: usize = 0x2;
 const PROT_EXEC: usize = 0x4;
+const MAP_SHARED: usize = 0x01;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 
@@ -108,9 +109,33 @@ pub fn do_mmap(
         let aspace = proc.address_space();
         let is_fixed = (flags & MAP_FIXED) != 0;
         let is_anon = (flags & MAP_ANONYMOUS) != 0;
+        let is_shared = (flags & MAP_SHARED) != 0;
 
         let target_flags = prot_to_mem_flags(prot);
         let rw_flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+
+        // Zero-copy cross-process shared memory for memfd / ashmem GraphicBuffers.
+        if !is_anon && !is_fixed && is_shared && fd >= 0 {
+            if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
+                if p.starts_with("/dev/.memfd_") {
+                    let page_off = (offset as usize) / PAGE_SIZE;
+                    let num_pages = aligned_len / PAGE_SIZE;
+                    let Some(frames) =
+                        super::sys_android::sys_memfd_create::get_or_alloc_pages(&p, page_off, num_pages)
+                    else {
+                        return LINUX_ENOMEM;
+                    };
+                    let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
+                        return LINUX_ENOMEM;
+                    };
+                    let map_flags = if target_flags.is_empty() { rw_flags } else { target_flags };
+                    if aspace.map_shared_pages(free_start, &frames, map_flags).is_err() {
+                        return LINUX_ENOMEM;
+                    }
+                    return free_start as isize;
+                }
+            }
+        }
 
         // Large non-executable anonymous reservations (e.g. Android linker CFI shadow
         // and Scudo allocator arenas) are backed by demand-zero anonymous VMAs so
@@ -320,8 +345,11 @@ pub mod sys_mprotect {
                 let target_flags = prot_to_mem_flags(prot);
                 if aspace.is_anonymous_vma(addr) {
                     aspace.protect_anonymous_pages(addr, aligned_len, target_flags);
-                } else {
-                    let _ = aspace.protect_image(addr, aligned_len, target_flags);
+                } else if let Err(e) = aspace.protect_image(addr, aligned_len, target_flags) {
+                    log::warn!(
+                        "linux_abi: mprotect failed addr={:#x} len={:#x} prot={:#x} err={:?}",
+                        addr, aligned_len, prot, e
+                    );
                 }
                 flush_tlb_and_icache((prot & PROT_EXEC) != 0);
             }

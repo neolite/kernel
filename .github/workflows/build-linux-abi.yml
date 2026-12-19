@@ -613,7 +613,7 @@ jobs:
               "ro.hardware.vulkan.version": "4198400",
               "service.sf.prime_shader_cache": "0",
               "ro.hardware.gralloc": "default",
-              "ro.hardware.hwcomposer": "drm",
+              "ro.hardware.hwcomposer": "blueos",
               "ro.build.version.sdk": "33",
               "ro.build.version.release": "13",
               "ro.vndk.version": "33",
@@ -628,6 +628,337 @@ jobs:
           print(f"Built /tmp/aosp_work/android_properties.bin ({len(props)} props, {used} bytes used)")
           PROPPY
           printf 'rm /system/etc/android_properties.bin\nwrite /tmp/aosp_work/android_properties.bin /system/etc/android_properties.bin\n' | debugfs -w /tmp/aosp_work/system.img || true
+          cat > /tmp/aosp_work/hwcomposer_blueos.c <<'HWCC'
+          #include <stdint.h>
+          #include <stddef.h>
+
+          static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+              register long x8 __asm__("x8") = n;
+              register long x0 __asm__("x0") = a0;
+              register long x1 __asm__("x1") = a1;
+              register long x2 __asm__("x2") = a2;
+              register long x3 __asm__("x3") = a3;
+              register long x4 __asm__("x4") = a4;
+              register long x5 __asm__("x5") = a5;
+              __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5),"r"(x8) : "memory");
+              return x0;
+          }
+          static void hwc_log(const char *s) {
+              long n = 0; while (s[n]) n++;
+              sc6(64, 1, (long)s, n, 0, 0, 0);
+          }
+
+          typedef struct native_handle {
+              int version;
+              int numFds;
+              int numInts;
+              int data[0];
+          } native_handle_t;
+
+          struct hw_module_t;
+          struct hw_device_t;
+          typedef struct hw_module_methods_t {
+              int (*open)(const struct hw_module_t *module, const char *id, struct hw_device_t **device);
+          } hw_module_methods_t;
+          typedef struct hw_module_t {
+              uint32_t tag;
+              uint16_t module_api_version;
+              uint16_t hal_api_version;
+              const char *id;
+              const char *name;
+              const char *author;
+              struct hw_module_methods_t *methods;
+              void *dso;
+              uint64_t reserved[32 - 7];
+          } hw_module_t;
+          typedef struct hw_device_t {
+              uint32_t tag;
+              uint32_t version;
+              struct hw_module_t *module;
+              uint64_t reserved[12];
+              int (*close)(struct hw_device_t *device);
+          } hw_device_t;
+          typedef void (*hwc2_function_pointer_t)(void);
+          typedef struct hwc2_device {
+              hw_device_t common;
+              void (*getCapabilities)(struct hwc2_device *device, uint32_t *outCount, int32_t *outCapabilities);
+              hwc2_function_pointer_t (*getFunction)(struct hwc2_device *device, int32_t descriptor);
+          } hwc2_device_t;
+
+          typedef void (*HWC2_PFN_HOTPLUG)(void *callbackData, uint64_t display, int32_t connected);
+          typedef void (*HWC2_PFN_REFRESH)(void *callbackData, uint64_t display);
+          typedef void (*HWC2_PFN_VSYNC)(void *callbackData, uint64_t display, int64_t timestamp);
+
+          static int g_fb_fd = -1;
+          static uint32_t g_w = 1280, g_h = 800;
+          static const native_handle_t *g_target = 0;
+          static uint64_t g_next_layer = 1;
+          static uint64_t g_layer_ids[64];
+          static int32_t g_layer_types[64];
+          static uint32_t g_layer_count = 0;
+          static uint32_t g_frames = 0;
+          static HWC2_PFN_HOTPLUG g_hotplug_cb = 0;
+          static void *g_hotplug_data = 0;
+          static HWC2_PFN_VSYNC g_vsync_cb = 0;
+          static void *g_vsync_data = 0;
+
+          static int32_t fn_accept_display_changes(hwc2_device_t *d, uint64_t disp) { (void)d; (void)disp; return 0; }
+          static int32_t fn_create_layer(hwc2_device_t *d, uint64_t disp, uint64_t *outLayer) {
+              (void)d; (void)disp;
+              uint64_t id = g_next_layer++;
+              if (g_layer_count < 64) { g_layer_ids[g_layer_count] = id; g_layer_types[g_layer_count] = 1; g_layer_count++; }
+              if (outLayer) *outLayer = id;
+              return 0;
+          }
+          static int32_t fn_destroy_layer(hwc2_device_t *d, uint64_t disp, uint64_t layer) {
+              (void)d; (void)disp;
+              for (uint32_t i = 0; i < g_layer_count; i++) {
+                  if (g_layer_ids[i] == layer) {
+                      g_layer_ids[i] = g_layer_ids[g_layer_count - 1];
+                      g_layer_types[i] = g_layer_types[g_layer_count - 1];
+                      g_layer_count--;
+                      break;
+                  }
+              }
+              return 0;
+          }
+          static int32_t fn_create_virtual_display(hwc2_device_t *d, uint32_t w, uint32_t h, int32_t *fmt, uint64_t *outDisp) {
+              (void)d; (void)w; (void)h; (void)fmt; (void)outDisp; return 6; /* NO_RESOURCES */
+          }
+          static int32_t fn_destroy_virtual_display(hwc2_device_t *d, uint64_t disp) { (void)d; (void)disp; return 0; }
+          static void fn_dump(hwc2_device_t *d, uint32_t *outSize, char *outBuf) {
+              (void)d; (void)outBuf; if (outSize) *outSize = 0;
+          }
+          static int32_t fn_get_active_config(hwc2_device_t *d, uint64_t disp, uint32_t *outConfig) {
+              (void)d; (void)disp; if (outConfig) *outConfig = 0; return 0;
+          }
+          static int32_t fn_get_changed_comp(hwc2_device_t *d, uint64_t disp, uint32_t *outNum, uint64_t *outLayers, int32_t *outTypes) {
+              (void)d; (void)disp;
+              uint32_t n = 0;
+              for (uint32_t i = 0; i < g_layer_count; i++) {
+                  if (g_layer_types[i] != 1) {
+                      if (outLayers && outTypes && n < *outNum) { outLayers[n] = g_layer_ids[i]; outTypes[n] = 1; }
+                      n++;
+                  }
+              }
+              if (outNum) *outNum = n;
+              return 0;
+          }
+          static int32_t fn_get_client_target_support(hwc2_device_t *d, uint64_t disp, uint32_t w, uint32_t h, int32_t fmt, int32_t ds) {
+              (void)d; (void)disp; (void)w; (void)h; (void)fmt; (void)ds; return 0;
+          }
+          static int32_t fn_get_color_modes(hwc2_device_t *d, uint64_t disp, uint32_t *outNum, int32_t *outModes) {
+              (void)d; (void)disp;
+              if (!outModes) { if (outNum) *outNum = 1; return 0; }
+              if (outNum && *outNum >= 1) { outModes[0] = 0; *outNum = 1; }
+              return 0;
+          }
+          static int32_t fn_get_display_attribute(hwc2_device_t *d, uint64_t disp, uint32_t cfg, int32_t attr, int32_t *outVal) {
+              (void)d; (void)disp; (void)cfg;
+              if (!outVal) return 4;
+              switch (attr) {
+                  case 1: *outVal = (int32_t)g_w; break;          /* WIDTH */
+                  case 2: *outVal = (int32_t)g_h; break;          /* HEIGHT */
+                  case 3: *outVal = 16666666; break;              /* VSYNC_PERIOD (60Hz) */
+                  case 4: *outVal = 160000; break;                /* DPI_X */
+                  case 5: *outVal = 160000; break;                /* DPI_Y */
+                  default: *outVal = 0; return 4;
+              }
+              return 0;
+          }
+          static int32_t fn_get_display_configs(hwc2_device_t *d, uint64_t disp, uint32_t *outNum, uint32_t *outCfgs) {
+              (void)d; (void)disp;
+              if (!outCfgs) { if (outNum) *outNum = 1; return 0; }
+              if (outNum && *outNum >= 1) { outCfgs[0] = 0; *outNum = 1; }
+              return 0;
+          }
+          static int32_t fn_get_display_name(hwc2_device_t *d, uint64_t disp, uint32_t *outSize, char *outName) {
+              (void)d; (void)disp;
+              const char *nm = "BlueOS-VirtIO-GPU";
+              uint32_t len = 17;
+              if (!outName) { if (outSize) *outSize = len; return 0; }
+              uint32_t n = (outSize && *outSize < len) ? *outSize : len;
+              for (uint32_t i = 0; i < n; i++) outName[i] = nm[i];
+              if (outSize) *outSize = n;
+              return 0;
+          }
+          static int32_t fn_get_display_requests(hwc2_device_t *d, uint64_t disp, int32_t *outDispReqs, uint32_t *outNum, uint64_t *outLayers, int32_t *outLayerReqs) {
+              (void)d; (void)disp; (void)outLayers; (void)outLayerReqs;
+              if (outDispReqs) *outDispReqs = 0;
+              if (outNum) *outNum = 0;
+              return 0;
+          }
+          static int32_t fn_get_display_type(hwc2_device_t *d, uint64_t disp, int32_t *outType) {
+              (void)d; (void)disp; if (outType) *outType = 1; /* PHYSICAL */ return 0;
+          }
+          static int32_t fn_get_doze_support(hwc2_device_t *d, uint64_t disp, int32_t *outSupport) {
+              (void)d; (void)disp; if (outSupport) *outSupport = 0; return 0;
+          }
+          static int32_t fn_get_hdr_caps(hwc2_device_t *d, uint64_t disp, uint32_t *outNum, int32_t *outTypes, float *a, float *b, float *c) {
+              (void)d; (void)disp; (void)outTypes;
+              if (outNum) *outNum = 0;
+              if (a) *a = 0.0f; if (b) *b = 0.0f; if (c) *c = 0.0f;
+              return 0;
+          }
+          static uint32_t fn_get_max_virtual(hwc2_device_t *d) { (void)d; return 0; }
+          static int32_t fn_get_release_fences(hwc2_device_t *d, uint64_t disp, uint32_t *outNum, uint64_t *outLayers, int32_t *outFences) {
+              (void)d; (void)disp; (void)outLayers; (void)outFences;
+              if (outNum) *outNum = 0; return 0;
+          }
+          static int32_t fn_present_display(hwc2_device_t *d, uint64_t disp, int32_t *outFence) {
+              (void)d; (void)disp;
+              if (outFence) *outFence = -1;
+              if (g_fb_fd >= 0 && g_target && g_target->numFds >= 1) {
+                  int bfd = g_target->data[0];
+                  size_t sz = (size_t)g_w * (size_t)g_h * 4;
+                  long mapped = sc6(222, 0, (long)sz, 1 /* PROT_READ */, 1 /* MAP_SHARED */, bfd, 0);
+                  if (mapped > 0) {
+                      sc6(62, g_fb_fd, 0, 0, 0, 0, 0); /* lseek(0, SEEK_SET) */
+                      sc6(64, g_fb_fd, mapped, (long)sz, 0, 0, 0); /* write -> virtio-gpu flush */
+                      sc6(215, mapped, (long)sz, 0, 0, 0, 0); /* munmap */
+                      g_frames++;
+                      if (g_frames <= 5) {
+                          hwc_log("[hwcomposer.blueos] PRESENTED REAL SURFACEFLINGER FRAME TO /dev/fb0!\n");
+                      }
+                  }
+              }
+              return 0;
+          }
+          static int32_t fn_register_callback(hwc2_device_t *d, int32_t desc, void *data, hwc2_function_pointer_t ptr) {
+              (void)d;
+              if (desc == 1 /* HOTPLUG */) {
+                  g_hotplug_cb = (HWC2_PFN_HOTPLUG)ptr;
+                  g_hotplug_data = data;
+                  if (g_hotplug_cb) {
+                      hwc_log("[hwcomposer.blueos] Firing HWC2_CALLBACK_HOTPLUG(display=0, CONNECTED)\n");
+                      g_hotplug_cb(g_hotplug_data, 0, 1);
+                  }
+              } else if (desc == 3 /* VSYNC */) {
+                  g_vsync_cb = (HWC2_PFN_VSYNC)ptr;
+                  g_vsync_data = data;
+              }
+              return 0;
+          }
+          static int32_t fn_set_active_config(hwc2_device_t *d, uint64_t disp, uint32_t cfg) { (void)d; (void)disp; (void)cfg; return 0; }
+          static int32_t fn_set_client_target(hwc2_device_t *d, uint64_t disp, const native_handle_t *target, int32_t fence, int32_t ds, void *dmg) {
+              (void)d; (void)disp; (void)ds; (void)dmg;
+              g_target = target;
+              if (fence >= 0) sc6(57, fence, 0, 0, 0, 0, 0); /* close */
+              return 0;
+          }
+          static int32_t fn_set_color_mode(hwc2_device_t *d, uint64_t disp, int32_t mode) { (void)d; (void)disp; (void)mode; return 0; }
+          static int32_t fn_set_color_transform(hwc2_device_t *d, uint64_t disp, const float *m, int32_t hint) { (void)d; (void)disp; (void)m; (void)hint; return 0; }
+          static int32_t fn_set_power_mode(hwc2_device_t *d, uint64_t disp, int32_t mode) { (void)d; (void)disp; (void)mode; return 0; }
+          static int32_t fn_set_vsync_enabled(hwc2_device_t *d, uint64_t disp, int32_t enabled) { (void)d; (void)disp; (void)enabled; return 0; }
+          static int32_t fn_validate_display(hwc2_device_t *d, uint64_t disp, uint32_t *outNumTypes, uint32_t *outNumReqs) {
+              (void)d; (void)disp;
+              uint32_t changed = 0;
+              for (uint32_t i = 0; i < g_layer_count; i++) if (g_layer_types[i] != 1) changed++;
+              if (outNumTypes) *outNumTypes = changed;
+              if (outNumReqs) *outNumReqs = 0;
+              return changed ? 5 /* HAS_CHANGES */ : 0;
+          }
+          static int32_t fn_set_layer_comp(hwc2_device_t *d, uint64_t disp, uint64_t layer, int32_t type) {
+              (void)d; (void)disp;
+              for (uint32_t i = 0; i < g_layer_count; i++) if (g_layer_ids[i] == layer) g_layer_types[i] = type;
+              return 0;
+          }
+          static int32_t fn_set_layer_buffer(hwc2_device_t *d, uint64_t disp, uint64_t layer, const native_handle_t *buf, int32_t fence) {
+              (void)d; (void)disp; (void)layer; (void)buf;
+              if (fence >= 0) sc6(57, fence, 0, 0, 0, 0, 0);
+              return 0;
+          }
+          static int32_t fn_noop_layer(hwc2_device_t *d, uint64_t disp, uint64_t layer, uint64_t a, uint64_t b) {
+              (void)d; (void)disp; (void)layer; (void)a; (void)b; return 0;
+          }
+
+          static void blueos_get_capabilities(hwc2_device_t *d, uint32_t *outCount, int32_t *outCaps) {
+              (void)d; (void)outCaps; if (outCount) *outCount = 0;
+          }
+          static hwc2_function_pointer_t blueos_get_function(hwc2_device_t *d, int32_t desc) {
+              (void)d;
+              switch (desc) {
+                  case 1: return (hwc2_function_pointer_t)fn_accept_display_changes;
+                  case 2: return (hwc2_function_pointer_t)fn_create_layer;
+                  case 3: return (hwc2_function_pointer_t)fn_create_virtual_display;
+                  case 4: return (hwc2_function_pointer_t)fn_destroy_layer;
+                  case 5: return (hwc2_function_pointer_t)fn_destroy_virtual_display;
+                  case 6: return (hwc2_function_pointer_t)fn_dump;
+                  case 7: return (hwc2_function_pointer_t)fn_get_active_config;
+                  case 8: return (hwc2_function_pointer_t)fn_get_changed_comp;
+                  case 9: return (hwc2_function_pointer_t)fn_get_client_target_support;
+                  case 10: return (hwc2_function_pointer_t)fn_get_color_modes;
+                  case 11: return (hwc2_function_pointer_t)fn_get_display_attribute;
+                  case 12: return (hwc2_function_pointer_t)fn_get_display_configs;
+                  case 13: return (hwc2_function_pointer_t)fn_get_display_name;
+                  case 14: return (hwc2_function_pointer_t)fn_get_display_requests;
+                  case 15: return (hwc2_function_pointer_t)fn_get_display_type;
+                  case 16: return (hwc2_function_pointer_t)fn_get_doze_support;
+                  case 17: return (hwc2_function_pointer_t)fn_get_hdr_caps;
+                  case 18: return (hwc2_function_pointer_t)fn_get_max_virtual;
+                  case 19: return (hwc2_function_pointer_t)fn_get_release_fences;
+                  case 20: return (hwc2_function_pointer_t)fn_present_display;
+                  case 21: return (hwc2_function_pointer_t)fn_register_callback;
+                  case 22: return (hwc2_function_pointer_t)fn_set_active_config;
+                  case 23: return (hwc2_function_pointer_t)fn_set_client_target;
+                  case 24: return (hwc2_function_pointer_t)fn_set_color_mode;
+                  case 25: return (hwc2_function_pointer_t)fn_set_color_transform;
+                  case 26: return (hwc2_function_pointer_t)fn_noop_layer; /* cursor */
+                  case 27: return (hwc2_function_pointer_t)fn_noop_layer; /* blend */
+                  case 28: return (hwc2_function_pointer_t)fn_set_layer_buffer;
+                  case 29: return (hwc2_function_pointer_t)fn_noop_layer; /* color */
+                  case 30: return (hwc2_function_pointer_t)fn_set_layer_comp;
+                  case 31: return (hwc2_function_pointer_t)fn_noop_layer; /* dataspace */
+                  case 32: return (hwc2_function_pointer_t)fn_noop_layer; /* display_frame */
+                  case 33: return (hwc2_function_pointer_t)fn_noop_layer; /* plane_alpha */
+                  case 34: return (hwc2_function_pointer_t)fn_noop_layer; /* sideband */
+                  case 35: return (hwc2_function_pointer_t)fn_noop_layer; /* source_crop */
+                  case 36: return (hwc2_function_pointer_t)fn_noop_layer; /* surface_damage */
+                  case 37: return (hwc2_function_pointer_t)fn_noop_layer; /* transform */
+                  case 38: return (hwc2_function_pointer_t)fn_noop_layer; /* visible_region */
+                  case 39: return (hwc2_function_pointer_t)fn_noop_layer; /* z_order */
+                  case 40: return (hwc2_function_pointer_t)fn_noop_layer; /* output_buffer */
+                  case 41: return (hwc2_function_pointer_t)fn_set_power_mode;
+                  case 42: return (hwc2_function_pointer_t)fn_set_vsync_enabled;
+                  case 43: return (hwc2_function_pointer_t)fn_validate_display;
+                  default: return 0;
+              }
+          }
+          static int blueos_close(hw_device_t *dev) { (void)dev; return 0; }
+          static hwc2_device_t g_dev;
+          static int blueos_open(const hw_module_t *mod, const char *id, hw_device_t **dev) {
+              (void)id;
+              g_fb_fd = (int)sc6(56, -100, (long)"/dev/fb0", 2 /* O_RDWR */, 0, 0, 0);
+              uint32_t vinfo[40];
+              for (int i = 0; i < 40; i++) vinfo[i] = 0;
+              if (g_fb_fd >= 0 && sc6(29, g_fb_fd, 0x4600UL, (long)vinfo, 0, 0, 0) == 0 && vinfo[0] > 0 && vinfo[1] > 0) {
+                  g_w = vinfo[0]; g_h = vinfo[1];
+              }
+              g_dev.common.tag = 0x48574454U; /* HWDT */
+              g_dev.common.version = 0x02000001U; /* HWC_DEVICE_API_VERSION_2_0 */
+              g_dev.common.module = (hw_module_t *)mod;
+              g_dev.common.close = blueos_close;
+              g_dev.getCapabilities = blueos_get_capabilities;
+              g_dev.getFunction = blueos_get_function;
+              *dev = &g_dev.common;
+              hwc_log("[hwcomposer.blueos] Opened HWC2 device -> /dev/fb0 (1280x800)\n");
+              return 0;
+          }
+          static hw_module_methods_t g_methods = { .open = blueos_open };
+          __attribute__((visibility("default"))) hw_module_t HMI = {
+              .tag = 0x48574d54U, /* HWMT */
+              .module_api_version = 0x0100,
+              .hal_api_version = 0x0100,
+              .id = "hwcomposer",
+              .name = "BlueOS VirtIO-GPU HWC2",
+              .author = "BlueOS",
+              .methods = &g_methods,
+          };
+          HWCC
+          if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+            aarch64-linux-gnu-gcc -shared -fPIC -nostdlib -fno-builtin -fno-stack-protector -O2 -Wl,-soname,hwcomposer.blueos.so -o /tmp/aosp_work/hwcomposer.blueos.so /tmp/aosp_work/hwcomposer_blueos.c
+            printf 'rm /vendor/lib64/hw/hwcomposer.blueos.so\nwrite /tmp/aosp_work/hwcomposer.blueos.so /vendor/lib64/hw/hwcomposer.blueos.so\n' | debugfs -w /tmp/aosp_work/system.img || true
+          fi
           cat > /tmp/aosp_work/gfx_init.c <<'GFXINITC'
           static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
               register long x8 __asm__("x8") = n;
@@ -667,7 +998,8 @@ jobs:
               sc5(101, (long)&ts3, 0, 0, 0, 0);
               spawn("/vendor/bin/hw/android.hardware.configstore@1.1-service");
               spawn("/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service");
-              struct { long s; long ns; } ts1 = { 2, 0 };
+              spawn("/vendor/bin/hw/android.hardware.graphics.composer@2.1-service");
+              struct { long s; long ns; } ts1 = { 3, 0 };
               sc5(101, (long)&ts1, 0, 0, 0, 0);
               puts_con("[gfx-init] Launching real Android 13 /system/bin/surfaceflinger!\n");
               const char *sf = "/system/bin/surfaceflinger";

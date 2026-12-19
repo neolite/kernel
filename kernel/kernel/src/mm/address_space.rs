@@ -58,6 +58,8 @@ pub struct Vma {
     flags: MemFlags,
     #[cfg(paging)]
     anonymous: bool,
+    #[cfg(paging)]
+    shared: bool,
 }
 
 impl Vma {
@@ -73,6 +75,8 @@ impl Vma {
             flags,
             #[cfg(paging)]
             anonymous: false,
+            #[cfg(paging)]
+            shared: false,
         })
     }
 
@@ -267,6 +271,59 @@ impl AddressSpace {
         self.state
             .irqsave_lock()
             .load_image_range(start, len, flags)
+    }
+
+    /// Map a list of externally-owned shared physical frames at `[start, start + frames.len()*PAGE_SIZE)`.
+    /// Unmapping this VMA clears PTEs without freeing the shared physical frames.
+    #[cfg(paging)]
+    pub fn map_shared_pages(
+        &self,
+        start: usize,
+        frames: &[PhysicalAddress],
+        flags: MemFlags,
+    ) -> Result<(), error::Error> {
+        let len = frames
+            .len()
+            .checked_mul(PageEntry::PAGE_SIZE)
+            .ok_or(error::code::EINVAL)?;
+        if len == 0 || start % PageEntry::PAGE_SIZE != 0 {
+            return Err(error::code::EINVAL);
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        self.validate_range(start, end)?;
+        let mut state = self.state.irqsave_lock();
+        if Self::overlaps(&state.vmas, start, end) {
+            return Err(error::code::EEXIST);
+        }
+        let attrs = MemAttribute {
+            flags,
+            memory_type: MemType::Normal(CachePolicy::WriteBack),
+        };
+        for (i, &pa) in frames.iter().enumerate() {
+            let va = VirtualAddress::new(start + i * PageEntry::PAGE_SIZE);
+            if state
+                .mapper
+                .map_range(va, pa, PageEntry::PAGE_SIZE, attrs)
+                .is_err()
+            {
+                if i > 0 {
+                    unsafe {
+                        state.mapper.unmap_shared_range(
+                            VirtualAddress::new(start),
+                            i * PageEntry::PAGE_SIZE,
+                            crate::arch::mmu::flush_tlb_all_inner_shareable,
+                        );
+                    }
+                }
+                return Err(error::code::ENOMEM);
+            }
+        }
+        let mut vma = Vma::new(start, end, flags)?;
+        vma.shared = true;
+        state.vmas.insert(start, vma);
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::mmu::flush_tlb_all_inner_shareable();
+        Ok(())
     }
 
     /// Release a loaded image range: retire its mappings and drop its VMA.
@@ -596,6 +653,32 @@ impl AddressSpace {
                 state.vmas.insert(start, *vma);
                 if vma.anonymous {
                     state.copy_anonymous_pages(&parent_state, *vma)?;
+                    continue;
+                }
+                if vma.shared {
+                    let attributes = MemAttribute {
+                        flags: vma.flags(),
+                        memory_type: MemType::Normal(CachePolicy::WriteBack),
+                    };
+                    let mut va = start;
+                    while va < end {
+                        if let Some(pa) = parent_mapper.translate(va) {
+                            if state
+                                .mapper
+                                .map_range(
+                                    VirtualAddress::new(va),
+                                    pa,
+                                    PageEntry::PAGE_SIZE,
+                                    attributes,
+                                )
+                                .is_err()
+                            {
+                                state.vmas.remove(&start);
+                                return Err(error::code::ENOMEM);
+                            }
+                        }
+                        va += PageEntry::PAGE_SIZE;
+                    }
                     continue;
                 }
                 if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {

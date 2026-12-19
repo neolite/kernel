@@ -72,7 +72,17 @@ pub(crate) enum UserFaultError {
 pub(crate) fn handle_user_page_fault(fault: &PageFaultInfo, pc: usize) {
     let process = crate::process::current_process().expect("EL0 page fault without a process");
     if let Err(reason) = process.address_space().resolve_page_fault(fault) {
-        log::warn!("PID {}: {fault}, pc={pc:#x}, {reason:?}", process.pid().0);
+        if let Some(vma) = process.address_space().find_containing(pc) {
+            log::warn!(
+                "PID {}: {fault}, pc={pc:#x} (vma={:#x}..{:#x} off={:#x}), {reason:?}",
+                process.pid().0,
+                vma.start(),
+                vma.end(),
+                pc - vma.start()
+            );
+        } else {
+            log::warn!("PID {}: {fault}, pc={pc:#x}, {reason:?}", process.pid().0);
+        }
         // Retirement switches stacks without unwinding the faulting stack.
         drop(process);
         crate::scheduler::retire_me();

@@ -392,6 +392,24 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
     /// are released. It must not unwind. It may be a no-op for a never-installed
     /// table or during final teardown after all CPUs have switched away and
     /// completed invalidation, provided the table cannot be activated again.
+    pub(crate) unsafe fn unmap_shared_range(
+        &mut self,
+        virt: VirtualAddress,
+        len: usize,
+        mut synchronize: impl FnMut(),
+    ) {
+        let start = virt.into_raw();
+        let end = start.checked_add(len).expect("shared range overflow");
+        for va in (start..end).step_by(P::PAGE_SIZE) {
+            if let Some(slot) = self.existing_slot(va) {
+                unsafe {
+                    slot.write(0);
+                }
+            }
+        }
+        synchronize();
+    }
+
     pub(crate) unsafe fn release_owned_range(
         &mut self,
         virt: VirtualAddress,

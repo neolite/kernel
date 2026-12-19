@@ -299,18 +299,27 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
     pub(super) fn release_image(&mut self, start: usize, len: usize) {
         // An image handle owns one whole reservation. A stale handle must
         // never release the backing of a new anonymous VMA at the same VA.
-        if !self
+        let Some(is_shared) = self
             .vmas
             .get(&start)
-            .is_some_and(|vma| !vma.anonymous && vma.len() == len)
-        {
+            .filter(|vma| !vma.anonymous && vma.len() == len)
+            .map(|vma| vma.shared)
+        else {
             return;
-        }
+        };
         // SAFETY: the caller exclusively owns this range and serializes the
-        // state; tables have never been active.
+        // state. Shared VMAs unmap PTEs without freeing externally-owned frames.
         unsafe {
-            self.mapper
-                .release_owned_range(VirtualAddress::new(start), len, || {});
+            if is_shared {
+                self.mapper.unmap_shared_range(
+                    VirtualAddress::new(start),
+                    len,
+                    crate::arch::mmu::flush_tlb_all_inner_shareable,
+                );
+            } else {
+                self.mapper
+                    .release_owned_range(VirtualAddress::new(start), len, || {});
+            }
         }
         self.vmas.remove(&start);
     }
