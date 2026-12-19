@@ -66,8 +66,32 @@ const BINDER_TYPE_BINDER: u32 = 0x7362_2a85;
 const BINDER_TYPE_WEAK_BINDER: u32 = 0x7762_2a85;
 const BINDER_TYPE_HANDLE: u32 = 0x7368_2a85;
 const BINDER_TYPE_WEAK_HANDLE: u32 = 0x7768_2a85;
+const BINDER_TYPE_FD: u32 = 0x6664_2a85;
+const BINDER_TYPE_FDA: u32 = 0x6664_6185;
 const BINDER_TYPE_PTR: u32 = 0x7074_2a85;
 const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BinderFdArrayObject {
+    hdr_type: u32,
+    pad: u32,
+    num_fds: u64,
+    parent: u64,
+    parent_offset: u64,
+}
+
+enum FdPatchTarget {
+    PayloadOffset(usize),
+    SgOffset { sg_idx: usize, byte_off: usize },
+}
+
+struct PendingFd {
+    target: FdPatchTarget,
+    #[cfg(enable_vfs)]
+    file: Arc<dyn crate::vfs::file::FileOps>,
+    path: Option<String>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -178,6 +202,7 @@ struct QueuedBinderMsg {
     payload: Vec<u8>,
     offsets: Vec<u8>,
     sg_buffers: Vec<SgBuffer>,
+    pending_fds: Vec<PendingFd>,
 }
 
 struct BinderMmapRegion {
@@ -301,6 +326,7 @@ impl BinderDevice {
         mut data: Vec<u8>,
         offsets: &[u8],
         mut sg_buffers: Vec<SgBuffer>,
+        pending_fds: Vec<PendingFd>,
     ) -> (u64, u64) {
         let data_aligned = (data.len() + 7) & !7;
         let off_aligned = (offsets.len() + 7) & !7;
@@ -397,6 +423,38 @@ impl BinderDevice {
                 }
             }
         }
+
+        // Install duplicated FDs (BINDER_TYPE_FD / BINDER_TYPE_FDA) into receiver's FdManager
+        // and patch the new fd numbers into `data` or parent `sg_buffers` before writing to mmap.
+        #[cfg(all(enable_process, enable_vfs))]
+        if !pending_fds.is_empty() {
+            if let Some(recv_proc) = crate::process::current_process() {
+                for pfd in pending_fds {
+                    let new_fd = recv_proc.fd_manager().irqsave_lock().alloc_fd(pfd.file);
+                    #[cfg(syscall_mode = "linux_abi")]
+                    if let Some(path) = pfd.path {
+                        crate::syscall_handlers::linux_abi::sys_fs::record_fd_path(new_fd, &path);
+                    }
+                    match pfd.target {
+                        FdPatchTarget::PayloadOffset(off) => {
+                            if off + 4 <= data.len() {
+                                data[off..off + 4].copy_from_slice(&(new_fd as u32).to_le_bytes());
+                            }
+                        }
+                        FdPatchTarget::SgOffset { sg_idx, byte_off } => {
+                            if sg_idx < sg_buffers.len()
+                                && byte_off + 4 <= sg_buffers[sg_idx].bytes.len()
+                            {
+                                sg_buffers[sg_idx].bytes[byte_off..byte_off + 4]
+                                    .copy_from_slice(&(new_fd as i32).to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(enable_process, enable_vfs)))]
+        let _ = pending_fds;
 
         // Assign receiver mmap addresses for each HIDL BINDER_TYPE_PTR scatter-gather buffer
         // and patch both the BinderBufferObject in `data` and any parent buffer pointer.
@@ -589,6 +647,100 @@ impl Device for BinderDevice {
                                             }
                                         }
                                     }
+                                    // Capture BINDER_TYPE_FD and BINDER_TYPE_FDA at send time
+                                    // (sender may close() its fd immediately after ioctl returns).
+                                    let mut pending_fds: Vec<PendingFd> = Vec::new();
+                                    #[cfg(all(enable_process, enable_vfs))]
+                                    if num_objs > 0 {
+                                        let capture_fd = |sender_fd: i32| -> Option<(
+                                            Arc<dyn crate::vfs::file::FileOps>,
+                                            Option<String>,
+                                        )> {
+                                            let proc = crate::process::current_process()?;
+                                            let file = proc
+                                                .fd_manager()
+                                                .irqsave_lock()
+                                                .get_file_ops(sender_fd as libc::c_int)?;
+                                            #[cfg(syscall_mode = "linux_abi")]
+                                            let path = crate::syscall_handlers::linux_abi::sys_fs::lookup_fd_path(sender_fd);
+                                            #[cfg(not(syscall_mode = "linux_abi"))]
+                                            let path = None;
+                                            Some((file, path))
+                                        };
+                                        for obj_index in 0..num_objs {
+                                            let obj_off = u64::from_le_bytes(
+                                                offsets[obj_index * 8..obj_index * 8 + 8]
+                                                    .try_into()
+                                                    .unwrap(),
+                                            ) as usize;
+                                            if obj_off + 4 > payload.len() {
+                                                continue;
+                                            }
+                                            let hdr = u32::from_le_bytes(
+                                                payload[obj_off..obj_off + 4].try_into().unwrap(),
+                                            );
+                                            if hdr == BINDER_TYPE_FD && obj_off + 24 <= payload.len()
+                                            {
+                                                let sender_fd = i32::from_le_bytes(
+                                                    payload[obj_off + 8..obj_off + 12]
+                                                        .try_into()
+                                                        .unwrap(),
+                                                );
+                                                if let Some((file, path)) = capture_fd(sender_fd) {
+                                                    pending_fds.push(PendingFd {
+                                                        target: FdPatchTarget::PayloadOffset(
+                                                            obj_off + 8,
+                                                        ),
+                                                        file,
+                                                        path,
+                                                    });
+                                                }
+                                            } else if hdr == BINDER_TYPE_FDA
+                                                && obj_off
+                                                    + core::mem::size_of::<BinderFdArrayObject>()
+                                                    <= payload.len()
+                                            {
+                                                let fda = unsafe {
+                                                    core::ptr::read_unaligned(
+                                                        payload.as_ptr().add(obj_off)
+                                                            as *const BinderFdArrayObject,
+                                                    )
+                                                };
+                                                if let Some(sg_idx) = sg_buffers
+                                                    .iter()
+                                                    .position(|s| s.obj_index == fda.parent as usize)
+                                                {
+                                                    let nfds = (fda.num_fds as usize).min(64);
+                                                    for k in 0..nfds {
+                                                        let byte_off =
+                                                            fda.parent_offset as usize + k * 4;
+                                                        if byte_off + 4
+                                                            <= sg_buffers[sg_idx].bytes.len()
+                                                        {
+                                                            let sender_fd = i32::from_le_bytes(
+                                                                sg_buffers[sg_idx].bytes
+                                                                    [byte_off..byte_off + 4]
+                                                                    .try_into()
+                                                                    .unwrap(),
+                                                            );
+                                                            if let Some((file, path)) =
+                                                                capture_fd(sender_fd)
+                                                            {
+                                                                pending_fds.push(PendingFd {
+                                                                    target: FdPatchTarget::SgOffset {
+                                                                        sg_idx,
+                                                                        byte_off,
+                                                                    },
+                                                                    file,
+                                                                    path,
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     let is_reply = cmd == BC_REPLY || cmd == BC_REPLY_SG;
                                     if is_reply {
                                         let caller = self
@@ -621,6 +773,7 @@ impl Device for BinderDevice {
                                                     payload,
                                                     offsets,
                                                     sg_buffers,
+                                                    pending_fds,
                                                 },
                                             );
                                         }
@@ -671,6 +824,7 @@ impl Device for BinderDevice {
                                                     payload,
                                                     offsets,
                                                     sg_buffers,
+                                                    pending_fds,
                                                 },
                                             );
                                         }
@@ -758,6 +912,7 @@ impl Device for BinderDevice {
                                 msg.payload,
                                 &msg.offsets,
                                 msg.sg_buffers,
+                                msg.pending_fds,
                             );
                             let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
                             let tr = BinderTransactionData {

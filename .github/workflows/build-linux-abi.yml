@@ -509,13 +509,13 @@ jobs:
           subprocess.run(["debugfs", "-w", "-f", cmd_file, "/tmp/aosp_work/system.img"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
           print(f"Injected {count} vendor files into /vendor inside system.img")
           VENDPY
-          EGL_DRV="swiftshader"
-          if ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_swiftshader.so >/dev/null 2>&1; then
+          EGL_DRV="angle"
+          if ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_angle.so >/dev/null 2>&1; then
+            EGL_DRV="angle"
+          elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_swiftshader.so >/dev/null 2>&1; then
             EGL_DRV="swiftshader"
           elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_mesa.so >/dev/null 2>&1; then
             EGL_DRV="mesa"
-          elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_angle.so >/dev/null 2>&1; then
-            EGL_DRV="angle"
           elif ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_*.so >/dev/null 2>&1; then
             EGL_DRV=$(basename $(ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_*.so | head -n1) | sed 's/^libEGL_//;s/\.so$//')
           fi
@@ -660,7 +660,8 @@ jobs:
               struct { long s; long ns; } ts3 = { 3, 0 };
               sc5(101, (long)&ts3, 0, 0, 0, 0);
               spawn("/vendor/bin/hw/android.hardware.configstore@1.1-service");
-              struct { long s; long ns; } ts1 = { 1, 0 };
+              spawn("/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service");
+              struct { long s; long ns; } ts1 = { 2, 0 };
               sc5(101, (long)&ts1, 0, 0, 0, 0);
               puts_con("[gfx-init] Launching real Android 13 /system/bin/surfaceflinger!\n");
               const char *sf = "/system/bin/surfaceflinger";
@@ -668,7 +669,9 @@ jobs:
               const char *envp[] = {
                   "ANDROID_ROOT=/system",
                   "ANDROID_DATA=/data",
-                  "LD_LIBRARY_PATH=/system/lib64:/system/lib64/bootstrap",
+                  "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/lib64/bootstrap",
+                  "ANGLE_DEFAULT_PLATFORM=swiftshader",
+                  "LIBGL_ALWAYS_SOFTWARE=1",
                   0
               };
               sc5(221, (long)sf, (long)argv, (long)envp, 0, 0);
@@ -679,7 +682,7 @@ jobs:
             aarch64-linux-gnu-gcc -nostdlib -static -fno-builtin -Wl,-z,max-page-size=4096 -O2 -o /tmp/aosp_work/gfx_init /tmp/aosp_work/gfx_init.c
             printf 'rm /sbin/init\nrm /system/bin/gfx_init\nwrite /tmp/aosp_work/gfx_init /system/bin/gfx_init\nsymlink /sbin/init /system/bin/gfx_init\n' | debugfs -w /tmp/aosp_work/system.img || true
           fi
-          timeout 35 qemu-system-aarch64 \
+          timeout 65 qemu-system-aarch64 \
             -M virt,virtualization=on,gic-version=3 -m 512M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
