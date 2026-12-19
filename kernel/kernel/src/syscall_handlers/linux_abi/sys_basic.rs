@@ -83,8 +83,8 @@ pub mod sys_read_linux {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, buf, *mut u8, count, usize);
-        if super::sys_unix_sock::is_unix_fd(fd) {
-            return super::sys_unix_sock::unix_read(fd, buf, count) as usize;
+        if super::super::sys_unix_sock::is_unix_fd(fd) {
+            return super::super::sys_unix_sock::unix_read(fd, buf, count) as usize;
         }
         vfs_syscalls::read(fd, buf, count) as usize
     }
@@ -96,8 +96,8 @@ pub mod sys_close_linux {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32);
-        if super::sys_unix_sock::is_unix_fd(fd) {
-            return super::sys_unix_sock::unix_close(fd) as usize;
+        if super::super::sys_unix_sock::is_unix_fd(fd) {
+            return super::super::sys_unix_sock::unix_close(fd) as usize;
         }
         vfs_syscalls::close(fd) as usize
     }
