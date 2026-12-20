@@ -57,7 +57,7 @@ fn handle_expiration(tm: &mut Timer) {
     }
 }
 
-const MAX_TIMERS: usize = 256;
+const MAX_TIMERS: usize = 1024;
 
 #[derive(Debug)]
 pub struct TimerManager {

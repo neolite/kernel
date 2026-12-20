@@ -331,45 +331,87 @@ pub fn clone_sigactions(parent_pid: u32, child_pid: u32) {
     }
 }
 
+pub fn reset_sigactions_on_exec(pid: u32) {
+    let mut map = SIGACTIONS.irqsave_lock();
+    map.retain(|&(p, _), act| p != pid || act.sa_handler == 1);
+    SIG_TRAMPOLINES.irqsave_lock().remove(&pid);
+}
+
 #[cfg(all(target_arch = "aarch64", paging, enable_process))]
 pub fn try_deliver_sigsegv(
     context: &mut crate::arch::Context,
     fault_addr: usize,
     is_perm: bool,
 ) -> bool {
+    const SA_RESTORER: u64 = 0x0400_0000;
+    const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    const FPSIMD_SIZE: u32 = 528;
+
     let Some(proc) = crate::process::current_process() else {
         return false;
     };
     let pid = proc.pid().0 as u32;
     let act = match SIGACTIONS.irqsave_lock().get(&(pid, 11)).copied() {
         Some(a) => a,
-        None => return false,
+        None => {
+            log::warn!("sigsegv: PID {} no SIGSEGV action registered", pid);
+            return false;
+        }
     };
     let handler = act.sa_handler as usize;
     if handler <= 1 || context.elr == handler {
+        log::warn!(
+            "sigsegv: PID {} default/ignored/recursive handler={:#x} pc={:#x}",
+            pid,
+            handler,
+            context.elr
+        );
         return false;
     }
 
-    // Ensure a valid rt_sigreturn trampoline (`mov x8, #139; svc #0`).
-    let trampoline = if act.sa_restorer != 0 {
+    // Ensure a W^X-compliant RX rt_sigreturn trampoline (`mov x8, #139; svc #0`).
+    let trampoline = if (act.sa_flags & SA_RESTORER) != 0 && act.sa_restorer != 0 {
         act.sa_restorer as usize
     } else {
         let existing = SIG_TRAMPOLINES.irqsave_lock().get(&pid).copied();
         if let Some(addr) = existing {
             addr
         } else {
-            let flags = crate::mm::MemFlags::READ
-                | crate::mm::MemFlags::WRITE
+            let rw_flags =
+                crate::mm::MemFlags::READ | crate::mm::MemFlags::WRITE | crate::mm::MemFlags::USER;
+            let rx_flags = crate::mm::MemFlags::READ
                 | crate::mm::MemFlags::EXECUTE
                 | crate::mm::MemFlags::USER;
-            let Ok(addr) = proc.address_space().find_and_load_image_range(4096, 4096, flags) else {
-                return false;
+            let addr = match proc
+                .address_space()
+                .find_and_load_image_range(4096, 4096, rw_flags)
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    log::warn!("sigsegv: PID {} trampoline alloc failed: {:?}", pid, e);
+                    return false;
+                }
             };
             let insns: [u32; 2] = [0xd280_1168, 0xd400_0001]; // mov x8, #139; svc #0
             let bytes = unsafe { core::slice::from_raw_parts(insns.as_ptr() as *const u8, 8) };
-            let _ = proc.address_space().write_image(addr, bytes);
+            if let Err(e) = proc.address_space().write_image(addr, bytes) {
+                log::warn!("sigsegv: PID {} trampoline write failed: {:?}", pid, e);
+                return false;
+            }
+            if let Err(e) = proc.address_space().protect_image(addr, 4096, rx_flags) {
+                log::warn!("sigsegv: PID {} trampoline protect RX failed: {:?}", pid, e);
+                return false;
+            }
             unsafe {
-                core::arch::asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
+                core::arch::asm!(
+                    "dsb ish",
+                    "tlbi vmalle1is",
+                    "dsb ish",
+                    "ic iallu",
+                    "dsb ish",
+                    "isb",
+                    options(nostack)
+                );
             }
             SIG_TRAMPOLINES.irqsave_lock().insert(pid, addr);
             addr
@@ -378,7 +420,21 @@ pub fn try_deliver_sigsegv(
 
     // Place siginfo_t (128B) + ucontext_t (4560B) on user stack below sp_el0.
     let sp_frame = (context.sp_el0.saturating_sub(4800)) & !15usize;
-    if sp_frame < 0x10000 || proc.address_space().find_containing(sp_frame).is_none() {
+    let frame_end = sp_frame.saturating_add(4688);
+    let sp_ok = sp_frame >= 0x10000
+        && proc
+            .address_space()
+            .find_containing(sp_frame)
+            .map_or(false, |vma| {
+                vma.flags().contains(crate::mm::MemFlags::WRITE) && frame_end <= vma.end()
+            });
+    if !sp_ok {
+        log::warn!(
+            "sigsegv: PID {} invalid/unwritable sp_frame={:#x} (sp_el0={:#x})",
+            pid,
+            sp_frame,
+            context.sp_el0
+        );
         return false;
     }
 
@@ -407,6 +463,18 @@ pub fn try_deliver_sigsegv(
         core::ptr::write(mc.add(256) as *mut u64, context.sp_el0 as u64);
         core::ptr::write(mc.add(264) as *mut u64, context.elr as u64);
         core::ptr::write(mc.add(272) as *mut u64, context.spsr as u64);
+
+        // fpsimd_context at sigcontext + 288
+        let fp = mc.add(288);
+        core::ptr::write(fp.add(0) as *mut u32, FPSIMD_MAGIC);
+        core::ptr::write(fp.add(4) as *mut u32, FPSIMD_SIZE);
+        core::ptr::write(fp.add(8) as *mut u32, context.fpsr as u32);
+        core::ptr::write(fp.add(12) as *mut u32, context.fpcr as u32);
+        core::ptr::copy_nonoverlapping(
+            (&context.v0 as *const [u64; 2]) as *const u8,
+            fp.add(16),
+            512,
+        );
     }
 
     context.x0 = 11;
@@ -433,15 +501,22 @@ pub mod sys_rt_sigaction {
             oldact,
             *mut KernelSigaction
         );
+        if signum <= 0 || signum >= 65 {
+            return LINUX_EINVAL as usize;
+        }
+        let next = if !act.is_null() {
+            Some(unsafe { core::ptr::read(act) })
+        } else {
+            None
+        };
         let pid = current_sig_pid();
         let mut map = SIGACTIONS.irqsave_lock();
         if !oldact.is_null() {
             let prev = map.get(&(pid, signum)).copied().unwrap_or_default();
             unsafe { core::ptr::write(oldact, prev) };
         }
-        if !act.is_null() {
-            let next = unsafe { core::ptr::read(act) };
-            map.insert((pid, signum), next);
+        if let Some(n) = next {
+            map.insert((pid, signum), n);
         }
         0
     }
@@ -454,6 +529,7 @@ pub mod sys_rt_sigreturn {
     pub fn handle_context(_ctx: &Context) -> usize {
         #[cfg(all(target_arch = "aarch64", user_mode))]
         unsafe {
+            const FPSIMD_MAGIC: u32 = 0x4650_8001;
             let frame = &mut *crate::arch::Context::current_el0_svc_frame();
             let mc = (frame.sp_el0 + 128 + 176) as *const u8;
             let regs = mc.add(8) as *const u64;
@@ -492,6 +568,16 @@ pub mod sys_rt_sigreturn {
             frame.elr = core::ptr::read(mc.add(264) as *const u64) as usize;
             let pstate = core::ptr::read(mc.add(272) as *const u64) as usize;
             frame.spsr = pstate & 0xf000_0000;
+            let fp = mc.add(288);
+            if core::ptr::read(fp as *const u32) == FPSIMD_MAGIC {
+                frame.fpsr = core::ptr::read(fp.add(8) as *const u32) as u64;
+                frame.fpcr = core::ptr::read(fp.add(12) as *const u32) as u64;
+                core::ptr::copy_nonoverlapping(
+                    fp.add(16),
+                    (&mut frame.v0 as *mut [u64; 2]) as *mut u8,
+                    512,
+                );
+            }
             return frame.x0;
         }
         #[cfg(not(all(target_arch = "aarch64", user_mode)))]

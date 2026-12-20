@@ -993,6 +993,8 @@ fn execve_impl(
         {
             proc.fd_manager().irqsave_lock().close_cloexec_fds();
         }
+        #[cfg(syscall_mode = "linux_abi")]
+        linux_abi::sys_basic::reset_sigactions_on_exec(proc.pid().0 as u32);
 
         // Keep the startup mappings live until address-space ownership is available.
         core::mem::forget(loaded);

@@ -31,23 +31,27 @@ pub mod sys_futex {
         if max_wake == 0 {
             return 0;
         }
-        let to_wake: Vec<ThreadNode> = {
-            let mut tbl = FUTEX_TABLE.irqsave_lock();
-            let drained = if let Some(waiters) = tbl.get_mut(&key) {
-                let take = waiters.len().min(max_wake);
-                let out: Vec<ThreadNode> = waiters.drain(..take).collect();
-                let empty = waiters.is_empty();
-                if empty {
-                    tbl.remove(&key);
-                }
-                out
-            } else {
-                Vec::new()
-            };
-            drained
-        };
         let mut woken = 0usize;
-        for t in to_wake {
+        while woken < max_wake {
+            let next_thread = {
+                let mut tbl = FUTEX_TABLE.irqsave_lock();
+                if let Some(waiters) = tbl.get_mut(&key) {
+                    let t = if waiters.is_empty() {
+                        None
+                    } else {
+                        Some(waiters.remove(0))
+                    };
+                    if waiters.is_empty() {
+                        tbl.remove(&key);
+                    }
+                    t
+                } else {
+                    None
+                }
+            };
+            let Some(t) = next_thread else {
+                break;
+            };
             if scheduler::queue_ready_thread(thread::SUSPENDED, t).is_ok() {
                 woken += 1;
             }
@@ -71,6 +75,9 @@ pub mod sys_futex {
         );
         if uaddr.is_null() {
             return LINUX_EFAULT as usize;
+        }
+        if ((uaddr as usize) & 3) != 0 {
+            return LINUX_EINVAL as usize;
         }
         let cmd = op & 0x7f;
         let is_private = (op & 0x80) != 0;
