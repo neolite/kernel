@@ -10,7 +10,7 @@ use libc::{c_char, c_int, mode_t};
 static FD_PATHS: SpinLock<BTreeMap<(u32, i32), String>> = SpinLock::new(BTreeMap::new());
 static PATH_OWNERS: SpinLock<BTreeMap<String, (u32, u32)>> = SpinLock::new(BTreeMap::new());
 
-fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<String> {
+pub(super) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<String> {
     if path.starts_with('/') {
         Some(String::from(path))
     } else if dirfd != AT_FDCWD {
@@ -762,11 +762,11 @@ pub mod sys_renameat2 {
         map_args!(
             ctx.args,
             0,
-            _olddirfd,
+            olddirfd,
             i32,
             oldpath,
             *const c_char,
-            _newdirfd,
+            newdirfd,
             i32,
             newpath,
             *const c_char
@@ -774,7 +774,31 @@ pub mod sys_renameat2 {
         if oldpath.is_null() || newpath.is_null() {
             return LINUX_EFAULT as usize;
         }
-        if vfs_syscalls::rename(oldpath, newpath) < 0 {
+        let mut old_cstr = alloc::vec::Vec::new();
+        let old_ptr = if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(oldpath) }.to_str() {
+            if let Some(resolved) = resolve_dirfd_path(olddirfd, s) {
+                old_cstr.extend_from_slice(resolved.as_bytes());
+                old_cstr.push(0);
+                old_cstr.as_ptr() as *const c_char
+            } else {
+                oldpath
+            }
+        } else {
+            oldpath
+        };
+        let mut new_cstr = alloc::vec::Vec::new();
+        let new_ptr = if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(newpath) }.to_str() {
+            if let Some(resolved) = resolve_dirfd_path(newdirfd, s) {
+                new_cstr.extend_from_slice(resolved.as_bytes());
+                new_cstr.push(0);
+                new_cstr.as_ptr() as *const c_char
+            } else {
+                newpath
+            }
+        } else {
+            newpath
+        };
+        if vfs_syscalls::rename(old_ptr, new_ptr) < 0 {
             return LINUX_ENOENT as usize;
         }
         0

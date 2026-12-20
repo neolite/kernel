@@ -1206,11 +1206,27 @@ pub mod sys_mkdirat {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _dirfd, i32, pathname, *const c_char, mode, u32);
-        let r = crate::syscall_handlers::vfs_syscalls::mkdir(pathname, mode as libc::mode_t);
+        map_args!(ctx.args, 0, dirfd, i32, pathname, *const c_char, mode, u32);
+        let mut resolved_cstr = alloc::vec::Vec::new();
+        let path_ptr = if !pathname.is_null() {
+            if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(pathname) }.to_str() {
+                if let Some(resolved) = super::super::sys_fs::resolve_dirfd_path(dirfd, s) {
+                    resolved_cstr.extend_from_slice(resolved.as_bytes());
+                    resolved_cstr.push(0);
+                    resolved_cstr.as_ptr() as *const c_char
+                } else {
+                    pathname
+                }
+            } else {
+                pathname
+            }
+        } else {
+            pathname
+        };
+        let r = crate::syscall_handlers::vfs_syscalls::mkdir(path_ptr, mode as libc::mode_t);
         if r < 0 {
             let mut st = core::mem::MaybeUninit::<crate::syscall_handlers::Stat>::uninit();
-            if crate::syscall_handlers::vfs_syscalls::stat(pathname, st.as_mut_ptr()) == 0 {
+            if crate::syscall_handlers::vfs_syscalls::stat(path_ptr, st.as_mut_ptr()) == 0 {
                 return LINUX_EEXIST as usize;
             }
             return LINUX_ENOENT as usize;
@@ -1224,11 +1240,27 @@ pub mod sys_unlinkat {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _dirfd, i32, pathname, *const c_char, flags, i32);
-        let r = if (flags & 0x200) != 0 {
-            crate::syscall_handlers::vfs_syscalls::rmdir(pathname)
+        map_args!(ctx.args, 0, dirfd, i32, pathname, *const c_char, flags, i32);
+        let mut resolved_cstr = alloc::vec::Vec::new();
+        let path_ptr = if !pathname.is_null() {
+            if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(pathname) }.to_str() {
+                if let Some(resolved) = super::super::sys_fs::resolve_dirfd_path(dirfd, s) {
+                    resolved_cstr.extend_from_slice(resolved.as_bytes());
+                    resolved_cstr.push(0);
+                    resolved_cstr.as_ptr() as *const c_char
+                } else {
+                    pathname
+                }
+            } else {
+                pathname
+            }
         } else {
-            crate::syscall_handlers::vfs_syscalls::unlink(pathname)
+            pathname
+        };
+        let r = if (flags & 0x200) != 0 {
+            crate::syscall_handlers::vfs_syscalls::rmdir(path_ptr)
+        } else {
+            crate::syscall_handlers::vfs_syscalls::unlink(path_ptr)
         };
         if r < 0 {
             return LINUX_ENOENT as usize;
