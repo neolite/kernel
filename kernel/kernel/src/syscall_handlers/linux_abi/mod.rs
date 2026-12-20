@@ -44,6 +44,6 @@ pub(super) use sys_fs::{
 };
 pub(super) use sys_mmap::{sys_mprotect, sys_mremap};
 pub(super) use sys_unix_sock::{
-    sys_accept4, sys_bind, sys_connect, sys_listen, sys_recvfrom, sys_sendto, sys_socket,
-    sys_socketpair, sys_sockopt_noop,
+    sys_accept4, sys_bind, sys_connect, sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmsg,
+    sys_sendmsg, sys_sendto, sys_socket, sys_socketpair, sys_sockopt_noop,
 };

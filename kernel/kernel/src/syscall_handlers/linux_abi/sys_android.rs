@@ -872,6 +872,9 @@ pub mod sys_dup {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, oldfd, i32);
+        if oldfd < 0 {
+            return (-9isize) as usize; // -EBADF
+        }
         if super::super::sys_unix_sock::is_unix_fd(oldfd) {
             return super::super::sys_unix_sock::unix_dup(oldfd) as usize;
         }
@@ -892,6 +895,9 @@ pub mod sys_dup3 {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, oldfd, i32, newfd, i32);
+        if oldfd < 0 || newfd < 0 {
+            return (-9isize) as usize;
+        }
         if oldfd == newfd {
             return LINUX_EINVAL as usize;
         }
@@ -918,25 +924,16 @@ pub mod sys_pipe2 {
         if fds.is_null() {
             return LINUX_EFAULT as usize;
         }
-        let path = b"/dev/null\0";
-        let rfd = crate::syscall_handlers::vfs_syscalls::open(
-            path.as_ptr() as *const c_char,
-            libc::O_RDONLY,
-            0,
-        );
-        let wfd = crate::syscall_handlers::vfs_syscalls::open(
-            path.as_ptr() as *const c_char,
-            libc::O_WRONLY,
-            0,
-        );
-        if rfd < 0 || wfd < 0 {
-            return LINUX_EINVAL as usize;
+        match super::super::sys_unix_sock::unix_create_pipe() {
+            Ok((rfd, wfd)) => {
+                unsafe {
+                    *fds.add(0) = rfd;
+                    *fds.add(1) = wfd;
+                }
+                0
+            }
+            Err(e) => e as usize,
         }
-        unsafe {
-            *fds.add(0) = rfd;
-            *fds.add(1) = wfd;
-        }
-        0
     }
 }
 

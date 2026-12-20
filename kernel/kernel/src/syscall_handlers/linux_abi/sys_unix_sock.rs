@@ -21,8 +21,18 @@ const LINUX_ECONNREFUSED: isize = -111;
 const LINUX_ENOTCONN: isize = -107;
 const LINUX_ENOENT: isize = -2;
 
+enum PassedFd {
+    Unix(i32),
+    #[cfg(enable_vfs)]
+    Vfs {
+        file: Arc<dyn crate::vfs::file::FileOps>,
+        path: Option<alloc::string::String>,
+    },
+}
+
 struct UnixPipe {
     buf: VecDeque<u8>,
+    fds: VecDeque<PassedFd>,
     closed: bool,
 }
 
@@ -30,6 +40,7 @@ impl UnixPipe {
     fn new() -> Arc<SpinLock<Self>> {
         Arc::new(SpinLock::new(Self {
             buf: VecDeque::new(),
+            fds: VecDeque::new(),
             closed: false,
         }))
     }
@@ -77,15 +88,52 @@ pub fn is_unix_fd(fd: i32) -> bool {
 }
 
 pub fn unix_has_data(fd: i32) -> bool {
-    let rx = {
+    let (rx, has_accept) = {
         let tbl = UNIX_TABLE.irqsave_lock();
-        tbl.sockets.get(&fd).and_then(|s| s.rx.clone())
+        match tbl.sockets.get(&fd) {
+            Some(s) => (s.rx.clone(), s.listening && !s.accept_queue.is_empty()),
+            None => return false,
+        }
     };
+    if has_accept {
+        return true;
+    }
     let Some(rx) = rx else {
         return false;
     };
     let pipe = rx.irqsave_lock();
-    !pipe.buf.is_empty() || pipe.closed
+    !pipe.buf.is_empty() || !pipe.fds.is_empty() || pipe.closed
+}
+
+pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let (Some(rfd), Some(wfd)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
+        return Err(LINUX_EMFILE);
+    };
+    let p = UnixPipe::new();
+    tbl.sockets.insert(
+        rfd,
+        UnixSocket {
+            bound_path: None,
+            listening: false,
+            is_logd: false,
+            accept_queue: VecDeque::new(),
+            rx: Some(p.clone()),
+            tx: None,
+        },
+    );
+    tbl.sockets.insert(
+        wfd,
+        UnixSocket {
+            bound_path: None,
+            listening: false,
+            is_logd: false,
+            accept_queue: VecDeque::new(),
+            rx: None,
+            tx: Some(p),
+        },
+    );
+    Ok((rfd, wfd))
 }
 
 fn read_sockaddr_un(addr: *const u8, addrlen: usize) -> Option<Vec<u8>> {
@@ -436,5 +484,308 @@ pub mod sys_sockopt_noop {
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
         0
+    }
+}
+
+pub mod sys_getsockopt {
+    use super::*;
+
+    const SOL_SOCKET: i32 = 1;
+    const SO_ERROR: i32 = 4;
+    const SO_SNDBUF: i32 = 7;
+    const SO_RCVBUF: i32 = 8;
+    const SO_PEERCRED: i32 = 17;
+    const SO_ACCEPTCONN: i32 = 30;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            fd,
+            i32,
+            level,
+            i32,
+            optname,
+            i32,
+            optval,
+            *mut u8,
+            optlen,
+            *mut u32
+        );
+        if optval.is_null() || optlen.is_null() {
+            return 0;
+        }
+        let max_len = unsafe { core::ptr::read_unaligned(optlen) } as usize;
+        if level == SOL_SOCKET {
+            match optname {
+                SO_ERROR => {
+                    if max_len >= 4 {
+                        unsafe {
+                            core::ptr::write_unaligned(optval as *mut i32, 0);
+                            core::ptr::write_unaligned(optlen, 4);
+                        }
+                    }
+                }
+                SO_SNDBUF | SO_RCVBUF => {
+                    if max_len >= 4 {
+                        unsafe {
+                            core::ptr::write_unaligned(optval as *mut i32, 262_144);
+                            core::ptr::write_unaligned(optlen, 4);
+                        }
+                    }
+                }
+                SO_PEERCRED => {
+                    if max_len >= 12 {
+                        #[cfg(enable_process)]
+                        let pid = crate::process::current_process()
+                            .map(|p| p.pid().0 as i32)
+                            .unwrap_or(1);
+                        #[cfg(not(enable_process))]
+                        let pid = 1i32;
+                        unsafe {
+                            core::ptr::write_unaligned(optval as *mut i32, pid);
+                            core::ptr::write_unaligned(optval.add(4) as *mut u32, 0);
+                            core::ptr::write_unaligned(optval.add(8) as *mut u32, 0);
+                            core::ptr::write_unaligned(optlen, 12);
+                        }
+                    }
+                }
+                SO_ACCEPTCONN => {
+                    let listening = UNIX_TABLE
+                        .irqsave_lock()
+                        .sockets
+                        .get(&fd)
+                        .map_or(false, |s| s.listening);
+                    if max_len >= 4 {
+                        unsafe {
+                            core::ptr::write_unaligned(optval as *mut i32, listening as i32);
+                            core::ptr::write_unaligned(optlen, 4);
+                        }
+                    }
+                }
+                _ => {
+                    if max_len >= 4 {
+                        unsafe {
+                            core::ptr::write_unaligned(optval as *mut i32, 0);
+                            core::ptr::write_unaligned(optlen, 4);
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+}
+
+#[repr(C)]
+struct LinuxIoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct LinuxMsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *const LinuxIoVec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct LinuxCMsgHdr {
+    cmsg_len: usize,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+const SOL_SOCKET_CMSG: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+
+pub mod sys_sendmsg {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, msg_ptr, *const LinuxMsgHdr, _flags, i32);
+        if msg_ptr.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        if !is_unix_fd(fd) {
+            return LINUX_EBADF as usize;
+        }
+        let msg = unsafe { core::ptr::read_unaligned(msg_ptr) };
+        let mut total: isize = 0;
+        if !msg.msg_iov.is_null() && msg.msg_iovlen > 0 {
+            let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
+            for iov in iovs {
+                if !iov.iov_base.is_null() && iov.iov_len > 0 {
+                    let r = unix_write(fd, iov.iov_base as *const u8, iov.iov_len);
+                    if r < 0 {
+                        return if total > 0 { total as usize } else { r as usize };
+                    }
+                    total += r;
+                }
+            }
+        }
+        // Handle SCM_RIGHTS FD passing in msg_control
+        if !msg.msg_control.is_null() && msg.msg_controllen >= 16 {
+            let mut off = 0usize;
+            let mut fds_to_send: Vec<PassedFd> = Vec::new();
+            while off + 16 <= msg.msg_controllen {
+                let cmsg = unsafe {
+                    core::ptr::read_unaligned(msg.msg_control.add(off) as *const LinuxCMsgHdr)
+                };
+                if cmsg.cmsg_len < 16 || off + cmsg.cmsg_len > msg.msg_controllen {
+                    break;
+                }
+                if cmsg.cmsg_level == SOL_SOCKET_CMSG && cmsg.cmsg_type == SCM_RIGHTS {
+                    let data_len = cmsg.cmsg_len - 16;
+                    let nfds = data_len / 4;
+                    for k in 0..nfds {
+                        let sfd = unsafe {
+                            core::ptr::read_unaligned(
+                                msg.msg_control.add(off + 16 + k * 4) as *const i32,
+                            )
+                        };
+                        if is_unix_fd(sfd) {
+                            let d = unix_dup(sfd);
+                            if d >= 0 {
+                                fds_to_send.push(PassedFd::Unix(d as i32));
+                            }
+                        } else {
+                            #[cfg(all(enable_process, enable_vfs))]
+                            if let Some(proc) = crate::process::current_process() {
+                                if let Some(file) = proc
+                                    .fd_manager()
+                                    .irqsave_lock()
+                                    .get_file_ops(sfd as libc::c_int)
+                                {
+                                    let path = super::super::sys_fs::lookup_fd_path(sfd);
+                                    fds_to_send.push(PassedFd::Vfs { file, path });
+                                }
+                            }
+                        }
+                    }
+                }
+                let step = (cmsg.cmsg_len + 7) & !7;
+                if step == 0 {
+                    break;
+                }
+                off += step;
+            }
+            if !fds_to_send.is_empty() {
+                let tx = UNIX_TABLE
+                    .irqsave_lock()
+                    .sockets
+                    .get(&fd)
+                    .and_then(|s| s.tx.clone());
+                if let Some(tx) = tx {
+                    let mut pipe = tx.irqsave_lock();
+                    for f in fds_to_send {
+                        pipe.fds.push_back(f);
+                    }
+                }
+            }
+        }
+        total as usize
+    }
+}
+
+pub mod sys_recvmsg {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, msg_ptr, *mut LinuxMsgHdr, _flags, i32);
+        if msg_ptr.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        if !is_unix_fd(fd) {
+            return LINUX_EBADF as usize;
+        }
+        let mut msg = unsafe { core::ptr::read_unaligned(msg_ptr) };
+        let mut total: isize = 0;
+        if !msg.msg_iov.is_null() && msg.msg_iovlen > 0 {
+            let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
+            for iov in iovs {
+                if !iov.iov_base.is_null() && iov.iov_len > 0 {
+                    let r = unix_read(fd, iov.iov_base, iov.iov_len);
+                    if r < 0 {
+                        if total > 0 {
+                            break;
+                        }
+                        return r as usize;
+                    }
+                    total += r;
+                    if (r as usize) < iov.iov_len {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut out_ctrl_len = 0usize;
+        if !msg.msg_control.is_null() && msg.msg_controllen >= 20 {
+            let rx = UNIX_TABLE
+                .irqsave_lock()
+                .sockets
+                .get(&fd)
+                .and_then(|s| s.rx.clone());
+            if let Some(rx) = rx {
+                let max_fds = (msg.msg_controllen - 16) / 4;
+                let mut received: Vec<i32> = Vec::new();
+                {
+                    let mut pipe = rx.irqsave_lock();
+                    while received.len() < max_fds {
+                        let Some(pfd) = pipe.fds.pop_front() else {
+                            break;
+                        };
+                        match pfd {
+                            PassedFd::Unix(ufd) => received.push(ufd),
+                            #[cfg(enable_vfs)]
+                            PassedFd::Vfs { file, path } => {
+                                #[cfg(enable_process)]
+                                if let Some(proc) = crate::process::current_process() {
+                                    let new_fd = proc.fd_manager().irqsave_lock().alloc_fd(file);
+                                    if let Some(p) = path {
+                                        super::super::sys_fs::record_fd_path(new_fd, &p);
+                                    }
+                                    received.push(new_fd);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !received.is_empty() {
+                    let cmsg_len = 16 + received.len() * 4;
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            msg.msg_control as *mut LinuxCMsgHdr,
+                            LinuxCMsgHdr {
+                                cmsg_len,
+                                cmsg_level: SOL_SOCKET_CMSG,
+                                cmsg_type: SCM_RIGHTS,
+                            },
+                        );
+                        for (k, &rfd) in received.iter().enumerate() {
+                            core::ptr::write_unaligned(
+                                msg.msg_control.add(16 + k * 4) as *mut i32,
+                                rfd,
+                            );
+                        }
+                    }
+                    out_ctrl_len = (cmsg_len + 7) & !7;
+                }
+            }
+        }
+        msg.msg_controllen = out_ctrl_len;
+        msg.msg_flags = 0;
+        unsafe { core::ptr::write_unaligned(msg_ptr, msg) };
+        total as usize
     }
 }
