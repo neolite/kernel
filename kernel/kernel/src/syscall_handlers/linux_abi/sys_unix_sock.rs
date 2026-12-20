@@ -50,6 +50,7 @@ struct UnixSocket {
     bound_path: Option<Vec<u8>>,
     listening: bool,
     is_logd: bool,
+    nonblock: bool,
     accept_queue: VecDeque<i32>,
     rx: Option<Arc<SpinLock<UnixPipe>>>,
     tx: Option<Arc<SpinLock<UnixPipe>>>,
@@ -117,6 +118,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             bound_path: None,
             listening: false,
             is_logd: false,
+            nonblock: true,
             accept_queue: VecDeque::new(),
             rx: Some(p.clone()),
             tx: None,
@@ -128,6 +130,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             bound_path: None,
             listening: false,
             is_logd: false,
+            nonblock: true,
             accept_queue: VecDeque::new(),
             rx: None,
             tx: Some(p),
@@ -199,32 +202,45 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
 }
 
 pub fn unix_read(fd: i32, buf: *mut u8, len: usize) -> isize {
+    unix_read_flags(fd, buf, len, false)
+}
+
+pub fn unix_read_flags(fd: i32, buf: *mut u8, len: usize, dontwait: bool) -> isize {
     if buf.is_null() {
         return LINUX_EFAULT;
     }
-    let rx = {
+    let (rx, nonblock) = {
         let tbl = UNIX_TABLE.irqsave_lock();
         match tbl.sockets.get(&fd) {
-            Some(s) => s.rx.clone(),
+            Some(s) => (s.rx.clone(), s.nonblock),
             None => return LINUX_EBADF,
         }
     };
     let Some(rx) = rx else {
         return LINUX_ENOTCONN;
     };
-    let mut pipe = rx.irqsave_lock();
-    if pipe.buf.is_empty() {
-        if pipe.closed {
-            return 0;
+    let max_waits = if nonblock || dontwait { 0 } else { 500 };
+    for attempt in 0..=max_waits {
+        {
+            let mut pipe = rx.irqsave_lock();
+            if !pipe.buf.is_empty() {
+                let n = len.min(pipe.buf.len());
+                let out = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+                for b in out.iter_mut() {
+                    *b = pipe.buf.pop_front().unwrap_or(0);
+                }
+                return n as isize;
+            }
+            if pipe.closed {
+                return 0;
+            }
         }
-        return LINUX_EAGAIN;
+        if attempt == max_waits {
+            break;
+        }
+        scheduler::suspend_me_for::<()>(time::Tick(1), None);
     }
-    let n = len.min(pipe.buf.len());
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, n) };
-    for b in out.iter_mut() {
-        *b = pipe.buf.pop_front().unwrap_or(0);
-    }
-    n as isize
+    LINUX_EAGAIN
 }
 
 pub fn unix_dup(fd: i32) -> isize {
@@ -236,6 +252,7 @@ pub fn unix_dup(fd: i32) -> isize {
         bound_path: None,
         listening: orig.listening,
         is_logd: orig.is_logd,
+        nonblock: orig.nonblock,
         accept_queue: VecDeque::new(),
         rx: orig.rx.clone(),
         tx: orig.tx.clone(),
@@ -271,10 +288,11 @@ pub mod sys_socket {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, domain, i32, _sock_type, i32, _proto, i32);
+        map_args!(ctx.args, 0, domain, i32, sock_type, i32, _proto, i32);
         if domain != AF_UNIX {
             return LINUX_EAFNOSUPPORT as usize;
         }
+        let nonblock = (sock_type & 0x800) != 0;
         let mut tbl = UNIX_TABLE.irqsave_lock();
         let Some(fd) = tbl.alloc_fd() else {
             return LINUX_EMFILE as usize;
@@ -285,6 +303,7 @@ pub mod sys_socket {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                nonblock,
                 accept_queue: VecDeque::new(),
                 rx: None,
                 tx: None,
@@ -299,13 +318,14 @@ pub mod sys_socketpair {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, domain, i32, _sock_type, i32, _proto, i32, sv, *mut i32);
+        map_args!(ctx.args, 0, domain, i32, sock_type, i32, _proto, i32, sv, *mut i32);
         if domain != AF_UNIX {
             return LINUX_EAFNOSUPPORT as usize;
         }
         if sv.is_null() {
             return LINUX_EFAULT as usize;
         }
+        let nonblock = (sock_type & 0x800) != 0;
         let mut tbl = UNIX_TABLE.irqsave_lock();
         let (Some(fd0), Some(fd1)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
             return LINUX_EMFILE as usize;
@@ -318,6 +338,7 @@ pub mod sys_socketpair {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                nonblock,
                 accept_queue: VecDeque::new(),
                 rx: Some(p10.clone()),
                 tx: Some(p01.clone()),
@@ -329,6 +350,7 @@ pub mod sys_socketpair {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                nonblock,
                 accept_queue: VecDeque::new(),
                 rx: Some(p01),
                 tx: Some(p10),
@@ -415,6 +437,7 @@ pub mod sys_connect {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                nonblock: false,
                 accept_queue: VecDeque::new(),
                 rx: Some(c2s),
                 tx: Some(s2c),
@@ -470,9 +493,9 @@ pub mod sys_recvfrom {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, fd, i32, buf, *mut u8, len, usize);
+        map_args!(ctx.args, 0, fd, i32, buf, *mut u8, len, usize, flags, i32);
         if is_unix_fd(fd) {
-            return unix_read(fd, buf, len) as usize;
+            return unix_read_flags(fd, buf, len, (flags & 0x40) != 0) as usize;
         }
         LINUX_EBADF as usize
     }
