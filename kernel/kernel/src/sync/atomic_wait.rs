@@ -196,6 +196,7 @@ pub fn atomic_wait_u32(
     atom: &core::sync::atomic::AtomicU32,
     val: u32,
     timeout: Tick,
+    key_tag: usize,
 ) -> Result<(), Error> {
     let current_val = atom.load(Ordering::Acquire);
     if current_val != val {
@@ -206,7 +207,7 @@ pub fn atomic_wait_u32(
     if current_val != val {
         return Err(code::EAGAIN);
     }
-    let addr = (atom as *const _ as usize) & 0x00ff_ffff_ffff_ffff;
+    let addr = ((key_tag & 0xffff) << 48) | ((atom as *const _ as usize) & 0x0000_ffff_ffff_ffff);
     let mut entry = None;
     for e in ArcListIterator::new(w.get_list_mut(), None) {
         if e.addr() == addr {
@@ -246,11 +247,11 @@ pub fn atomic_wait_u32(
     Ok(())
 }
 
-pub fn atomic_wake_addr(addr: usize, how_many: usize) -> Result<usize, Error> {
+pub fn atomic_wake_addr(addr: usize, how_many: usize, key_tag: usize) -> Result<usize, Error> {
     if how_many == 0 {
         return Ok(0);
     }
-    let addr = addr & 0x00ff_ffff_ffff_ffff;
+    let addr = ((key_tag & 0xffff) << 48) | (addr & 0x0000_ffff_ffff_ffff);
     let mut woken = 0;
     let mut w = EntryListHead::lock();
     let mut entry = None;

@@ -228,7 +228,10 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                             }
                         }
                     }
-                    panic!("{fault}, ELR_EL1={:#x}, ESR_EL1={esr:#x}", context.elr);
+                    panic!(
+                        "{fault}, ELR_EL1={:#x}, LR={:#x}, ESR_EL1={esr:#x}",
+                        context.elr, context.lr
+                    );
                 }
                 show_exception(esr, context)
             }

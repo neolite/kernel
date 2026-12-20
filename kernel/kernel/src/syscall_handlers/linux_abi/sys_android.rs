@@ -38,6 +38,19 @@ pub mod sys_futex {
             return LINUX_EFAULT as usize;
         }
         let cmd = op & 0x7f;
+        let is_private = (op & 0x80) != 0;
+        let key_tag = if is_private {
+            #[cfg(enable_process)]
+            {
+                crate::process::current_process().map_or(0, |p| p.pid().0 as usize)
+            }
+            #[cfg(not(enable_process))]
+            {
+                0
+            }
+        } else {
+            0
+        };
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
@@ -53,7 +66,7 @@ pub mod sys_futex {
                 } else {
                     time::Tick(blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize * 300)
                 };
-                match crate::sync::atomic_wait::atomic_wait_u32(unsafe { &*uaddr }, val, tick) {
+                match crate::sync::atomic_wait::atomic_wait_u32(unsafe { &*uaddr }, val, tick, key_tag) {
                     Ok(()) => 0,
                     Err(e) if e == crate::error::code::EAGAIN => LINUX_EAGAIN as usize,
                     Err(e) if e == crate::error::code::ETIMEDOUT => (-110isize) as usize, // -ETIMEDOUT
@@ -65,17 +78,18 @@ pub mod sys_futex {
                 let n = crate::sync::atomic_wait::atomic_wake_addr(
                     uaddr as usize,
                     (val as usize).max(1),
+                    key_tag,
                 )
                 .unwrap_or(0);
                 n
             }
             // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4) — used by ART ConditionVariable::Broadcast!
             3 | 4 => {
-                let n1 = crate::sync::atomic_wait::atomic_wake_addr(uaddr as usize, usize::MAX)
+                let n1 = crate::sync::atomic_wait::atomic_wake_addr(uaddr as usize, usize::MAX, key_tag)
                     .unwrap_or(0);
                 let uaddr2 = ctx.args[4];
                 if uaddr2 != 0 {
-                    let _ = crate::sync::atomic_wait::atomic_wake_addr(uaddr2, usize::MAX);
+                    let _ = crate::sync::atomic_wait::atomic_wake_addr(uaddr2, usize::MAX, key_tag);
                 }
                 n1
             }
