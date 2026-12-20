@@ -304,8 +304,8 @@ pub mod sys_sysinfo {
         let val = LinuxSysInfo {
             uptime: 10,
             loads: [0; 3],
-            totalram: 512 * 1024 * 1024,
-            freeram: 256 * 1024 * 1024,
+            totalram: 2048 * 1024 * 1024,
+            freeram: 1536 * 1024 * 1024,
             sharedram: 0,
             bufferram: 0,
             totalswap: 0,

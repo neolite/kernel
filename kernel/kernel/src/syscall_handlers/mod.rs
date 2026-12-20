@@ -669,15 +669,22 @@ define_syscall_handler!(application_finish_exit() -> c_long {
 
 /// `fork` implementation: duplicate the current process.
 fn fork_impl() -> core::ffi::c_long {
-    fork_with_stack(0)
+    fork_with_stack(0, 0, 0, 0)
 }
 
-pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
+pub(crate) fn fork_with_stack(
+    flags: usize,
+    child_stack: usize,
+    parent_tidptr: usize,
+    child_tidptr: usize,
+) -> core::ffi::c_long {
     use core::ffi::c_long;
+    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
     #[cfg(not(all(user_mode, enable_vfs)))]
     {
-        let _ = child_stack;
+        let _ = (flags, child_stack, parent_tidptr, child_tidptr);
         -(libc::ENOSYS as c_long)
     }
     #[cfg(all(user_mode, enable_vfs))]
@@ -700,6 +707,26 @@ pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
             Err(_) => return -(libc::ENOMEM as c_long),
         };
         let child_pid = child.pid().0 as c_long;
+        let linux_child_pid = if child_pid > 1 {
+            (child_pid - 1) as i32
+        } else {
+            child_pid as i32
+        };
+
+        if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+            let va = parent_tidptr & 0x00ff_ffff_ffff_ffff;
+            unsafe { core::ptr::write_unaligned(va as *mut i32, linux_child_pid) };
+        }
+        if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+            let va = child_tidptr & 0x00ff_ffff_ffff_ffff;
+            let bytes = linux_child_pid.to_ne_bytes();
+            let aspace = child.address_space();
+            if aspace.is_anonymous_vma(va) {
+                let _ = aspace.write_anonymous_bytes(va, &bytes);
+            } else {
+                let _ = aspace.write_image(va, &bytes);
+            }
+        }
 
         let mut child_ctx: ArchContext = unsafe { core::ptr::read(parent_ctx) };
         child_ctx.x0 = 0;
@@ -709,6 +736,13 @@ pub(crate) fn fork_with_stack(child_stack: usize) -> core::ffi::c_long {
         } else {
             parent_ctx.sp_el0
         };
+        log::info!(
+            "linux_abi: fork child linux_pid={} pc={:#x} sp={:#x} tidptr={:#x}",
+            linux_child_pid,
+            parent_ctx.elr,
+            sp,
+            child_tidptr
+        );
 
         let child_thread = Builder::new(Entry::User {
             pc: parent_ctx.elr,

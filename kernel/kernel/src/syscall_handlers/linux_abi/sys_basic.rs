@@ -199,7 +199,7 @@ pub mod sys_clone {
                 child_tidptr,
             ) as usize;
         }
-        let ret = fork_with_stack(child_stack);
+        let ret = fork_with_stack(flags, child_stack, parent_tidptr, child_tidptr);
         if ret > 1 {
             (ret - 1) as usize
         } else {
