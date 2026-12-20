@@ -814,11 +814,19 @@ pub mod sys_fsync {
         if fd < 0 {
             return LINUX_EBADF as usize;
         }
-        #[cfg(all(enable_process, enable_vfs))]
-        if let Some(proc) = crate::process::current_process() {
-            let file = proc.fd_manager().irqsave_lock().get_file_ops(fd);
-            if let Some(file) = file {
-                let _ = file.flush();
+        // Only flush the full ext4 block cache for critical persistent XML state
+        // (packages.xml, overlays.xml, settings_*.xml) so bulk installd/cache writes
+        // don't stall boot on QEMU virtio-blk.
+        let should_flush = lookup_fd_path(fd)
+            .map(|p| p.ends_with(".xml") || p.ends_with("packages.list"))
+            .unwrap_or(false);
+        if should_flush {
+            #[cfg(all(enable_process, enable_vfs))]
+            if let Some(proc) = crate::process::current_process() {
+                let file = proc.fd_manager().irqsave_lock().get_file_ops(fd);
+                if let Some(file) = file {
+                    let _ = file.flush();
+                }
             }
         }
         0
