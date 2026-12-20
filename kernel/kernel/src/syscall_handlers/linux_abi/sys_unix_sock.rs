@@ -272,7 +272,9 @@ pub fn unix_close(fd: i32) -> isize {
     let mut tbl = UNIX_TABLE.irqsave_lock();
     if let Some(sock) = tbl.sockets.remove(&fd) {
         if let Some(path) = sock.bound_path {
-            tbl.listeners.remove(&path);
+            if tbl.listeners.get(&path) == Some(&fd) {
+                tbl.listeners.remove(&path);
+            }
         }
         if let Some(tx) = sock.tx {
             // Only mark pipe closed when this is the last writer holding `tx`

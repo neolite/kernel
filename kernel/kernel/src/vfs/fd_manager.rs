@@ -114,6 +114,9 @@ impl FdManager {
         }
 
         self.fds[fd as usize] = None;
+        if (fd as usize) >= FIRST_FD && (fd as usize) < self.next_fd {
+            self.next_fd = fd as usize;
+        }
         Ok(())
     }
 
