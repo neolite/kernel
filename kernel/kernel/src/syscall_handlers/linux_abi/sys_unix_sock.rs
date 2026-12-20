@@ -179,6 +179,26 @@ pub fn unix_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     n as isize
 }
 
+pub fn unix_dup(fd: i32) -> isize {
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let Some(orig) = tbl.sockets.get(&fd) else {
+        return LINUX_EBADF;
+    };
+    let cloned = UnixSocket {
+        bound_path: None,
+        listening: orig.listening,
+        is_logd: orig.is_logd,
+        accept_queue: VecDeque::new(),
+        rx: orig.rx.clone(),
+        tx: orig.tx.clone(),
+    };
+    let Some(new_fd) = tbl.alloc_fd() else {
+        return LINUX_EMFILE;
+    };
+    tbl.sockets.insert(new_fd, cloned);
+    new_fd as isize
+}
+
 pub fn unix_close(fd: i32) -> isize {
     let mut tbl = UNIX_TABLE.irqsave_lock();
     if let Some(sock) = tbl.sockets.remove(&fd) {
@@ -186,7 +206,11 @@ pub fn unix_close(fd: i32) -> isize {
             tbl.listeners.remove(&path);
         }
         if let Some(tx) = sock.tx {
-            tx.irqsave_lock().closed = true;
+            // Only mark pipe closed when this is the last writer holding `tx`
+            // (peer's `rx` holds 1 Arc, this socket holds 1 Arc -> strong_count <= 2).
+            if Arc::strong_count(&tx) <= 2 {
+                tx.irqsave_lock().closed = true;
+            }
         }
         0
     } else {

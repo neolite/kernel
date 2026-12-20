@@ -788,6 +788,9 @@ pub mod sys_fcntl_linux {
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, cmd, usize, arg, usize);
         if super::super::sys_unix_sock::is_unix_fd(fd) {
+            if cmd == (libc::F_DUPFD as usize) || cmd == F_DUPFD_CLOEXEC {
+                return super::super::sys_unix_sock::unix_dup(fd) as usize;
+            }
             return 0;
         }
         match cmd {
@@ -841,9 +844,15 @@ pub mod sys_dup {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, oldfd, i32);
+        if super::super::sys_unix_sock::is_unix_fd(oldfd) {
+            return super::super::sys_unix_sock::unix_dup(oldfd) as usize;
+        }
         let r = crate::syscall_handlers::vfs_syscalls::fcntl(oldfd, libc::F_DUPFD, 0);
         if r < 0 {
             return (-9isize) as usize; // -EBADF
+        }
+        if let Some(p) = super::super::sys_fs::lookup_fd_path(oldfd) {
+            super::super::sys_fs::record_fd_path(r, &p);
         }
         r as usize
     }
@@ -858,9 +867,15 @@ pub mod sys_dup3 {
         if oldfd == newfd {
             return LINUX_EINVAL as usize;
         }
+        if super::super::sys_unix_sock::is_unix_fd(oldfd) {
+            return super::super::sys_unix_sock::unix_dup(oldfd) as usize;
+        }
         let r = crate::syscall_handlers::vfs_syscalls::fcntl(oldfd, libc::F_DUPFD, newfd as usize);
         if r < 0 {
             return (-9isize) as usize;
+        }
+        if let Some(p) = super::super::sys_fs::lookup_fd_path(oldfd) {
+            super::super::sys_fs::record_fd_path(r, &p);
         }
         r as usize
     }

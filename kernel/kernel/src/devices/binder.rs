@@ -91,8 +91,9 @@ enum FdPatchTarget {
 struct PendingFd {
     target: FdPatchTarget,
     #[cfg(enable_vfs)]
-    file: Arc<dyn crate::vfs::file::FileOps>,
+    file: Option<Arc<dyn crate::vfs::file::FileOps>>,
     path: Option<String>,
+    unix_fd: Option<i32>,
 }
 
 #[repr(C)]
@@ -442,11 +443,18 @@ impl BinderDevice {
         if !pending_fds.is_empty() {
             if let Some(recv_proc) = crate::process::current_process() {
                 for pfd in pending_fds {
-                    let new_fd = recv_proc.fd_manager().irqsave_lock().alloc_fd(pfd.file);
-                    #[cfg(syscall_mode = "linux_abi")]
-                    if let Some(path) = pfd.path {
-                        crate::syscall_handlers::linux_abi::sys_fs::record_fd_path(new_fd, &path);
-                    }
+                    let new_fd = if let Some(ufd) = pfd.unix_fd {
+                        ufd
+                    } else if let Some(file) = pfd.file {
+                        let fd = recv_proc.fd_manager().irqsave_lock().alloc_fd(file);
+                        #[cfg(syscall_mode = "linux_abi")]
+                        if let Some(path) = pfd.path {
+                            crate::syscall_handlers::linux_abi::sys_fs::record_fd_path(fd, &path);
+                        }
+                        fd
+                    } else {
+                        continue;
+                    };
                     match pfd.target {
                         FdPatchTarget::PayloadOffset(off) => {
                             if off + 4 <= data.len() {
@@ -725,13 +733,33 @@ impl Device for BinderDevice {
                                                         .try_into()
                                                         .unwrap(),
                                                 );
-                                                if let Some((file, path)) = capture_fd(sender_fd) {
+                                                #[cfg(syscall_mode = "linux_abi")]
+                                                let unix_dup_fd = if crate::syscall_handlers::linux_abi::sys_unix_sock::is_unix_fd(sender_fd) {
+                                                    let d = crate::syscall_handlers::linux_abi::sys_unix_sock::unix_dup(sender_fd);
+                                                    if d >= 0 { Some(d as i32) } else { None }
+                                                } else {
+                                                    None
+                                                };
+                                                #[cfg(not(syscall_mode = "linux_abi"))]
+                                                let unix_dup_fd: Option<i32> = None;
+
+                                                if let Some(ufd) = unix_dup_fd {
                                                     pending_fds.push(PendingFd {
                                                         target: FdPatchTarget::PayloadOffset(
                                                             obj_off + 8,
                                                         ),
-                                                        file,
+                                                        file: None,
+                                                        path: None,
+                                                        unix_fd: Some(ufd),
+                                                    });
+                                                } else if let Some((file, path)) = capture_fd(sender_fd) {
+                                                    pending_fds.push(PendingFd {
+                                                        target: FdPatchTarget::PayloadOffset(
+                                                            obj_off + 8,
+                                                        ),
+                                                        file: Some(file),
                                                         path,
+                                                        unix_fd: None,
                                                     });
                                                 }
                                             } else if hdr == BINDER_TYPE_FDA
@@ -770,8 +798,9 @@ impl Device for BinderDevice {
                                                                         sg_idx,
                                                                         byte_off,
                                                                     },
-                                                                    file,
+                                                                    file: Some(file),
                                                                     path,
+                                                                    unix_fd: None,
                                                                 });
                                                             }
                                                         }
