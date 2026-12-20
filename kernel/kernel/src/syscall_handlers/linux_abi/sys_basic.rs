@@ -840,7 +840,7 @@ pub mod sys_prlimit64 {
         if !old_limit.is_null() {
             let (cur, max) = match resource {
                 3 => (8 * 1024 * 1024, 64 * 1024 * 1024), // RLIMIT_STACK
-                7 => (32768, 32768),                      // RLIMIT_NOFILE
+                7 => (2048, 4096),                        // RLIMIT_NOFILE
                 _ => (u64::MAX, u64::MAX),
             };
             unsafe {
