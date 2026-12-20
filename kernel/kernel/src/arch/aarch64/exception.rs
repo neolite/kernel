@@ -212,6 +212,18 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                         crate::mm::page_fault::handle_user_page_fault(&fault, context.elr, context.lr, context.x0);
                         return context as *const _ as usize;
                     }
+                    #[cfg(all(paging, enable_process))]
+                    if matches!(ec, DataAbortCurrentEL)
+                        && fault
+                            .fault_address
+                            .is_some_and(|a| a.into_raw() < 0x0001_0000_0000_0000)
+                    {
+                        if let Some(proc) = crate::process::current_process() {
+                            if proc.address_space().resolve_page_fault(&fault).is_ok() {
+                                return context as *const _ as usize;
+                            }
+                        }
+                    }
                     panic!("{fault}, ELR_EL1={:#x}, ESR_EL1={esr:#x}", context.elr);
                 }
                 show_exception(esr, context)
