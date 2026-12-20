@@ -360,7 +360,7 @@ pub fn try_deliver_sigsegv(
         } else {
             let flags = crate::mm::MemFlags::READ
                 | crate::mm::MemFlags::WRITE
-                | crate::mm::MemFlags::EXEC
+                | crate::mm::MemFlags::EXECUTE
                 | crate::mm::MemFlags::USER;
             let Ok(addr) = proc.address_space().find_and_load_image_range(4096, 4096, flags) else {
                 return false;

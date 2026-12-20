@@ -13,7 +13,7 @@
 // limitations under the License.
 
 pub(super) mod sys_android;
-pub(super) mod sys_basic;
+pub(crate) mod sys_basic;
 pub(super) mod sys_brk;
 pub(crate) mod sys_fs;
 pub(super) mod sys_mmap;
