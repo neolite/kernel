@@ -18,7 +18,7 @@ pub(super) mod sys_brk;
 pub(crate) mod sys_fs;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
-pub(super) mod sys_unix_sock;
+pub(crate) mod sys_unix_sock;
 
 pub(super) use sys_android::{
     sys_clock_getres, sys_clock_gettime, sys_dup, sys_dup3, sys_epoll_create1, sys_epoll_ctl,
