@@ -1257,6 +1257,33 @@ pub mod sys_enodata {
     }
 }
 
+pub mod sys_capget {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, hdrp, *mut u32, datap, *mut u32);
+        if hdrp.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        // _LINUX_CAPABILITY_VERSION_3 = 0x20080522 (2x __user_cap_data_struct = 6 u32s)
+        let ver = unsafe { core::ptr::read_unaligned(hdrp) };
+        if datap.is_null() {
+            unsafe {
+                core::ptr::write_unaligned(hdrp, 0x2008_0522);
+            }
+            return 0;
+        }
+        let words = if ver == 0x1998_0330 { 3usize } else { 6usize };
+        unsafe {
+            for i in 0..words {
+                core::ptr::write_unaligned(datap.add(i), 0xffff_ffffu32);
+            }
+        }
+        0
+    }
+}
+
 pub mod sys_noop_one {
     use super::*;
 

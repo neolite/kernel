@@ -1544,7 +1544,7 @@ syscall_table! {
     (Setgroups, sys_noop_zero),
     (Unshare, sys_noop_zero),
     (Seccomp, sys_noop_zero),
-    (Capget, sys_noop_zero),
+    (Capget, sys_capget),
     (Capset, sys_noop_zero),
     (Uname, sys_uname),
     (Getrandom, sys_getrandom),
