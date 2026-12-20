@@ -846,26 +846,49 @@ impl Device for BinderDevice {
                                             sg_buffers.len()
                                         );
                                         if target_pid != 0 {
-                                            let mut qs = self.queues.irqsave_lock();
-                                            qs.entry(target_pid).or_default().push_back(
-                                                QueuedBinderMsg {
-                                                    is_reply: false,
-                                                    target_ptr,
-                                                    target_cookie,
-                                                    code: tr.code,
-                                                    flags: tr.flags,
-                                                    sender_pid: pid as i32,
-                                                    caller_tid: if is_oneway {
-                                                        None
-                                                    } else {
-                                                        Some(tid)
-                                                    },
-                                                    payload,
-                                                    offsets,
-                                                    sg_buffers,
-                                                    pending_fds,
+                                            let msg = QueuedBinderMsg {
+                                                is_reply: false,
+                                                target_ptr,
+                                                target_cookie,
+                                                code: tr.code,
+                                                flags: tr.flags,
+                                                sender_pid: pid as i32,
+                                                caller_tid: if is_oneway {
+                                                    None
+                                                } else {
+                                                    Some(tid)
                                                 },
-                                            );
+                                                payload,
+                                                offsets,
+                                                sg_buffers,
+                                                pending_fds,
+                                            };
+                                            // Linux binder nested-transaction routing: if `tid` is
+                                            // currently serving a sync call from `(target_pid, ctid)`,
+                                            // deliver this callback to `ctid` (same waiting thread).
+                                            let nested_target_tid = if !is_oneway {
+                                                self.reply_stacks
+                                                    .irqsave_lock()
+                                                    .get(&tid)
+                                                    .and_then(|s| s.last().copied())
+                                                    .filter(|&(cpid, _)| cpid == target_pid)
+                                                    .map(|(_, ctid)| ctid)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(target_tid) = nested_target_tid {
+                                                self.reply_queues
+                                                    .irqsave_lock()
+                                                    .entry(target_tid)
+                                                    .or_default()
+                                                    .push_back(msg);
+                                            } else {
+                                                self.queues
+                                                    .irqsave_lock()
+                                                    .entry(target_pid)
+                                                    .or_default()
+                                                    .push_back(msg);
+                                            }
                                         }
                                     }
                                     send_complete = true;
