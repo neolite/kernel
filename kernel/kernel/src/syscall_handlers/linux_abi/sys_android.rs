@@ -1331,7 +1331,7 @@ pub mod sys_getrlimit {
         }
         let (cur, max) = match resource {
             3 => (8 * 1024 * 1024u64, u64::MAX), // RLIMIT_STACK
-            7 => (1024u64, 4096u64),             // RLIMIT_NOFILE
+            7 => (32768u64, 32768u64),            // RLIMIT_NOFILE
             _ => (u64::MAX, u64::MAX),
         };
         unsafe {
