@@ -8,6 +8,37 @@ use core::ffi::CStr;
 use libc::{c_char, c_int, mode_t};
 
 static FD_PATHS: SpinLock<BTreeMap<(u32, i32), String>> = SpinLock::new(BTreeMap::new());
+static PATH_OWNERS: SpinLock<BTreeMap<String, (u32, u32)>> = SpinLock::new(BTreeMap::new());
+
+fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<String> {
+    if path.starts_with('/') {
+        Some(String::from(path))
+    } else if dirfd != AT_FDCWD {
+        let base = lookup_fd_path(dirfd)?;
+        if path.is_empty() {
+            Some(base)
+        } else {
+            Some(alloc::format!("{}/{}", base.trim_end_matches('/'), path))
+        }
+    } else {
+        None
+    }
+}
+
+fn set_path_owner(path: &str, uid: u32, gid: u32) {
+    let mut map = PATH_OWNERS.irqsave_lock();
+    let entry = map.entry(String::from(path)).or_insert((0, 0));
+    if uid != u32::MAX {
+        entry.0 = uid;
+    }
+    if gid != u32::MAX {
+        entry.1 = gid;
+    }
+}
+
+fn lookup_path_owner(path: &str) -> Option<(u32, u32)> {
+    PATH_OWNERS.irqsave_lock().get(path).copied()
+}
 
 fn current_fs_pid() -> u32 {
     #[cfg(enable_process)]
@@ -338,8 +369,12 @@ pub mod sys_fstat {
         if vfs_syscalls::fstat(fd, &mut bk_stat) < 0 {
             return LINUX_EBADF as usize;
         }
-        let linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+        let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
         if let Some(p) = lookup_fd_path(fd) {
+            if let Some((uid, gid)) = lookup_path_owner(&p) {
+                linux_stat.st_uid = uid;
+                linux_stat.st_gid = gid;
+            }
             if p.contains("ld.config") {
                 log::info!(
                     "linux_abi: fstat({}) -> size={} mode={:#o} uid={}",
@@ -423,7 +458,18 @@ pub mod sys_newfstatat {
                 return LINUX_ENOENT as usize;
             }
         }
-        let linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+        let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+        let owner_path = if path_str.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+            lookup_fd_path(dirfd)
+        } else {
+            resolve_dirfd_path(dirfd, path_str)
+        };
+        if let Some(ref p) = owner_path {
+            if let Some((uid, gid)) = lookup_path_owner(p) {
+                linux_stat.st_uid = uid;
+                linux_stat.st_gid = gid;
+            }
+        }
         if path_str.contains("ld.config") {
             log::info!(
                 "linux_abi: fstatat({}) -> size={} mode={:#o} uid={}",
@@ -623,8 +669,11 @@ pub mod sys_statx {
             // stx_nlink (offset 16)
             core::ptr::write_unaligned(statxbuf.add(16) as *mut u32, bk_stat.st_nlink as u32);
             // stx_uid (offset 20), stx_gid (offset 24)
-            core::ptr::write_unaligned(statxbuf.add(20) as *mut u32, bk_stat.st_uid as u32);
-            core::ptr::write_unaligned(statxbuf.add(24) as *mut u32, bk_stat.st_gid as u32);
+            let (stx_uid, stx_gid) = resolve_dirfd_path(dirfd, path_str)
+                .and_then(|p| lookup_path_owner(&p))
+                .unwrap_or((bk_stat.st_uid as u32, bk_stat.st_gid as u32));
+            core::ptr::write_unaligned(statxbuf.add(20) as *mut u32, stx_uid);
+            core::ptr::write_unaligned(statxbuf.add(24) as *mut u32, stx_gid);
             // stx_mode (offset 28)
             core::ptr::write_unaligned(statxbuf.add(28) as *mut u16, bk_stat.st_mode as u16);
             // stx_ino (offset 32)
@@ -633,6 +682,58 @@ pub mod sys_statx {
             core::ptr::write_unaligned(statxbuf.add(40) as *mut u64, bk_stat.st_size as u64);
             // stx_blocks (offset 48)
             core::ptr::write_unaligned(statxbuf.add(48) as *mut u64, bk_stat.st_blocks as u64);
+        }
+        0
+    }
+}
+
+pub mod sys_fchownat {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            dirfd,
+            i32,
+            pathname,
+            *const c_char,
+            uid,
+            u32,
+            gid,
+            u32,
+            flags,
+            i32
+        );
+        let path_str = if pathname.is_null() {
+            ""
+        } else {
+            match unsafe { CStr::from_ptr(pathname).to_str() } {
+                Ok(s) => s,
+                Err(_) => return 0,
+            }
+        };
+        let resolved = if path_str.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+            lookup_fd_path(dirfd)
+        } else {
+            resolve_dirfd_path(dirfd, path_str)
+        };
+        if let Some(p) = resolved {
+            set_path_owner(&p, uid, gid);
+        }
+        0
+    }
+}
+
+pub mod sys_fchown {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, uid, u32, gid, u32);
+        if let Some(p) = lookup_fd_path(fd) {
+            set_path_owner(&p, uid, gid);
         }
         0
     }
