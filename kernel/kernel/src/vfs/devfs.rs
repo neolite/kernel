@@ -15,7 +15,7 @@
 use crate::{
     devices::{Device, DeviceManager},
     error::{code, Error},
-    vfs::{inode_mode::InodeMode, path},
+    vfs::{inode::InodeFileType, inode_mode::InodeMode, path},
 };
 use alloc::sync::Arc;
 use log::debug;
@@ -32,7 +32,15 @@ fn add_device(path: &str, dev: Arc<dyn Device>) -> Result<(), Error> {
         match rel_path.split_once('/') {
             Some((next_name, next_path)) => {
                 rel_path = next_path.trim_start_matches('/');
-                dev_dir = dev_dir.lookup(next_name)?;
+                dev_dir = match dev_dir.lookup(next_name) {
+                    Ok(d) => d,
+                    Err(_) => dev_dir.new_child(
+                        next_name,
+                        InodeFileType::Directory,
+                        InodeMode::from_bits_truncate(0o755),
+                        || None,
+                    )?,
+                };
             }
             None => match dev_dir.lookup(rel_path) {
                 Ok(_) => {

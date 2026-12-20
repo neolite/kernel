@@ -37,6 +37,7 @@ mod error;
 pub mod framebuffer;
 pub mod gpio;
 pub mod i2c_core;
+pub mod input;
 #[cfg(enable_net)]
 pub(crate) mod net;
 mod null;

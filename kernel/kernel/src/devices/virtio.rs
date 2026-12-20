@@ -21,7 +21,7 @@ use core::{alloc::Layout, mem::size_of, ptr::NonNull};
 use flat_device_tree::Fdt;
 use log::{debug, error, warn};
 use virtio_drivers::{
-    device::{blk::VirtIOBlk, gpu::VirtIOGpu},
+    device::{blk::VirtIOBlk, gpu::VirtIOGpu, input::VirtIOInput},
     transport::{
         mmio::{MmioError, MmioTransport, VirtIOHeader},
         DeviceType, DeviceTypeError, SomeTransport, Transport,
@@ -34,6 +34,17 @@ use {crate::sync::SpinLock, spin::Once, virtio_drivers::device::rng::VirtIORng};
 use crate::devices::net::virtio_net_device::register_virtio_net_device;
 
 const VIRTIO_MMIO_COMPATIBLE: &str = "virtio,mmio";
+static VIRTIO_INPUT: spin::Once<crate::sync::SpinLock<VirtIOInput<VirtioHal, SomeTransport<'static>>>> =
+    spin::Once::new();
+
+pub fn poll_virtio_input() {
+    if let Some(lock) = VIRTIO_INPUT.get() {
+        let mut inp = lock.irqsave_lock();
+        while let Some(ev) = inp.pop_pending_event() {
+            crate::devices::input::push_event(ev.event_type, ev.code, ev.value as i32);
+        }
+    }
+}
 #[cfg(user_mode)]
 static ENTROPY_SOURCE: Once<SpinLock<VirtIORng<VirtioHal, SomeTransport<'static>>>> = Once::new();
 
@@ -125,6 +136,12 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
         }
         DeviceType::GPU => {
             init_virtio_gpu(transport);
+        }
+        DeviceType::Input => {
+            if let Ok(inp) = VirtIOInput::<VirtioHal, SomeTransport<'static>>::new(transport) {
+                let _ = VIRTIO_INPUT.call_once(|| crate::sync::SpinLock::new(inp));
+                crate::kprintln!("[virtio-input] initialized VirtIO input device");
+            }
         }
         t => {
             debug!("Ignoring unsupported VirtIO device type {:?}", t);
@@ -269,12 +286,15 @@ fn init_virtio_gpu(transport: SomeTransport<'static>) {
         },
     ));
     match crate::devices::framebuffer::FramebufferDevice::register(0, ops) {
-        Ok(()) => crate::kprintln!(
-            "[virtio-gpu] initialized {}x{} framebuffer ({} bytes) at /dev/fb0",
-            width,
-            height,
-            fb_len
-        ),
+        Ok(()) => {
+            crate::kprintln!(
+                "[virtio-gpu] initialized {}x{} framebuffer ({} bytes) at /dev/fb0",
+                width,
+                height,
+                fb_len
+            );
+            crate::devices::input::EvdevDevice::register_default(width as i32, height as i32);
+        }
         Err(e) => crate::kprintln!("[virtio-gpu] failed to register /dev/fb0: {:?}", e),
     }
 }
