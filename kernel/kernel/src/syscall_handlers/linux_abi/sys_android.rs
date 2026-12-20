@@ -1226,6 +1226,17 @@ pub mod sys_noop_zero {
     }
 }
 
+pub mod sys_enodata {
+    use super::*;
+
+    const LINUX_ENODATA: isize = -61;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        LINUX_ENODATA as usize
+    }
+}
+
 pub mod sys_noop_one {
     use super::*;
 

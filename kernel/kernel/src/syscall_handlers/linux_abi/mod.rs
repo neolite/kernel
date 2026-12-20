@@ -21,7 +21,8 @@ pub(super) mod sys_munmap;
 pub(crate) mod sys_unix_sock;
 
 pub(super) use sys_android::{
-    sys_clock_getres, sys_clock_gettime, sys_dup, sys_dup3, sys_epoll_create1, sys_epoll_ctl,
+    sys_clock_getres, sys_clock_gettime, sys_dup, sys_dup3, sys_enodata, sys_epoll_create1,
+    sys_epoll_ctl,
     sys_epoll_pwait, sys_eventfd2, sys_fcntl_linux, sys_fstatfs, sys_ftruncate, sys_futex,
     sys_getrlimit,
     sys_getrusage, sys_gettimeofday, sys_ioctl_linux, sys_kill,
