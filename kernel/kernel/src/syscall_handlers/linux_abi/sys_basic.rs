@@ -172,7 +172,7 @@ pub mod sys_exit {
 pub mod sys_clone {
     use super::*;
 
-    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_THREAD: usize = 0x0001_0000;
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
@@ -190,7 +190,7 @@ pub mod sys_clone {
             child_tidptr,
             usize
         );
-        if (flags & CLONE_VM) != 0 {
+        if (flags & CLONE_THREAD) != 0 {
             return crate::syscall_handlers::clone_thread(
                 flags,
                 child_stack,
@@ -477,6 +477,15 @@ pub fn try_deliver_sigsegv(
         );
     }
 
+    log::info!(
+        "sigsegv: delivering PID {} pc={:#x} lr={:#x} addr={:#x} handler={:#x} sp_frame={:#x}",
+        pid,
+        context.elr,
+        context.lr,
+        fault_addr,
+        handler,
+        sp_frame
+    );
     context.x0 = 11;
     context.x1 = sp_frame;
     context.x2 = sp_frame + 128;
@@ -516,6 +525,15 @@ pub mod sys_rt_sigaction {
             unsafe { core::ptr::write(oldact, prev) };
         }
         if let Some(n) = next {
+            if signum == 11 {
+                log::info!(
+                    "rt_sigaction(SIGSEGV): pid={} handler={:#x} flags={:#x} restorer={:#x}",
+                    pid,
+                    n.sa_handler,
+                    n.sa_flags,
+                    n.sa_restorer
+                );
+            }
             map.insert((pid, signum), n);
         }
         0
