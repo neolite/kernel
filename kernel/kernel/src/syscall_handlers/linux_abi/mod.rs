@@ -25,7 +25,7 @@ pub(super) use sys_android::{
     sys_epoll_pwait, sys_eventfd2, sys_fcntl_linux, sys_fstatfs, sys_ftruncate, sys_futex,
     sys_getrlimit,
     sys_getrusage, sys_gettimeofday, sys_ioctl_linux, sys_kill,
-    sys_madvise, sys_memfd_create, sys_mkdirat, sys_noop_one, sys_noop_zero, sys_pipe2, sys_ppoll,
+    sys_madvise, sys_memfd_create, sys_mkdirat, sys_msync, sys_noop_one, sys_noop_zero, sys_pipe2, sys_ppoll,
     sys_prctl,
     sys_readlinkat, sys_rt_tgsigqueueinfo, sys_sched_get_priority_max, sys_sched_get_priority_min,
     sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler, sys_sigaltstack, sys_statfs,

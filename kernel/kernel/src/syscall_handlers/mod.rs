@@ -301,7 +301,7 @@ macro_rules! syscall_table {
             match ctx.nr {
                 $(val if val == LinuxSysno::$nr as usize => {
                     let ret = $crate::syscalls::$mod::handle_context(ctx) as usize;
-                    if (ret as isize) < 0 && val != 293 {
+                    if (ret as isize) < 0 && val != 293 && val != 227 {
                         log::info!(
                             "linux_abi: {}({}) -> err={}",
                             stringify!($nr),
@@ -1399,6 +1399,7 @@ syscall_table! {
     (Mprotect, sys_mprotect),
     (Mremap, sys_mremap),
     (Madvise, sys_madvise),
+    (Msync, sys_msync),
     (Mincore, sys_noop_zero),
     (Brk, sys_brk),
     (Munmap, sys_munmap),

@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 const LINUX_ENOENT: isize = -2;
 const LINUX_EAGAIN: isize = -11;
+const LINUX_ENOMEM: isize = -12;
 const LINUX_EFAULT: isize = -14;
 const LINUX_EINVAL: isize = -22;
 const LINUX_ENOSYS: isize = -38;
@@ -105,6 +106,38 @@ pub mod sys_prctl {
             // Bionic/ART calls PR_SET_VMA, PR_SET_NAME, PR_GET_DUMPABLE, etc.
             _ => 0,
         }
+    }
+}
+
+pub mod sys_msync {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, addr, usize, len, usize);
+        if (addr & 0xfff) != 0 {
+            return LINUX_EINVAL as usize;
+        }
+        if len == 0 {
+            return 0;
+        }
+        #[cfg(all(enable_process, paging))]
+        {
+            let aligned_len = (len.saturating_add(0xfff)) & !0xfff;
+            let end = addr.saturating_add(aligned_len);
+            if let Some(proc) = crate::process::current_process() {
+                let aspace = proc.address_space();
+                let mut cur = addr;
+                while cur < end {
+                    if let Some(vma) = aspace.find_containing(cur) {
+                        cur = vma.end();
+                    } else {
+                        return LINUX_ENOMEM as usize;
+                    }
+                }
+            }
+        }
+        0
     }
 }
 
