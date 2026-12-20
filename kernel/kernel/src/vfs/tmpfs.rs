@@ -497,8 +497,7 @@ impl InodeOps for TmpInode {
         let Some(device) = inner.as_device() else {
             return Err(code::ENOTTY);
         };
-        device.ioctl(cmd, arg).map_err(Error::from)?;
-        Ok(0)
+        device.ioctl_ret(cmd, arg).map_err(Error::from)
     }
 
     fn close(&self) -> Result<(), Error> {

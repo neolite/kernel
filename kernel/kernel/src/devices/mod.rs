@@ -202,6 +202,9 @@ pub trait Device: Send + Sync {
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
         Err(ErrorKind::Unsupported)
     }
+    fn ioctl_ret(&self, request: u32, arg: usize) -> Result<i32, ErrorKind> {
+        self.ioctl(request, arg).map(|()| 0)
+    }
     /// Returns the device capacity.
     /// For block devices, returns the number of sectors
     fn capacity(&self) -> Result<u64, ErrorKind> {

@@ -136,6 +136,10 @@ impl Device for EvdevDevice {
     }
 
     fn ioctl(&self, request: u32, arg: usize) -> Result<(), ErrorKind> {
+        self.ioctl_ret(request, arg).map(|_| ())
+    }
+
+    fn ioctl_ret(&self, request: u32, arg: usize) -> Result<i32, ErrorKind> {
         if arg == 0 {
             return Err(ErrorKind::InvalidInput);
         }
@@ -149,11 +153,17 @@ impl Device for EvdevDevice {
         match ioc_nr {
             // EVIOCGVERSION
             0x01 => {
+                if ioc_size < 4 {
+                    return Err(ErrorKind::InvalidInput);
+                }
                 unsafe { core::ptr::write(arg as *mut u32, 0x0001_0001) };
-                Ok(())
+                Ok(0)
             }
             // EVIOCGID
             0x02 => {
+                if ioc_size < core::mem::size_of::<LinuxInputId>() {
+                    return Err(ErrorKind::InvalidInput);
+                }
                 let id = LinuxInputId {
                     bustype: 0x0006, // BUS_VIRTUAL
                     vendor: 0x1af4,
@@ -161,28 +171,28 @@ impl Device for EvdevDevice {
                     version: 0x0001,
                 };
                 unsafe { core::ptr::write(arg as *mut LinuxInputId, id) };
-                Ok(())
+                Ok(0)
             }
             // EVIOCGNAME
             0x06 => {
                 let s = b"BlueOS Virtual Touchscreen\0";
                 let n = s.len().min(ioc_size);
                 unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), arg as *mut u8, n) };
-                Ok(())
+                Ok(n as i32)
             }
             // EVIOCGPHYS / EVIOCGUNIQ
             0x07 | 0x08 => {
                 let s = b"virtio-input-0\0";
                 let n = s.len().min(ioc_size);
                 unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), arg as *mut u8, n) };
-                Ok(())
+                Ok(n as i32)
             }
             // EVIOCGPROP
             0x09 => {
                 let out = unsafe { core::slice::from_raw_parts_mut(arg as *mut u8, ioc_size) };
                 out.fill(0);
                 set_bit(out, 1); // INPUT_PROP_DIRECT
-                Ok(())
+                Ok(ioc_size as i32)
             }
             // EVIOCGBIT(ev, len) = 0x20 + ev
             0x20..=0x3f => {
@@ -212,10 +222,13 @@ impl Device for EvdevDevice {
                     }
                     _ => {}
                 }
-                Ok(())
+                Ok(ioc_size as i32)
             }
             // EVIOCGABS(abs) = 0x40 + abs
             0x40..=0x7f => {
+                if ioc_size < core::mem::size_of::<LinuxInputAbsinfo>() {
+                    return Err(ErrorKind::InvalidInput);
+                }
                 let abs = ioc_nr - 0x40;
                 let info = match abs {
                     0 | 53 => LinuxInputAbsinfo {
@@ -253,11 +266,17 @@ impl Device for EvdevDevice {
                     _ => LinuxInputAbsinfo::default(),
                 };
                 unsafe { core::ptr::write(arg as *mut LinuxInputAbsinfo, info) };
-                Ok(())
+                Ok(0)
             }
             // EVIOCSCLOCKID (0xa0) — Android EventHub sets CLOCK_MONOTONIC
-            0xa0 => Ok(()),
-            _ => Ok(()),
+            0xa0 => Ok(0),
+            // EVIOCGKEY (0x18), EVIOCGLED (0x19), EVIOCGSW (0x1b) — return zeroed bitmask
+            0x18 | 0x19 | 0x1b => {
+                let out = unsafe { core::slice::from_raw_parts_mut(arg as *mut u8, ioc_size) };
+                out.fill(0);
+                Ok(ioc_size as i32)
+            }
+            _ => Err(ErrorKind::InvalidData),
         }
     }
 }
