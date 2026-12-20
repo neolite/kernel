@@ -294,8 +294,10 @@ pub mod sys_process_vm_readv {
             }
             return total;
         }
-        #[cfg(not(all(enable_process, paging)))]
-        LINUX_ENOSYS as usize
+        #[allow(unreachable_code)]
+        {
+            LINUX_ENOSYS as usize
+        }
     }
 }
 
