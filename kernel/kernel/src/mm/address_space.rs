@@ -659,7 +659,10 @@ impl AddressSpace {
                     state.copy_anonymous_pages(&parent_state, *vma)?;
                     continue;
                 }
-                if vma.shared {
+                if vma.shared || (!vma.flags().is_empty() && !vma.flags().contains(MemFlags::WRITE)) {
+                    if let Some(child_vma) = state.vmas.get_mut(&start) {
+                        child_vma.shared = true;
+                    }
                     let attributes = MemAttribute {
                         flags: vma.flags(),
                         memory_type: MemType::Normal(CachePolicy::WriteBack),
