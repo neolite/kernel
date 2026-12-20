@@ -1,8 +1,6 @@
 name: Build BlueOS Linux ABI
 
 on:
-  push:
-    branches: [linux-abi-exp]
   workflow_dispatch:
 
 permissions:
