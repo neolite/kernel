@@ -39,16 +39,16 @@ pub(crate) const CPU_AFFINITIES: [usize; blueos_kconfig::CONFIG_NUM_CORES as usi
 pub const GICD: usize = mmu::kernel_phys_to_virt(PhysicalAddress::new(0x8000000)).into_raw();
 pub const GICR: usize = mmu::kernel_phys_to_virt(PhysicalAddress::new(0x80a0000)).into_raw();
 
-// Physical memory range for buddy allocator (1024MB for multi-process Android 13 graphics stack).
+// Physical memory range for buddy allocator (2048MB for multi-process Android 13 graphics stack + bootanimation).
 pub const PHYS_DRAM_BASE: u64 = 0x4000_0000;
-pub const PHYS_DRAM_SIZE: u64 = 1024 * 1024 * 1024;
+pub const PHYS_DRAM_SIZE: u64 = 2048 * 1024 * 1024;
 
 // Offset from the 2MiB-aligned base, published in the arm64 Image header.
 pub const TEXT_OFFSET: u64 = blueos_kconfig::CONFIG_KERNEL_PHYS_BASE as u64 % (2 * 1024 * 1024);
 pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::RAM((
         PhysicalAddress::new(0x4000_0000),
-        PhysicalAddress::new(0x8000_0000),
+        PhysicalAddress::new(0xc000_0000),
     )),
     MemoryBank::MMIO((
         PhysicalAddress::new(0x0800_0000),
