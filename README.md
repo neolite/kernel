@@ -11,18 +11,19 @@
 Experimental fork of Vivo's Rust-based **BlueOS Kernel** extending `qemu_virt64_aarch64` (`linux_abi` mode) to boot real **Linux BusyBox** and **Android 13 (LineageOS 20 / Waydroid ARM64)** userspace binaries directly on BlueOS Kernel in QEMU.
 
 <div align="center">
-  <img src="./images/blueos-android13-qemu.png" width="760" alt="BlueOS Kernel + Android 13 ARM64 on QEMU VirtIO-GPU 1280x800" />
+  <img src="./images/android13-bootanimation-blueos.png" width="760" alt="Real Android 13 SurfaceFlinger + /system/bin/bootanimation rendered on BlueOS Rust Kernel (QEMU VirtIO-GPU 1280x800)" />
+  <p><em>Live QEMU <code>virtio-gpu</code> screendump (1280×800): unmodified Android 13 <code>/system/bin/bootanimation</code> (OpenGL ES 3.1 / ANGLE / SwiftShader Vulkan 1.2.0) composited by real <code>SurfaceFlinger</code> → <code>IComposer@2.1</code> → <code>hwcomposer.blueos.so</code> → <code>/dev/fb0</code> on Vivo's Rust BlueOS Kernel.</em></p>
 </div>
 
-## Porting Progress (Phases 1–4)
+## Porting Progress (Phases 1–4 + Stage 5)
 
 | Phase | Target | Status | Details |
 |-------|--------|--------|---------|
-| **Phase 1** | Linux BusyBox `/sbin/init` | **Done** | Boots `/sbin/init`, `fork()`/`clone()`, `execve()`, `wait4()`, ext4 rootfs, 8-core SMP (`-smp 8`), 512 MB RAM |
-| **Phase 2** | Android 13 Bionic + `toybox` | **Done** | Real AOSP `linker64` + `libc.so` + Scudo (`TCR_EL1.TBI0` hardware tagged pointers) + LLVM CFI (`mremap` + demand-zero `mmap`) → runs `/system/bin/toybox::main()` |
-| **Phase 3** | Android 13 `/dev/binder` + `servicemanager` | **Done** | Kernel `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`, `/dev/urandom`, `/dev/kmsg` + `eventfd2`/`epoll`/`timerfd` → **`servicemanager` opens `/dev/binder`, registers as Context Manager (`BINDER_SET_CONTEXT_MGR_EXT`), and runs live in its `Looper` event loop** |
-| **Phase 3b** | Android 13 ART (`dalvikvm64` + `app_process64`) | **Done** | **`dalvikvm64` loads `libart.so` (`JNI_CreateJavaVM`), prints `ART version 2.1.0 arm64`, and exits cleanly with status 0**; `app_process64` links 100+ Android 13 framework `.so`s |
-| **Phase 4** | Graphics (`virtio-gpu` `/dev/fb0`) + EL0 `android_bootanim` | **Done (Framebuffer)** | **`VirtIOGpu` 1280×800 RGBA framebuffer live at `/dev/fb0`**; native EL0 `android_bootanim` opens `/dev/binder` (v8) + `/dev/fb0` (`FBIOGET_VSCREENINFO`), renders Android Robot via `mmap` + `write()` and flushes directly to QEMU `virtio-gpu` |
+| **Phase 1** | Linux BusyBox `/sbin/init` | **Done** | Boots `/sbin/init`, `fork()`/`clone()`, `execve()`, `wait4()`, ext4 rootfs, 8-core SMP (`-smp 8`) |
+| **Phase 2** | Android 13 Bionic + `toybox` | **Done** | Real AOSP `linker64` + `libc.so` + Scudo (`TCR_EL1.TBI0` + `madvise(MADV_DONTNEED)`) + LLVM CFI (`mremap` + demand-zero `mmap`) → runs `/system/bin/toybox::main()` |
+| **Phase 3** | Android 13 `/dev/binder` + `servicemanager` | **Done** | Per-domain `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder` with `BinderNode`/`BinderRef` table, `BC_TRANSACTION_SG`, `BINDER_TYPE_PTR`, `BINDER_TYPE_FD`/`FDA`, nested synchronous callbacks, `eventfd2`/`timerfd`/`epoll`/`AF_UNIX` |
+| **Phase 3b** | Android 13 ART (`dalvikvm64` + `libart.so`) | **Done** | **`dalvikvm64` executes real `/data/hello.dex` Java bytecode on 6 SMP pthreads (`ART version 2.1.0 arm64`) and exits cleanly with status 0** |
+| **Phase 4 / Stage 5** | **Real Android 13 Graphics Stack (`SurfaceFlinger` + `bootanimation`)** | **Done** | **7 simultaneous unmodified Android 13 processes** (`servicemanager`, `hwservicemanager`, `configstore@1.1`, `allocator@2.0` zero-copy `memfd` `MAP_SHARED`, `composer@2.1` + `hwcomposer.blueos.so`, `surfaceflinger` with ANGLE/SwiftShader Vulkan 1.2.0, and `/system/bin/bootanimation`) presenting live frames to `/dev/fb0` (`virtio-gpu` 1280×800) |
 
 ## Verified QEMU Boot Output (Android 13 on BlueOS Kernel)
 
