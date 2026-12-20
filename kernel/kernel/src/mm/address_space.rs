@@ -92,6 +92,10 @@ impl Vma {
         self.flags
     }
 
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
     pub fn len(&self) -> usize {
         self.end - self.start
     }

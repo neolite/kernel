@@ -96,8 +96,36 @@ pub mod sys_prctl {
 pub mod sys_madvise {
     use super::*;
 
+    const MADV_DONTNEED: i32 = 4;
+
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, addr, usize, len, usize, advice, i32);
+        #[cfg(all(enable_process, paging))]
+        if advice == MADV_DONTNEED && addr != 0 && len > 0 && (addr & 0xfff) == 0 {
+            let aligned_len = (len.saturating_add(0xfff)) & !0xfff;
+            let end = addr.saturating_add(aligned_len);
+            if let Some(proc) = crate::process::current_process() {
+                let aspace = proc.address_space();
+                let mut cur = addr;
+                while cur < end {
+                    if let Some(vma) = aspace.find_containing(cur) {
+                        let chunk_end = end.min(vma.end());
+                        let chunk_len = chunk_end - cur;
+                        if aspace.is_anonymous_vma(cur) {
+                            aspace.zero_anonymous_range(cur, chunk_len);
+                        } else if !vma.is_shared()
+                            && vma.flags().contains(crate::mm::MemFlags::WRITE)
+                        {
+                            let _ = aspace.zero_image(cur, chunk_len);
+                        }
+                        cur = chunk_end;
+                    } else {
+                        cur = cur.saturating_add(4096);
+                    }
+                }
+            }
+        }
         0
     }
 }
