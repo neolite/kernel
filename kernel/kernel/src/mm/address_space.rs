@@ -656,7 +656,10 @@ impl AddressSpace {
                 }
                 state.vmas.insert(start, *vma);
                 if vma.anonymous {
-                    state.copy_anonymous_pages(&parent_state, *vma)?;
+                    if let Err(e) = state.copy_anonymous_pages(&parent_state, *vma) {
+                        log::warn!("fork duplicate_from: copy_anonymous_pages failed start={:#x} len={:#x} err={:?}", start, len, e);
+                        return Err(e);
+                    }
                     continue;
                 }
                 if vma.shared || (!vma.flags().is_empty() && !vma.flags().contains(MemFlags::WRITE)) {
@@ -670,7 +673,7 @@ impl AddressSpace {
                     let mut va = start;
                     while va < end {
                         if let Some(pa) = parent_mapper.translate(va) {
-                            if state
+                            if let Err(e) = state
                                 .mapper
                                 .map_range(
                                     VirtualAddress::new(va),
@@ -678,8 +681,8 @@ impl AddressSpace {
                                     PageEntry::PAGE_SIZE,
                                     attributes,
                                 )
-                                .is_err()
                             {
+                                log::warn!("fork duplicate_from: map_range(shared/ro) failed va={:#x} start={:#x} len={:#x} err={:?}", va, start, len, e);
                                 state.vmas.remove(&start);
                                 return Err(error::code::ENOMEM);
                             }
@@ -733,7 +736,14 @@ impl AddressSpace {
                         || {},
                     )
                 };
-                if mapped.is_err() {
+                if let Err(e) = mapped {
+                    log::warn!(
+                        "fork duplicate_from: duplicate_owned_range failed start={:#x} len={:#x} flags={:?} err={}",
+                        start,
+                        len,
+                        vma.flags(),
+                        e
+                    );
                     state.vmas.remove(&start);
                     return Err(error::code::ENOMEM);
                 }
