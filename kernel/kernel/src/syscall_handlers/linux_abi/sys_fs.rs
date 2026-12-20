@@ -669,7 +669,17 @@ pub mod sys_statx {
             // stx_nlink (offset 16)
             core::ptr::write_unaligned(statxbuf.add(16) as *mut u32, bk_stat.st_nlink as u32);
             // stx_uid (offset 20), stx_gid (offset 24)
-            let (stx_uid, stx_gid) = resolve_dirfd_path(dirfd, path_str)
+            let owner_path = if (flags & AT_EMPTY_PATH) != 0 && empty_path {
+                lookup_fd_path(dirfd)
+            } else if !pathname.is_null() {
+                CStr::from_ptr(pathname)
+                    .to_str()
+                    .ok()
+                    .and_then(|s| resolve_dirfd_path(dirfd, s))
+            } else {
+                None
+            };
+            let (stx_uid, stx_gid) = owner_path
                 .and_then(|p| lookup_path_owner(&p))
                 .unwrap_or((bk_stat.st_uid as u32, bk_stat.st_gid as u32));
             core::ptr::write_unaligned(statxbuf.add(20) as *mut u32, stx_uid);
