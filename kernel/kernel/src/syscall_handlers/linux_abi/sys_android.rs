@@ -19,6 +19,41 @@ struct LinuxTimespec {
 
 pub mod sys_futex {
     use super::*;
+    use alloc::{collections::BTreeMap, vec::Vec};
+    use crate::sync::SpinLock;
+    use crate::thread::{self, Thread, ThreadNode};
+
+    // Dedicated futex wait table completely isolated from kernel SYNC_ENTRIES / SW_TIMER_WORKER.
+    static FUTEX_TABLE: SpinLock<BTreeMap<(usize, usize), Vec<ThreadNode>>> =
+        SpinLock::new(BTreeMap::new());
+
+    fn futex_wake_key(key: (usize, usize), max_wake: usize) -> usize {
+        if max_wake == 0 {
+            return 0;
+        }
+        let to_wake: Vec<ThreadNode> = {
+            let mut tbl = FUTEX_TABLE.irqsave_lock();
+            let drained = if let Some(waiters) = tbl.get_mut(&key) {
+                let take = waiters.len().min(max_wake);
+                let out: Vec<ThreadNode> = waiters.drain(..take).collect();
+                let empty = waiters.is_empty();
+                if empty {
+                    tbl.remove(&key);
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            drained
+        };
+        let mut woken = 0usize;
+        for t in to_wake {
+            if scheduler::queue_ready_thread(thread::SUSPENDED, t).is_ok() {
+                woken += 1;
+            }
+        }
+        woken
+    }
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
@@ -51,45 +86,84 @@ pub mod sys_futex {
         } else {
             0
         };
+        let key = (key_tag, uaddr as usize);
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
                 let tick = if !timeout.is_null() {
                     let ts = unsafe { core::ptr::read(timeout) };
-                    let ms = (ts.tv_sec.max(0) as u64)
-                        .saturating_mul(1000)
-                        .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
-                    let ticks =
-                        (ms * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64) / 1000).max(1)
-                            as usize;
+                    let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64;
+                    let ms = if cmd == 9 {
+                        // FUTEX_WAIT_BITSET uses absolute timestamp.
+                        let now_ticks = time::Tick::now().0 as u64;
+                        let now_ms = now_ticks.saturating_mul(1000) / tps;
+                        let target_ms = if ts.tv_sec > 1_000_000_000 {
+                            // FUTEX_CLOCK_REALTIME: treat relative to boot epoch (1700000000s)
+                            let sec_since_boot = (ts.tv_sec - 1_700_000_000).max(0) as u64;
+                            sec_since_boot
+                                .saturating_mul(1000)
+                                .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                        } else {
+                            (ts.tv_sec.max(0) as u64)
+                                .saturating_mul(1000)
+                                .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                        };
+                        if target_ms <= now_ms {
+                            return (-110isize) as usize; // -ETIMEDOUT
+                        }
+                        target_ms - now_ms
+                    } else {
+                        (ts.tv_sec.max(0) as u64)
+                            .saturating_mul(1000)
+                            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                    };
+                    let ticks = (ms.saturating_mul(tps) / 1000).max(1) as usize;
                     time::Tick(ticks)
                 } else {
-                    time::Tick(blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize * 300)
+                    // Infinite wait: Tick::MAX avoids consuming hard-timer slots!
+                    time::Tick::MAX
                 };
-                match crate::sync::atomic_wait::atomic_wait_u32(unsafe { &*uaddr }, val, tick, key_tag) {
-                    Ok(()) => 0,
-                    Err(e) if e == crate::error::code::EAGAIN => LINUX_EAGAIN as usize,
-                    Err(e) if e == crate::error::code::ETIMEDOUT => (-110isize) as usize, // -ETIMEDOUT
-                    Err(_) => LINUX_EINVAL as usize,
+
+                let me = scheduler::current_thread();
+                let me_id = Thread::id(&me);
+                let mut tbl = FUTEX_TABLE.irqsave_lock();
+                let cur = unsafe { (*uaddr).load(Ordering::Acquire) };
+                if cur != val {
+                    drop(tbl);
+                    return LINUX_EAGAIN as usize;
+                }
+                tbl.entry(key).or_default().push(me);
+                let timed_out = scheduler::suspend_me_for(tick, Some(tbl));
+                {
+                    let mut tbl = FUTEX_TABLE.irqsave_lock();
+                    if let Some(waiters) = tbl.get_mut(&key) {
+                        waiters.retain(|t| Thread::id(t) != me_id);
+                        if waiters.is_empty() {
+                            tbl.remove(&key);
+                        }
+                    }
+                }
+                if timed_out {
+                    (-110isize) as usize // -ETIMEDOUT
+                } else {
+                    0
                 }
             }
             // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
-            1 | 10 => {
-                let n = crate::sync::atomic_wait::atomic_wake_addr(
-                    uaddr as usize,
-                    (val as usize).max(1),
-                    key_tag,
-                )
-                .unwrap_or(0);
-                n
-            }
+            1 | 10 => futex_wake_key(key, val as usize),
             // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4) — used by ART ConditionVariable::Broadcast!
             3 | 4 => {
-                let n1 = crate::sync::atomic_wait::atomic_wake_addr(uaddr as usize, usize::MAX, key_tag)
-                    .unwrap_or(0);
+                if cmd == 4 {
+                    let val3 = ctx.args[5] as u32;
+                    let cur = unsafe { (*uaddr).load(Ordering::Acquire) };
+                    if cur != val3 {
+                        return LINUX_EAGAIN as usize;
+                    }
+                }
+                let n1 = futex_wake_key(key, usize::MAX);
                 let uaddr2 = ctx.args[4];
                 if uaddr2 != 0 {
-                    let _ = crate::sync::atomic_wait::atomic_wake_addr(uaddr2, usize::MAX, key_tag);
+                    let _ = futex_wake_key((key_tag, uaddr2), usize::MAX);
                 }
                 n1
             }

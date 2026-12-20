@@ -22,9 +22,31 @@ extern crate blueos;
 #[global_allocator]
 static ALLOCATOR: blueos::allocator::KernelAllocator = blueos::allocator::KernelAllocator;
 
+struct RawPanicUart;
+
+impl core::fmt::Write for RawPanicUart {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let base = 0xffffff80_0900_0000usize as *mut u32;
+            let fr = base.add(0x18 / 4); // PL011 UARTFR
+            for &b in s.as_bytes() {
+                if b == b'\n' {
+                    while core::ptr::read_volatile(fr) & (1 << 5) != 0 {}
+                    core::ptr::write_volatile(base, b'\r' as u32);
+                }
+                while core::ptr::read_volatile(fr) & (1 << 5) != 0 {}
+                core::ptr::write_volatile(base, b as u32);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    blueos::kprintln!("KERNEL PANIC: {}", info);
+    use core::fmt::Write;
+    let _ = writeln!(RawPanicUart, "\nKERNEL PANIC: {}", info);
     loop {
         core::hint::spin_loop();
     }
