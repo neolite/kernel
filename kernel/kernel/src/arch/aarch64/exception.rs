@@ -209,7 +209,7 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                 if let Some(fault) = page_fault::decode(esr, || FAR_EL1.get()) {
                     #[cfg(all(paging, enable_process))]
                     if matches!(ec, InstrAbortLowerEL | DataAbortLowerEL) {
-                        crate::mm::page_fault::handle_user_page_fault(&fault, context.elr);
+                        crate::mm::page_fault::handle_user_page_fault(&fault, context.elr, context.lr, context.x0);
                         return context as *const _ as usize;
                     }
                     panic!("{fault}, ELR_EL1={:#x}, ESR_EL1={esr:#x}", context.elr);

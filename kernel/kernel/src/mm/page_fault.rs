@@ -69,19 +69,22 @@ pub(crate) enum UserFaultError {
 }
 
 #[cfg(all(paging, enable_process))]
-pub(crate) fn handle_user_page_fault(fault: &PageFaultInfo, pc: usize) {
+pub(crate) fn handle_user_page_fault(fault: &PageFaultInfo, pc: usize, lr: usize, x0: usize) {
     let process = crate::process::current_process().expect("EL0 page fault without a process");
     if let Err(reason) = process.address_space().resolve_page_fault(fault) {
+        let mut insn_bytes = [0u8; 4];
+        process.address_space().read_mapped_bytes(pc, &mut insn_bytes);
+        let insn = u32::from_le_bytes(insn_bytes);
         if let Some(vma) = process.address_space().find_containing(pc) {
             log::warn!(
-                "PID {}: {fault}, pc={pc:#x} (vma={:#x}..{:#x} off={:#x}), {reason:?}",
+                "PID {}: {fault}, pc={pc:#x} (vma={:#x}..{:#x} off={:#x}) lr={lr:#x} x0={x0:#x} insn={insn:#010x}, {reason:?}",
                 process.pid().0,
                 vma.start(),
                 vma.end(),
                 pc - vma.start()
             );
         } else {
-            log::warn!("PID {}: {fault}, pc={pc:#x}, {reason:?}", process.pid().0);
+            log::warn!("PID {}: {fault}, pc={pc:#x} lr={lr:#x} x0={x0:#x} insn={insn:#010x}, {reason:?}", process.pid().0);
         }
         // Retirement switches stacks without unwinding the faulting stack.
         drop(process);
