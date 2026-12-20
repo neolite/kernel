@@ -224,21 +224,17 @@ pub fn do_mmap(
             {
                 addr
             } else {
-                let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
-                    log::warn!("linux_abi: mmap ENOMEM(no-free-range) len={:#x}", aligned_len);
-                    return LINUX_ENOMEM;
-                };
-                if aspace
-                    .load_image_range(free_start, aligned_len, rw_flags)
-                    .is_err()
-                {
-                    log::warn!(
-                        "linux_abi: mmap ENOMEM(alloc-load) start={:#x} len={:#x}",
-                        free_start, aligned_len
-                    );
-                    return LINUX_ENOMEM;
+                match aspace.find_and_load_image_range(aligned_len, PAGE_SIZE, rw_flags) {
+                    Ok(free_start) => free_start,
+                    Err(e) => {
+                        log::warn!(
+                            "linux_abi: mmap ENOMEM(alloc-load) len={:#x} err={:?}",
+                            aligned_len,
+                            e
+                        );
+                        return LINUX_ENOMEM;
+                    }
                 }
-                free_start
             }
         };
 

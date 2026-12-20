@@ -277,6 +277,23 @@ impl AddressSpace {
             .load_image_range(start, len, flags)
     }
 
+    /// Atomically find a free virtual range and back it with zeroed frames.
+    /// Eliminates concurrent multi-thread `mmap()` races between `find_free_range` and `load_image_range`.
+    #[cfg(paging)]
+    pub fn find_and_load_image_range(
+        &self,
+        len: usize,
+        align: usize,
+        flags: MemFlags,
+    ) -> Result<usize, error::Error> {
+        let mut state = self.state.irqsave_lock();
+        let Some(start) = state.find_free_range(self.mmap_min, self.user_end(), len, align) else {
+            return Err(error::code::ENOMEM);
+        };
+        state.load_image_range(start, len, flags)?;
+        Ok(start)
+    }
+
     /// Map a list of externally-owned shared physical frames at `[start, start + frames.len()*PAGE_SIZE)`.
     /// Unmapping this VMA clears PTEs without freeing the shared physical frames.
     #[cfg(paging)]

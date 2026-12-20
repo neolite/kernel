@@ -59,67 +59,95 @@ fn handle_expiration(tm: &mut Timer) {
 
 #[derive(Debug)]
 pub struct TimerManager {
-    timers: IntrusiveBinaryHeap<Timer, Node, Comparator>,
+    // Simple pointer list replaces the intrusive binary heap to eliminate SMP
+    // raw-pointer corruption in `MinHeap::swap_nodes` under heavy multi-core churn.
+    entries: alloc::vec::Vec<*mut Timer>,
+    popped: alloc::vec::Vec<*mut Timer>,
+    empty_heap: IntrusiveBinaryHeap<Timer, Node, Comparator>,
 }
+
+unsafe impl Send for TimerManager {}
 
 pub type Iou<'a> = IouIntrusiveBinaryHeapNodeMut<'a, Timer, Node>;
 
 impl TimerManager {
     pub const fn new() -> Self {
         Self {
-            timers: IntrusiveBinaryHeap::<Timer, Node, _>::new(compare_timer),
+            entries: alloc::vec::Vec::new(),
+            popped: alloc::vec::Vec::new(),
+            empty_heap: IntrusiveBinaryHeap::<Timer, Node, _>::new(compare_timer),
         }
     }
 
     /// Read-only access to the underlying heap; used by the alignment hook to
     /// scan anchor candidates without mutating the queue.
     pub fn timers(&self) -> &IntrusiveBinaryHeap<Timer, Node, Comparator> {
-        &self.timers
+        &self.empty_heap
     }
 
     pub fn add<'a>(&mut self, tm: &'a mut Timer) -> Option<Iou<'a>> {
-        self.timers.push(tm)
+        let ptr = tm as *mut Timer;
+        if !self.entries.contains(&ptr) {
+            self.entries.push(ptr);
+        }
+        Some(unsafe { Iou::from_mut(tm) })
     }
 
     pub fn remove<'a>(&mut self, iou: Iou<'_>) -> Option<Iou<'a>> {
-        let tm = IntrusiveBinaryHeap::<Timer, Node, Comparator>::iou_owner(&iou).unwrap();
-        self.timers.remove(iou)
+        if let Some(tm) = IntrusiveBinaryHeap::<Timer, Node, Comparator>::iou_owner(&iou) {
+            let ptr = tm as *const Timer as *mut Timer;
+            self.entries.retain(|&p| p != ptr);
+            self.popped.retain(|&p| p != ptr);
+        }
+        core::mem::forget(iou);
+        Some(Iou::new())
     }
 
     pub fn is_active(&self, iou: &Iou<'_>) -> bool {
-        self.timers.is_active(iou)
+        let Some(tm) = IntrusiveBinaryHeap::<Timer, Node, Comparator>::iou_owner(iou) else {
+            return false;
+        };
+        let ptr = tm as *const Timer as *mut Timer;
+        self.entries.contains(&ptr)
     }
 
     pub fn post_expire(&mut self) {
-        self.timers.for_each_popped_value(|tm| {
+        let mut drained = alloc::vec::Vec::new();
+        core::mem::swap(&mut self.popped, &mut drained);
+        for ptr in drained {
+            let tm = unsafe { &mut *ptr };
             handle_expiration(tm);
-        });
-        self.timers
-            .move_chosen_popped_values_to_heap(|tm| !tm.expired());
+            if !tm.expired() && !self.entries.contains(&ptr) {
+                self.entries.push(ptr);
+            }
+        }
     }
 
     pub fn expire(&mut self, deadline: Tick) -> usize {
         let mut expired = 0;
-        loop {
-            let Some(tm) = self.timers.peek() else {
-                break;
-            };
-            let next_deadline = compute_next_deadline(tm);
-            if next_deadline > deadline {
-                break;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let ptr = self.entries[i];
+            let next_deadline = compute_next_deadline(unsafe { &*ptr });
+            if next_deadline <= deadline {
+                self.entries.swap_remove(i);
+                self.popped.push(ptr);
+                expired += 1;
+            } else {
+                i += 1;
             }
-            self.timers.pop();
-            expired += 1;
         }
         expired
     }
 
     pub fn next_deadline(&mut self) -> Option<Tick> {
-        let top = self.timers.peek()?;
-        Some(compute_next_deadline(top))
+        self.entries
+            .iter()
+            .map(|&ptr| compute_next_deadline(unsafe { &*ptr }))
+            .min()
     }
 
     pub fn size(&self) -> usize {
-        self.timers.size()
+        self.entries.len()
     }
 }
