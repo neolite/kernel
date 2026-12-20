@@ -780,3 +780,23 @@ pub mod sys_renameat2 {
         0
     }
 }
+
+pub mod sys_fsync {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32);
+        if fd < 0 {
+            return LINUX_EBADF as usize;
+        }
+        #[cfg(all(enable_process, enable_vfs))]
+        if let Some(proc) = crate::process::current_process() {
+            let file = proc.fd_manager().irqsave_lock().get_file_ops(fd);
+            if let Some(file) = file {
+                let _ = file.flush();
+            }
+        }
+        0
+    }
+}
