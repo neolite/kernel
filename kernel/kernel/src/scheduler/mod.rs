@@ -119,15 +119,8 @@ fn set_per_cpu_timer(id: usize, deadline: Tick) {
     debug_assert_ne!(deadline, Tick::MAX);
     debug_assert!(!arch::local_irq_enabled());
     unsafe {
-        let iou = TimerIou::from_mut(PER_CPU_TIMER[id].assume_init_mut());
-        timer::remove_hard_timer(iou);
         let tm_mut = PER_CPU_TIMER[id].assume_init_mut();
-        tm_mut.reset();
-        let TimerMode::Deadline(d) = &mut tm_mut.mode else {
-            panic!("PER_CPU_TIMER is in a wrong mode")
-        };
-        *d = deadline;
-        let _ = timer::add_hard_timer(tm_mut).unwrap();
+        timer::reschedule_hard_timer(tm_mut, deadline);
     }
 }
 
