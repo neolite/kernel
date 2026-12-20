@@ -57,12 +57,16 @@ fn handle_expiration(tm: &mut Timer) {
     }
 }
 
+const MAX_TIMERS: usize = 256;
+
 #[derive(Debug)]
 pub struct TimerManager {
-    // Simple pointer list replaces the intrusive binary heap to eliminate SMP
-    // raw-pointer corruption in `MinHeap::swap_nodes` under heavy multi-core churn.
-    entries: alloc::vec::Vec<*mut Timer>,
-    popped: alloc::vec::Vec<*mut Timer>,
+    // Fixed-size, heap-free pointer table: 100% IRQ-safe (never touches global
+    // allocator inside timer interrupts) and eliminates intrusive heap pointer bugs.
+    entries: [*mut Timer; MAX_TIMERS],
+    len: usize,
+    popped: [*mut Timer; MAX_TIMERS],
+    popped_len: usize,
     empty_heap: IntrusiveBinaryHeap<Timer, Node, Comparator>,
 }
 
@@ -73,8 +77,10 @@ pub type Iou<'a> = IouIntrusiveBinaryHeapNodeMut<'a, Timer, Node>;
 impl TimerManager {
     pub const fn new() -> Self {
         Self {
-            entries: alloc::vec::Vec::new(),
-            popped: alloc::vec::Vec::new(),
+            entries: [core::ptr::null_mut(); MAX_TIMERS],
+            len: 0,
+            popped: [core::ptr::null_mut(); MAX_TIMERS],
+            popped_len: 0,
             empty_heap: IntrusiveBinaryHeap::<Timer, Node, _>::new(compare_timer),
         }
     }
@@ -85,10 +91,26 @@ impl TimerManager {
         &self.empty_heap
     }
 
+    #[inline]
+    fn contains(&self, ptr: *mut Timer) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            if self.entries[i] == ptr {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub fn add<'a>(&mut self, tm: &'a mut Timer) -> Option<Iou<'a>> {
         let ptr = tm as *mut Timer;
-        if !self.entries.contains(&ptr) {
-            self.entries.push(ptr);
+        if !self.contains(ptr) {
+            if self.len >= MAX_TIMERS {
+                return None;
+            }
+            self.entries[self.len] = ptr;
+            self.len += 1;
         }
         Some(unsafe { Iou::from_mut(tm) })
     }
@@ -96,8 +118,26 @@ impl TimerManager {
     pub fn remove<'a>(&mut self, iou: Iou<'_>) -> Option<Iou<'a>> {
         if let Some(tm) = IntrusiveBinaryHeap::<Timer, Node, Comparator>::iou_owner(&iou) {
             let ptr = tm as *const Timer as *mut Timer;
-            self.entries.retain(|&p| p != ptr);
-            self.popped.retain(|&p| p != ptr);
+            let mut i = 0;
+            while i < self.len {
+                if self.entries[i] == ptr {
+                    self.len -= 1;
+                    self.entries[i] = self.entries[self.len];
+                    self.entries[self.len] = core::ptr::null_mut();
+                } else {
+                    i += 1;
+                }
+            }
+            let mut j = 0;
+            while j < self.popped_len {
+                if self.popped[j] == ptr {
+                    self.popped_len -= 1;
+                    self.popped[j] = self.popped[self.popped_len];
+                    self.popped[self.popped_len] = core::ptr::null_mut();
+                } else {
+                    j += 1;
+                }
+            }
         }
         core::mem::forget(iou);
         Some(Iou::new())
@@ -108,30 +148,46 @@ impl TimerManager {
             return false;
         };
         let ptr = tm as *const Timer as *mut Timer;
-        self.entries.contains(&ptr)
+        self.contains(ptr)
     }
 
     pub fn post_expire(&mut self) {
-        let mut drained = alloc::vec::Vec::new();
-        core::mem::swap(&mut self.popped, &mut drained);
-        for ptr in drained {
+        let count = self.popped_len;
+        let mut local = [core::ptr::null_mut(); MAX_TIMERS];
+        let mut i = 0;
+        while i < count {
+            local[i] = self.popped[i];
+            self.popped[i] = core::ptr::null_mut();
+            i += 1;
+        }
+        self.popped_len = 0;
+        let mut k = 0;
+        while k < count {
+            let ptr = local[k];
             let tm = unsafe { &mut *ptr };
             handle_expiration(tm);
-            if !tm.expired() && !self.entries.contains(&ptr) {
-                self.entries.push(ptr);
+            if !tm.expired() && !self.contains(ptr) && self.len < MAX_TIMERS {
+                self.entries[self.len] = ptr;
+                self.len += 1;
             }
+            k += 1;
         }
     }
 
     pub fn expire(&mut self, deadline: Tick) -> usize {
         let mut expired = 0;
         let mut i = 0;
-        while i < self.entries.len() {
+        while i < self.len {
             let ptr = self.entries[i];
             let next_deadline = compute_next_deadline(unsafe { &*ptr });
             if next_deadline <= deadline {
-                self.entries.swap_remove(i);
-                self.popped.push(ptr);
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                self.entries[self.len] = core::ptr::null_mut();
+                if self.popped_len < MAX_TIMERS {
+                    self.popped[self.popped_len] = ptr;
+                    self.popped_len += 1;
+                }
                 expired += 1;
             } else {
                 i += 1;
@@ -141,13 +197,20 @@ impl TimerManager {
     }
 
     pub fn next_deadline(&mut self) -> Option<Tick> {
-        self.entries
-            .iter()
-            .map(|&ptr| compute_next_deadline(unsafe { &*ptr }))
-            .min()
+        let mut best: Option<Tick> = None;
+        let mut i = 0;
+        while i < self.len {
+            let d = compute_next_deadline(unsafe { &*self.entries[i] });
+            best = Some(match best {
+                Some(b) if b < d => b,
+                _ => d,
+            });
+            i += 1;
+        }
+        best
     }
 
     pub fn size(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 }
