@@ -707,6 +707,8 @@ pub(crate) fn fork_with_stack(
             Err(_) => return -(libc::ENOMEM as c_long),
         };
         let child_pid = child.pid().0 as c_long;
+        #[cfg(syscall_mode = "linux_abi")]
+        linux_abi::sys_basic::clone_sigactions(parent.pid().0 as u32, child.pid().0 as u32);
         let linux_child_pid = if child_pid > 1 {
             (child_pid - 1) as i32
         } else {
@@ -1455,6 +1457,7 @@ syscall_table! {
     (Nanosleep, sys_nanosleep),
     (RtSigprocmask, sys_rt_sigprocmask),
     (RtSigaction, sys_rt_sigaction),
+    (RtSigreturn, sys_rt_sigreturn),
     (RtSigtimedwait, sys_rt_sigtimedwait),
     (RtTgsigqueueinfo, sys_rt_tgsigqueueinfo),
     (EpollCreate1, sys_epoll_create1),

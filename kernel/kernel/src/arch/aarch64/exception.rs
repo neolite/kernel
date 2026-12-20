@@ -207,6 +207,25 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                 if let Some(fault) = page_fault::decode(esr, || FAR_EL1.get()) {
                     #[cfg(all(paging, enable_process))]
                     if matches!(ec, InstrAbortLowerEL | DataAbortLowerEL) {
+                        if let Some(proc) = crate::process::current_process() {
+                            if proc.address_space().resolve_page_fault(&fault).is_ok() {
+                                return context as *const _ as usize;
+                            }
+                            drop(proc);
+                        }
+                        #[cfg(syscall_mode = "linux_abi")]
+                        {
+                            let faddr = fault.fault_address.map_or(0, |a| a.into_raw());
+                            let is_perm = matches!(
+                                fault.kind,
+                                Some(crate::mm::page_fault::PageFaultKind::Permission)
+                            );
+                            if crate::syscall_handlers::linux_abi::sys_basic::try_deliver_sigsegv(
+                                context, faddr, is_perm,
+                            ) {
+                                return context as *const _ as usize;
+                            }
+                        }
                         crate::mm::page_fault::handle_user_page_fault(&fault, context.elr, context.lr, context.x0);
                         return context as *const _ as usize;
                     }

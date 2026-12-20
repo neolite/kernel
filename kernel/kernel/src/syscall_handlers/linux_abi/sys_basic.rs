@@ -292,6 +292,132 @@ pub mod sys_rt_sigprocmask {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KernelSigaction {
+    pub sa_handler: u64,
+    pub sa_flags: u64,
+    pub sa_restorer: u64,
+    pub sa_mask: u64,
+}
+
+static SIGACTIONS: crate::sync::SpinLock<alloc::collections::BTreeMap<(u32, i32), KernelSigaction>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+static SIG_TRAMPOLINES: crate::sync::SpinLock<alloc::collections::BTreeMap<u32, usize>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+fn current_sig_pid() -> u32 {
+    #[cfg(enable_process)]
+    {
+        crate::process::current_process()
+            .map(|p| p.pid().0 as u32)
+            .unwrap_or(1)
+    }
+    #[cfg(not(enable_process))]
+    {
+        1
+    }
+}
+
+pub fn clone_sigactions(parent_pid: u32, child_pid: u32) {
+    let mut map = SIGACTIONS.irqsave_lock();
+    let entries: alloc::vec::Vec<(i32, KernelSigaction)> = map
+        .iter()
+        .filter_map(|(&(p, s), &a)| if p == parent_pid { Some((s, a)) } else { None })
+        .collect();
+    for (s, a) in entries {
+        map.insert((child_pid, s), a);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", paging, enable_process))]
+pub fn try_deliver_sigsegv(
+    context: &mut crate::arch::Context,
+    fault_addr: usize,
+    is_perm: bool,
+) -> bool {
+    let Some(proc) = crate::process::current_process() else {
+        return false;
+    };
+    let pid = proc.pid().0 as u32;
+    let act = match SIGACTIONS.irqsave_lock().get(&(pid, 11)).copied() {
+        Some(a) => a,
+        None => return false,
+    };
+    let handler = act.sa_handler as usize;
+    if handler <= 1 || context.elr == handler {
+        return false;
+    }
+
+    // Ensure a valid rt_sigreturn trampoline (`mov x8, #139; svc #0`).
+    let trampoline = if act.sa_restorer != 0 {
+        act.sa_restorer as usize
+    } else {
+        let existing = SIG_TRAMPOLINES.irqsave_lock().get(&pid).copied();
+        if let Some(addr) = existing {
+            addr
+        } else {
+            let flags = crate::mm::MemFlags::READ
+                | crate::mm::MemFlags::WRITE
+                | crate::mm::MemFlags::EXEC
+                | crate::mm::MemFlags::USER;
+            let Ok(addr) = proc.address_space().find_and_load_image_range(4096, 4096, flags) else {
+                return false;
+            };
+            let insns: [u32; 2] = [0xd280_1168, 0xd400_0001]; // mov x8, #139; svc #0
+            let bytes = unsafe { core::slice::from_raw_parts(insns.as_ptr() as *const u8, 8) };
+            let _ = proc.address_space().write_image(addr, bytes);
+            unsafe {
+                core::arch::asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
+            }
+            SIG_TRAMPOLINES.irqsave_lock().insert(pid, addr);
+            addr
+        }
+    };
+
+    // Place siginfo_t (128B) + ucontext_t (4560B) on user stack below sp_el0.
+    let sp_frame = (context.sp_el0.saturating_sub(4800)) & !15usize;
+    if sp_frame < 0x10000 || proc.address_space().find_containing(sp_frame).is_none() {
+        return false;
+    }
+
+    unsafe {
+        let base = sp_frame as *mut u8;
+        core::ptr::write_bytes(base, 0, 4688);
+        // siginfo_t at +0
+        core::ptr::write(base.add(0) as *mut i32, 11); // SIGSEGV
+        core::ptr::write(base.add(8) as *mut i32, if is_perm { 2 } else { 1 }); // SEGV_ACCERR / SEGV_MAPERR
+        core::ptr::write(base.add(16) as *mut u64, fault_addr as u64);
+
+        // ucontext_t at +128, uc_mcontext (struct sigcontext) at ucontext + 176
+        let mc = base.add(128 + 176);
+        core::ptr::write(mc.add(0) as *mut u64, fault_addr as u64);
+        let regs = mc.add(8) as *mut u64;
+        let saved: [usize; 31] = [
+            context.x0, context.x1, context.x2, context.x3, context.x4, context.x5, context.x6,
+            context.x7, context.x8, context.x9, context.x10, context.x11, context.x12, context.x13,
+            context.x14, context.x15, context.x16, context.x17, context.x18, context.x19,
+            context.x20, context.x21, context.x22, context.x23, context.x24, context.x25,
+            context.x26, context.x27, context.x28, context.fp, context.lr,
+        ];
+        for (i, &v) in saved.iter().enumerate() {
+            core::ptr::write(regs.add(i), v as u64);
+        }
+        core::ptr::write(mc.add(256) as *mut u64, context.sp_el0 as u64);
+        core::ptr::write(mc.add(264) as *mut u64, context.elr as u64);
+        core::ptr::write(mc.add(272) as *mut u64, context.spsr as u64);
+    }
+
+    context.x0 = 11;
+    context.x1 = sp_frame;
+    context.x2 = sp_frame + 128;
+    context.sp_el0 = sp_frame;
+    context.elr = handler;
+    context.lr = trampoline;
+    true
+}
+
 pub mod sys_rt_sigaction {
     use super::*;
 
@@ -300,18 +426,75 @@ pub mod sys_rt_sigaction {
         map_args!(
             ctx.args,
             0,
-            _signum,
+            signum,
             i32,
-            _act,
-            *const u8,
+            act,
+            *const KernelSigaction,
             oldact,
-            *mut u8
+            *mut KernelSigaction
         );
+        let pid = current_sig_pid();
+        let mut map = SIGACTIONS.irqsave_lock();
         if !oldact.is_null() {
-            unsafe {
-                core::ptr::write_bytes(oldact, 0, 32);
-            }
+            let prev = map.get(&(pid, signum)).copied().unwrap_or_default();
+            unsafe { core::ptr::write(oldact, prev) };
         }
+        if !act.is_null() {
+            let next = unsafe { core::ptr::read(act) };
+            map.insert((pid, signum), next);
+        }
+        0
+    }
+}
+
+pub mod sys_rt_sigreturn {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        #[cfg(all(target_arch = "aarch64", user_mode))]
+        unsafe {
+            let frame = &mut *crate::arch::Context::current_el0_svc_frame();
+            let mc = (frame.sp_el0 + 128 + 176) as *const u8;
+            let regs = mc.add(8) as *const u64;
+            frame.x0 = core::ptr::read(regs.add(0)) as usize;
+            frame.x1 = core::ptr::read(regs.add(1)) as usize;
+            frame.x2 = core::ptr::read(regs.add(2)) as usize;
+            frame.x3 = core::ptr::read(regs.add(3)) as usize;
+            frame.x4 = core::ptr::read(regs.add(4)) as usize;
+            frame.x5 = core::ptr::read(regs.add(5)) as usize;
+            frame.x6 = core::ptr::read(regs.add(6)) as usize;
+            frame.x7 = core::ptr::read(regs.add(7)) as usize;
+            frame.x8 = core::ptr::read(regs.add(8)) as usize;
+            frame.x9 = core::ptr::read(regs.add(9)) as usize;
+            frame.x10 = core::ptr::read(regs.add(10)) as usize;
+            frame.x11 = core::ptr::read(regs.add(11)) as usize;
+            frame.x12 = core::ptr::read(regs.add(12)) as usize;
+            frame.x13 = core::ptr::read(regs.add(13)) as usize;
+            frame.x14 = core::ptr::read(regs.add(14)) as usize;
+            frame.x15 = core::ptr::read(regs.add(15)) as usize;
+            frame.x16 = core::ptr::read(regs.add(16)) as usize;
+            frame.x17 = core::ptr::read(regs.add(17)) as usize;
+            frame.x18 = core::ptr::read(regs.add(18)) as usize;
+            frame.x19 = core::ptr::read(regs.add(19)) as usize;
+            frame.x20 = core::ptr::read(regs.add(20)) as usize;
+            frame.x21 = core::ptr::read(regs.add(21)) as usize;
+            frame.x22 = core::ptr::read(regs.add(22)) as usize;
+            frame.x23 = core::ptr::read(regs.add(23)) as usize;
+            frame.x24 = core::ptr::read(regs.add(24)) as usize;
+            frame.x25 = core::ptr::read(regs.add(25)) as usize;
+            frame.x26 = core::ptr::read(regs.add(26)) as usize;
+            frame.x27 = core::ptr::read(regs.add(27)) as usize;
+            frame.x28 = core::ptr::read(regs.add(28)) as usize;
+            frame.fp = core::ptr::read(regs.add(29)) as usize;
+            frame.lr = core::ptr::read(regs.add(30)) as usize;
+            frame.sp_el0 = core::ptr::read(mc.add(256) as *const u64) as usize;
+            frame.elr = core::ptr::read(mc.add(264) as *const u64) as usize;
+            let pstate = core::ptr::read(mc.add(272) as *const u64) as usize;
+            frame.spsr = pstate & 0xf000_0000;
+            return frame.x0;
+        }
+        #[cfg(not(all(target_arch = "aarch64", user_mode)))]
         0
     }
 }

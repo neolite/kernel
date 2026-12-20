@@ -35,7 +35,7 @@ pub(super) use sys_android::{
 pub(super) use sys_basic::{
     sys_clock_nanosleep, sys_clone, sys_close_linux, sys_exit, sys_getpgid, sys_getpid,
     sys_getppid, sys_getrandom, sys_gettid, sys_getuid, sys_nanosleep, sys_prlimit64,
-    sys_read_linux, sys_reboot, sys_rseq, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_read_linux, sys_reboot, sys_rseq, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn,
     sys_rt_sigtimedwait, sys_set_robust_list, sys_set_tid_address, sys_setpgid, sys_setsid,
     sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
 };
