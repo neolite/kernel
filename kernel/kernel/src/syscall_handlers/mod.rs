@@ -1532,6 +1532,7 @@ syscall_table! {
     (Capset, sys_noop_zero),
     (Uname, sys_uname),
     (Getrandom, sys_getrandom),
+    (ProcessVmReadv, sys_process_vm_readv),
     (Prlimit64, sys_prlimit64),
     (ClockGettime, sys_clock_gettime),
     (Gettimeofday, sys_gettimeofday),

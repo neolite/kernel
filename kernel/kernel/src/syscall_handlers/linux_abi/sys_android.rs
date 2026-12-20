@@ -204,6 +204,101 @@ pub mod sys_prctl {
     }
 }
 
+pub mod sys_process_vm_readv {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoVec {
+        iov_base: usize,
+        iov_len: usize,
+    }
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            _pid,
+            i32,
+            local_iov,
+            *const IoVec,
+            liovcnt,
+            usize,
+            remote_iov,
+            *const IoVec,
+            riovcnt,
+            usize
+        );
+        if local_iov.is_null() || remote_iov.is_null() || liovcnt == 0 || riovcnt == 0 {
+            return LINUX_EINVAL as usize;
+        }
+        #[cfg(all(enable_process, paging))]
+        {
+            let Some(proc) = crate::process::current_process() else {
+                return LINUX_EFAULT as usize;
+            };
+            let aspace = proc.address_space();
+            let is_range_mapped = |raw_addr: usize, len: usize| -> bool {
+                if len == 0 {
+                    return true;
+                }
+                let addr = raw_addr & 0x00ff_ffff_ffff_ffff;
+                if addr < 0x1000 {
+                    return false;
+                }
+                let Some(end) = addr.checked_add(len) else {
+                    return false;
+                };
+                let mut cur = addr;
+                while cur < end {
+                    if let Some(vma) = aspace.find_containing(cur) {
+                        cur = vma.end();
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            let mut total = 0usize;
+            let mut li = 0usize;
+            let mut loff = 0usize;
+            let mut ri = 0usize;
+            let mut roff = 0usize;
+            while li < liovcnt && ri < riovcnt {
+                let lv = unsafe { core::ptr::read(local_iov.add(li)) };
+                let rv = unsafe { core::ptr::read(remote_iov.add(ri)) };
+                if loff >= lv.iov_len {
+                    li += 1;
+                    loff = 0;
+                    continue;
+                }
+                if roff >= rv.iov_len {
+                    ri += 1;
+                    roff = 0;
+                    continue;
+                }
+                let n = (lv.iov_len - loff).min(rv.iov_len - roff);
+                let src = rv.iov_base.wrapping_add(roff);
+                let dst = lv.iov_base.wrapping_add(loff);
+                if !is_range_mapped(src, n) || !is_range_mapped(dst, n) {
+                    return if total > 0 { total } else { LINUX_EFAULT as usize };
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n);
+                }
+                total += n;
+                loff += n;
+                roff += n;
+            }
+            return total;
+        }
+        #[cfg(not(all(enable_process, paging)))]
+        LINUX_ENOSYS as usize
+    }
+}
+
 pub mod sys_msync {
     use super::*;
 
