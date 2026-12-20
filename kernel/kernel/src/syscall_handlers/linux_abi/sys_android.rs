@@ -86,10 +86,25 @@ pub mod sys_futex {
 pub mod sys_prctl {
     use super::*;
 
+    const PR_CAPBSET_READ: i32 = 23;
+    const PR_CAPBSET_DROP: i32 = 24;
+    const CAP_LAST_CAP: usize = 40;
+
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
-        // Bionic calls PR_SET_VMA, PR_SET_NAME, PR_GET_DUMPABLE, etc.
-        0
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, option, i32, arg2, usize);
+        match option {
+            // AOSP Zygote::DropCapabilitiesBoundingSet loops i = 0.. until
+            // prctl(PR_CAPBSET_READ, i) returns < 0 (-EINVAL).
+            PR_CAPBSET_READ | PR_CAPBSET_DROP => {
+                if arg2 > CAP_LAST_CAP {
+                    return LINUX_EINVAL as usize;
+                }
+                0
+            }
+            // Bionic/ART calls PR_SET_VMA, PR_SET_NAME, PR_GET_DUMPABLE, etc.
+            _ => 0,
+        }
     }
 }
 

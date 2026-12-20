@@ -301,22 +301,6 @@ macro_rules! syscall_table {
             match ctx.nr {
                 $(val if val == LinuxSysno::$nr as usize => {
                     let ret = $crate::syscalls::$mod::handle_context(ctx) as usize;
-                    #[cfg(enable_process)]
-                    if crate::process::current_process().is_some_and(|p| p.pid().0 == 4) {
-                        static P4_CNT: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        let n = P4_CNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        if n < 50 {
-                            log::info!(
-                                "sysserver[{}]: {}({}) a0={:#x} -> {}",
-                                n,
-                                stringify!($nr),
-                                val,
-                                ctx.args[0],
-                                ret as isize
-                            );
-                        }
-                    }
                     if (ret as isize) < 0 && val != 293 {
                         log::info!(
                             "linux_abi: {}({}) -> err={}",
