@@ -33,11 +33,12 @@ pub(super) use sys_android::{
     sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime, sys_unlinkat,
 };
 pub(super) use sys_basic::{
-    sys_clock_nanosleep, sys_clone, sys_close_linux, sys_exit, sys_getpgid, sys_getpid,
-    sys_getppid, sys_getrandom, sys_gettid, sys_getuid, sys_nanosleep, sys_prlimit64,
-    sys_read_linux, sys_reboot, sys_rseq, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn,
-    sys_rt_sigtimedwait, sys_set_robust_list, sys_set_tid_address, sys_setpgid, sys_setsid,
-    sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
+    sys_clock_nanosleep, sys_clone, sys_close_linux, sys_exit, sys_getegid, sys_geteuid,
+    sys_getgid, sys_getpgid, sys_getpid, sys_getppid, sys_getrandom, sys_gettid, sys_getuid,
+    sys_nanosleep, sys_prlimit64, sys_read_linux, sys_reboot, sys_rseq, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigtimedwait, sys_set_robust_list,
+    sys_set_tid_address, sys_setgid, sys_setpgid, sys_setregid, sys_setresgid, sys_setresuid,
+    sys_setreuid, sys_setsid, sys_setuid, sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
 };
 pub(super) use sys_fs::{
     sys_faccessat, sys_fstat, sys_getdents64, sys_newfstatat, sys_openat, sys_pread64,

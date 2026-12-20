@@ -756,11 +756,184 @@ pub mod sys_getppid {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProcCreds {
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+}
+
+static PROC_CREDS: crate::sync::SpinLock<alloc::collections::BTreeMap<u32, ProcCreds>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+pub fn creds_of_pid(pid: u32) -> ProcCreds {
+    PROC_CREDS
+        .irqsave_lock()
+        .get(&pid)
+        .copied()
+        .unwrap_or_default()
+}
+
+pub fn euid_of_pid(pid: u32) -> u32 {
+    creds_of_pid(pid).euid
+}
+
+pub fn clone_creds(parent_pid: u32, child_pid: u32) {
+    let mut map = PROC_CREDS.irqsave_lock();
+    if let Some(&c) = map.get(&parent_pid) {
+        map.insert(child_pid, c);
+    }
+}
+
 pub mod sys_getuid {
     use super::*;
 
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
+        creds_of_pid(current_sig_pid()).uid as usize
+    }
+}
+
+pub mod sys_geteuid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        creds_of_pid(current_sig_pid()).euid as usize
+    }
+}
+
+pub mod sys_getgid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        creds_of_pid(current_sig_pid()).gid as usize
+    }
+}
+
+pub mod sys_getegid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        creds_of_pid(current_sig_pid()).egid as usize
+    }
+}
+
+pub mod sys_setuid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, uid, u32);
+        let pid = current_sig_pid();
+        let mut map = PROC_CREDS.irqsave_lock();
+        let entry = map.entry(pid).or_default();
+        entry.uid = uid;
+        entry.euid = uid;
+        entry.suid = uid;
+        0
+    }
+}
+
+pub mod sys_setgid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, gid, u32);
+        let pid = current_sig_pid();
+        let mut map = PROC_CREDS.irqsave_lock();
+        let entry = map.entry(pid).or_default();
+        entry.gid = gid;
+        entry.egid = gid;
+        entry.sgid = gid;
+        0
+    }
+}
+
+pub mod sys_setreuid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, ruid, u32, euid, u32);
+        let pid = current_sig_pid();
+        let mut map = PROC_CREDS.irqsave_lock();
+        let entry = map.entry(pid).or_default();
+        if ruid != u32::MAX {
+            entry.uid = ruid;
+        }
+        if euid != u32::MAX {
+            entry.euid = euid;
+        }
+        0
+    }
+}
+
+pub mod sys_setregid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, rgid, u32, egid, u32);
+        let pid = current_sig_pid();
+        let mut map = PROC_CREDS.irqsave_lock();
+        let entry = map.entry(pid).or_default();
+        if rgid != u32::MAX {
+            entry.gid = rgid;
+        }
+        if egid != u32::MAX {
+            entry.egid = egid;
+        }
+        0
+    }
+}
+
+pub mod sys_setresuid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, ruid, u32, euid, u32, suid, u32);
+        let pid = current_sig_pid();
+        let mut map = PROC_CREDS.irqsave_lock();
+        let entry = map.entry(pid).or_default();
+        if ruid != u32::MAX {
+            entry.uid = ruid;
+        }
+        if euid != u32::MAX {
+            entry.euid = euid;
+        }
+        if suid != u32::MAX {
+            entry.suid = suid;
+        }
+        0
+    }
+}
+
+pub mod sys_setresgid {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, rgid, u32, egid, u32, sgid, u32);
+        let pid = current_sig_pid();
+        let mut map = PROC_CREDS.irqsave_lock();
+        let entry = map.entry(pid).or_default();
+        if rgid != u32::MAX {
+            entry.gid = rgid;
+        }
+        if egid != u32::MAX {
+            entry.egid = egid;
+        }
+        if sgid != u32::MAX {
+            entry.sgid = sgid;
+        }
         0
     }
 }

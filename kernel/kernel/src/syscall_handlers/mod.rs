@@ -708,7 +708,10 @@ pub(crate) fn fork_with_stack(
         };
         let child_pid = child.pid().0 as c_long;
         #[cfg(syscall_mode = "linux_abi")]
-        linux_abi::sys_basic::clone_sigactions(parent.pid().0 as u32, child.pid().0 as u32);
+        {
+            linux_abi::sys_basic::clone_sigactions(parent.pid().0 as u32, child.pid().0 as u32);
+            linux_abi::sys_basic::clone_creds(parent.pid().0 as u32, child.pid().0 as u32);
+        }
         let linux_child_pid = if child_pid > 1 {
             (child_pid - 1) as i32
         } else {
@@ -1516,15 +1519,15 @@ syscall_table! {
     (Getppid, sys_getppid),
     (Gettid, sys_gettid),
     (Getuid, sys_getuid),
-    (Geteuid, sys_getuid),
-    (Getgid, sys_getuid),
-    (Getegid, sys_getuid),
-    (Setuid, sys_noop_zero),
-    (Setgid, sys_noop_zero),
-    (Setreuid, sys_noop_zero),
-    (Setregid, sys_noop_zero),
-    (Setresuid, sys_noop_zero),
-    (Setresgid, sys_noop_zero),
+    (Geteuid, sys_geteuid),
+    (Getgid, sys_getgid),
+    (Getegid, sys_getegid),
+    (Setuid, sys_setuid),
+    (Setgid, sys_setgid),
+    (Setreuid, sys_setreuid),
+    (Setregid, sys_setregid),
+    (Setresuid, sys_setresuid),
+    (Setresgid, sys_setresgid),
     (Getgroups, sys_noop_zero),
     (Setgroups, sys_noop_zero),
     (Unshare, sys_noop_zero),

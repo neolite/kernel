@@ -1029,13 +1029,19 @@ impl Device for BinderDevice {
                                 msg.pending_fds,
                             );
                             let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
+                            #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
+                            let sender_euid = crate::syscall_handlers::linux_abi::sys_basic::euid_of_pid(
+                                msg.sender_pid as u32,
+                            );
+                            #[cfg(not(all(enable_syscall, syscall_mode = "linux_abi")))]
+                            let sender_euid = 0u32;
                             let tr = BinderTransactionData {
                                 target_handle: msg.target_ptr,
                                 cookie: msg.target_cookie,
                                 code: msg.code,
                                 flags: msg.flags,
                                 sender_pid: msg.sender_pid,
-                                sender_euid: 0,
+                                sender_euid,
                                 data_size: payload_len,
                                 offsets_size: offsets_len,
                                 data_buffer: data_buf,
