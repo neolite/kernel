@@ -8,7 +8,7 @@ use alloc::{
     vec::Vec,
 };
 
-pub const UNIX_FD_BASE: i32 = 4096;
+pub const UNIX_FD_BASE: i32 = 2048;
 
 const AF_UNIX: i32 = 1;
 const LINUX_EAGAIN: isize = -11;

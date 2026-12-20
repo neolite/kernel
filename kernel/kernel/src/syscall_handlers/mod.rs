@@ -1423,6 +1423,7 @@ syscall_table! {
     (Pipe2, sys_pipe2),
     (Mkdirat, sys_mkdirat),
     (Unlinkat, sys_unlinkat),
+    (Renameat, sys_renameat2),
     (Renameat2, sys_renameat2),
     (Mknodat, sys_noop_zero),
     (Fchmodat, sys_noop_zero),
