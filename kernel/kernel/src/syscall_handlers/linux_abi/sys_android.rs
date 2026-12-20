@@ -524,7 +524,7 @@ pub mod sys_epoll_pwait {
         );
         let pid = current_android_pid();
         let max_wait_ms = if timeout_ms < 0 {
-            100u64
+            u64::MAX
         } else {
             (timeout_ms as u64).min(1000)
         };
