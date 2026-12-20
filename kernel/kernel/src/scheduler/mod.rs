@@ -443,24 +443,17 @@ pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> 
     old.disable_preempt();
     let ok = old.transfer_state(thread::RUNNING, thread::SUSPENDED);
     debug_assert_eq!(ok, Ok(()));
+    drop(wq);
     let mut reached_deadline = false;
     if deadline != Tick::MAX {
-        // Ensure the timer cannot expire on another CPU in the window between
-        // `add_hard_timer(&mut tm)` and `switch_context_with_hook()`, which would
-        // wake `old` on another core while this core is still using `old`'s stack.
         let min_safe = Tick::after(Tick(2));
         let safe_deadline = if deadline < min_safe { min_safe } else { deadline };
         with_iou!(|iou| {
             let mut tm = Timer::new();
             tm.mode = TimerMode::Deadline(safe_deadline);
             tm.callback = TimerCallback::Resched(Some(unsafe { Arc::clone_from(old) }), false);
-            // Keep local IRQs disabled across `drop(wq)` -> `switch_context_with_hook()`
-            // so no IRQ can fire on this core while `old` is already SUSPENDED.
-            arch::disable_local_irq();
             iou = timer::add_hard_timer(&mut tm).unwrap();
-            drop(wq);
             arch::switch_context_with_hook(&mut hook_holder as *mut _);
-            unsafe { arch::enable_local_irq() };
             iou = timer::remove_hard_timer(iou).unwrap();
             reached_deadline = match tm.callback {
                 TimerCallback::Resched(_, timeout) => timeout,
@@ -468,10 +461,7 @@ pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> 
             };
         });
     } else {
-        arch::disable_local_irq();
-        drop(wq);
         arch::switch_context_with_hook(&mut hook_holder as *mut _);
-        unsafe { arch::enable_local_irq() };
     }
     debug_assert!(arch::local_irq_enabled());
     old.finish_resumption();
