@@ -319,6 +319,9 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             .iter()
             .filter(|&&addr| vma.contains(addr))
         {
+            if self.mapper.translate(addr).is_some() {
+                continue;
+            }
             self.anonymous_pages
                 .try_reserve(1)
                 .map_err(|_| error::code::ENOMEM)?;
