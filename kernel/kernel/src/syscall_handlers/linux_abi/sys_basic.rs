@@ -89,6 +89,9 @@ pub mod sys_read_linux {
         if let Some(r) = super::super::sys_android::sys_eventfd2::try_read(fd, buf, count) {
             return r as usize;
         }
+        if let Some(r) = super::super::sys_android::sys_timerfd_create::try_read(fd, buf, count) {
+            return r as usize;
+        }
         vfs_syscalls::read(fd, buf, count) as usize
     }
 }

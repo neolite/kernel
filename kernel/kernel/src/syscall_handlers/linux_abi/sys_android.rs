@@ -547,6 +547,8 @@ pub mod sys_epoll_pwait {
                     } else if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
                         if path.starts_with("/dev/.eventfd_") {
                             super::sys_eventfd2::is_ready(&path)
+                        } else if path.starts_with("/dev/.timerfd_") {
+                            super::sys_timerfd_create::is_ready(&path)
                         } else {
                             crate::devices::binder::has_pending_for_pid_path(pid, &path)
                         }
@@ -966,9 +968,71 @@ pub mod sys_getrlimit {
 
 pub mod sys_timerfd_create {
     use super::*;
+    use core::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct TimerFdState {
+        pub(super) clockid: i32,
+        pub(super) next_fire_ns: u64,
+        pub(super) interval_ns: u64,
+    }
+
+    static TIMERFD_SEQ: AtomicUsize = AtomicUsize::new(1);
+    pub(super) static TIMERFD_MAP: crate::sync::SpinLock<
+        alloc::collections::BTreeMap<alloc::string::String, TimerFdState>,
+    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+    pub(super) fn now_ns_for_clock(clockid: i32) -> u64 {
+        let mono = (time::Tick::now().as_micros() as u64).saturating_mul(1_000);
+        if clockid == 0 || clockid == 5 {
+            mono.saturating_add(1_767_225_600u64 * 1_000_000_000u64)
+        } else {
+            mono
+        }
+    }
+
+    pub fn is_ready(path: &str) -> bool {
+        let map = TIMERFD_MAP.irqsave_lock();
+        if let Some(st) = map.get(path) {
+            st.next_fire_ns != 0 && now_ns_for_clock(st.clockid) >= st.next_fire_ns
+        } else {
+            false
+        }
+    }
+
+    pub fn try_read(fd: i32, buf: *mut u8, count: usize) -> Option<isize> {
+        let path = super::super::sys_fs::lookup_fd_path(fd)?;
+        if !path.starts_with("/dev/.timerfd_") {
+            return None;
+        }
+        if buf.is_null() || count < 8 {
+            return Some(LINUX_EINVAL);
+        }
+        let mut map = TIMERFD_MAP.irqsave_lock();
+        let st = match map.get_mut(&path) {
+            Some(s) => s,
+            None => return Some(-11), // -EAGAIN
+        };
+        let now = now_ns_for_clock(st.clockid);
+        if st.next_fire_ns == 0 || now < st.next_fire_ns {
+            return Some(-11); // -EAGAIN
+        }
+        let exp: u64 = if st.interval_ns > 0 {
+            let elapsed = now.saturating_sub(st.next_fire_ns);
+            let n = 1 + (elapsed / st.interval_ns);
+            st.next_fire_ns = st.next_fire_ns.saturating_add(n.saturating_mul(st.interval_ns));
+            n
+        } else {
+            st.next_fire_ns = 0;
+            1
+        };
+        unsafe { core::ptr::write_unaligned(buf as *mut u64, exp) };
+        Some(8)
+    }
 
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, clockid, i32);
         let path = b"/dev/null\0";
         let fd = crate::syscall_handlers::vfs_syscalls::open(
             path.as_ptr() as *const c_char,
@@ -978,6 +1042,17 @@ pub mod sys_timerfd_create {
         if fd < 0 {
             return LINUX_EINVAL as usize;
         }
+        let id = TIMERFD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = alloc::format!("/dev/.timerfd_{}", id);
+        super::super::sys_fs::record_fd_path(fd, &name);
+        TIMERFD_MAP.irqsave_lock().insert(
+            name,
+            TimerFdState {
+                clockid,
+                next_fire_ns: 0,
+                interval_ns: 0,
+            },
+        );
         fd as usize
     }
 }
@@ -985,12 +1060,50 @@ pub mod sys_timerfd_create {
 pub mod sys_timerfd_settime {
     use super::*;
 
+    fn ts_to_ns(sec: i64, nsec: i64) -> u64 {
+        if sec <= 0 && nsec <= 0 {
+            return 0;
+        }
+        (sec.max(0) as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec.max(0) as u64)
+    }
+
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _fd, i32, _flags, i32, _new_val, *const u8, old_val, *mut u8);
+        map_args!(ctx.args, 0, fd, i32, flags, i32, new_val, *const u8, old_val, *mut u8);
         if !old_val.is_null() {
             unsafe {
                 core::ptr::write_bytes(old_val, 0, 32);
+            }
+        }
+        if new_val.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let Some(path) = super::super::sys_fs::lookup_fd_path(fd) else {
+            return 0;
+        };
+        if !path.starts_with("/dev/.timerfd_") {
+            return 0;
+        }
+        let int_sec = unsafe { core::ptr::read_unaligned(new_val as *const i64) };
+        let int_nsec = unsafe { core::ptr::read_unaligned(new_val.add(8) as *const i64) };
+        let val_sec = unsafe { core::ptr::read_unaligned(new_val.add(16) as *const i64) };
+        let val_nsec = unsafe { core::ptr::read_unaligned(new_val.add(24) as *const i64) };
+        let interval_ns = ts_to_ns(int_sec, int_nsec);
+        let value_ns = ts_to_ns(val_sec, val_nsec);
+
+        let mut map = sys_timerfd_create::TIMERFD_MAP.irqsave_lock();
+        if let Some(st) = map.get_mut(&path) {
+            st.interval_ns = interval_ns;
+            if value_ns == 0 {
+                st.next_fire_ns = 0;
+            } else if (flags & 1) != 0 {
+                // TFD_TIMER_ABSTIME
+                st.next_fire_ns = value_ns.max(1);
+            } else {
+                let now = sys_timerfd_create::now_ns_for_clock(st.clockid);
+                st.next_fire_ns = now.saturating_add(value_ns).max(1);
             }
         }
         0
@@ -1002,10 +1115,24 @@ pub mod sys_timerfd_gettime {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _fd, i32, curr_val, *mut u8);
-        if !curr_val.is_null() {
-            unsafe {
-                core::ptr::write_bytes(curr_val, 0, 32);
+        map_args!(ctx.args, 0, fd, i32, curr_val, *mut u8);
+        if curr_val.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        unsafe {
+            core::ptr::write_bytes(curr_val, 0, 32);
+        }
+        if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
+            let map = sys_timerfd_create::TIMERFD_MAP.irqsave_lock();
+            if let Some(st) = map.get(&path) {
+                let now = sys_timerfd_create::now_ns_for_clock(st.clockid);
+                let rem = st.next_fire_ns.saturating_sub(now);
+                unsafe {
+                    core::ptr::write_unaligned(curr_val as *mut i64, (st.interval_ns / 1_000_000_000) as i64);
+                    core::ptr::write_unaligned(curr_val.add(8) as *mut i64, (st.interval_ns % 1_000_000_000) as i64);
+                    core::ptr::write_unaligned(curr_val.add(16) as *mut i64, (rem / 1_000_000_000) as i64);
+                    core::ptr::write_unaligned(curr_val.add(24) as *mut i64, (rem % 1_000_000_000) as i64);
+                }
             }
         }
         0
