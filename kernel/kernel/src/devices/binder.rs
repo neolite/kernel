@@ -943,18 +943,11 @@ impl Device for BinderDevice {
                             .and_then(|q| q.pop_front())
                     };
                     let mut next_msg = pop_next();
-                    // Hybrid wait: spin-yield briefly for instant microsecond RPC replies,
-                    // then coarse 50ms sleep so idle servers don't starve TCG CPUs or spam iheap.
+                    // Wait cleanly with 10ms coarse sleep (avoids yield_me() AArch64 SMP bug
+                    // and keeps timer iheap churn 5x lower than 2ms polling).
                     if next_msg.is_none() && rsize > 0 && (waiting_reply || rcons == 0) {
-                        let start_us = crate::time::Tick::now().as_micros() as u64;
-                        let mut spins = 0u32;
-                        while (crate::time::Tick::now().as_micros() as u64).saturating_sub(start_us) < 150_000 {
-                            if spins < 12 {
-                                crate::scheduler::yield_me();
-                                spins += 1;
-                            } else {
-                                crate::scheduler::suspend_me_for::<()>(crate::time::Tick(50), None);
-                            }
+                        for _ in 0..15 {
+                            crate::scheduler::suspend_me_for::<()>(crate::time::Tick(10), None);
                             next_msg = pop_next();
                             if next_msg.is_some() {
                                 break;
