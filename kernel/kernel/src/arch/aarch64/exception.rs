@@ -197,8 +197,6 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                         context.x0, context.x1, context.x2, context.x3, context.x4, context.x5,
                     ],
                 };
-                #[cfg(enable_process)]
-                crate::scheduler::current_thread_ref().set_saved_sp(context as *const _ as usize);
                 unsafe { enable_local_irq() };
                 context.x0 = dispatch_syscall(&sc);
                 disable_local_irq();
