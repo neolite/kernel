@@ -40,6 +40,12 @@ struct LinuxInputAbsinfo {
 
 static EVENT_QUEUE: SpinLock<VecDeque<LinuxInputEvent>> = SpinLock::new(VecDeque::new());
 
+pub fn has_pending_events() -> bool {
+    #[cfg(virtio)]
+    crate::devices::virtio::poll_virtio_input();
+    !EVENT_QUEUE.irqsave_lock().is_empty()
+}
+
 pub fn push_event(type_: u16, code: u16, value: i32) {
     let ticks = crate::time::Tick::now().0 as u64;
     let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64;

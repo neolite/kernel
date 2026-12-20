@@ -817,6 +817,8 @@ pub mod sys_epoll_pwait {
                             super::sys_eventfd2::is_ready(&path)
                         } else if path.starts_with("/dev/.timerfd_") {
                             super::sys_timerfd_create::is_ready(&path)
+                        } else if path.starts_with("/dev/input/event") {
+                            crate::devices::input::has_pending_events()
                         } else {
                             crate::devices::binder::has_pending_for_pid_path(pid, &path)
                         }
