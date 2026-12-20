@@ -293,16 +293,21 @@ pub mod sys_openat {
         if let Some(fd) = try_open_synthetic_proc(path_str) {
             return fd as usize;
         }
-        if dirfd != AT_FDCWD && !path_str.starts_with('/') {
-            log::warn!(
-                "linux_abi: openat relative to dirfd={} path={}",
-                dirfd,
-                path_str
-            );
-            return LINUX_ENOENT as usize;
-        }
         let bk_flags = translate_linux_open_flags(flags);
-        let fd = vfs_syscalls::open(pathname, bk_flags, mode);
+        let fd = if dirfd != AT_FDCWD && !path_str.starts_with('/') {
+            if let Some(full) = resolve_dirfd_path(dirfd, path_str) {
+                let nul = alloc::format!("{}\0", full);
+                let fd = vfs_syscalls::open(nul.as_ptr() as *const c_char, bk_flags, mode);
+                if fd >= 0 {
+                    record_fd_path(fd, &full);
+                    return fd as usize;
+                }
+                return LINUX_ENOENT as usize;
+            }
+            return LINUX_ENOENT as usize;
+        } else {
+            vfs_syscalls::open(pathname, bk_flags, mode)
+        };
         if path_str.contains("ld.config") {
             log::info!("linux_abi: openat({}) -> fd={}", path_str, fd);
         }

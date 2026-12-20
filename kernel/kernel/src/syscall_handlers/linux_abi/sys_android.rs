@@ -928,10 +928,14 @@ pub mod sys_statfs {
         unsafe {
             core::ptr::write_bytes(buf as *mut u8, 0, 120);
             *buf.add(0) = 0xef53; // EXT4_SUPER_MAGIC
-            *buf.add(1) = 4096;
-            *buf.add(2) = 65536;
-            *buf.add(3) = 32768;
-            *buf.add(4) = 32768;
+            *buf.add(1) = 4096; // f_bsize
+            *buf.add(2) = 655360; // f_blocks
+            *buf.add(3) = 200000; // f_bfree
+            *buf.add(4) = 200000; // f_bavail
+            *buf.add(5) = 65536; // f_files
+            *buf.add(6) = 50000; // f_ffree
+            *buf.add(8) = 255; // f_namelen
+            *buf.add(9) = 4096; // f_frsize (required by Android StatFs / DropBoxManagerService)
         }
         0
     }
