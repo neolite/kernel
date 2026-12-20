@@ -87,8 +87,12 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
             write_synthetic_dev_file(b"/dev/.proc_attr_cur\0", b"u:r:zygote:s0\0")
         }
         "/proc/self/mounts" | "/proc/mounts" => {
-            let info = b"/dev/vda / ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n";
+            let info = b"/dev/vda / ext4 rw,relatime 0 0\n/dev/vda /data ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n";
             write_synthetic_dev_file(b"/dev/.proc_mounts\0", info)
+        }
+        "/proc/filesystems" => {
+            let info = b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\n\text4\n";
+            write_synthetic_dev_file(b"/dev/.proc_filesystems\0", info)
         }
         "/proc/sys/kernel/random/boot_id" => {
             write_synthetic_dev_file(
