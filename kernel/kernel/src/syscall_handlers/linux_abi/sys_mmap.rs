@@ -141,6 +141,13 @@ pub fn do_mmap(
         // and Scudo allocator arenas) are backed by demand-zero anonymous VMAs so
         // gigabyte virtual reservations consume 0 physical RAM until touched.
         if is_anon && !is_fixed && (prot & PROT_EXEC) == 0 && aligned_len >= DEMAND_ANON_THRESHOLD {
+            if addr != 0 && (addr % PAGE_SIZE) == 0 {
+                if let Some(end) = addr.checked_add(aligned_len) {
+                    if aspace.reserve_anonymous(addr, end, rw_flags).is_ok() {
+                        return addr as isize;
+                    }
+                }
+            }
             match aspace.find_and_reserve_anonymous(aligned_len, PAGE_SIZE, rw_flags) {
                 Ok(free_start) => return free_start as isize,
                 Err(e) => {
@@ -211,21 +218,28 @@ pub fn do_mmap(
             }
             addr
         } else {
-            let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
-                log::warn!("linux_abi: mmap ENOMEM(no-free-range) len={:#x}", aligned_len);
-                return LINUX_ENOMEM;
-            };
-            if aspace
-                .load_image_range(free_start, aligned_len, rw_flags)
-                .is_err()
+            if addr != 0
+                && (addr % PAGE_SIZE) == 0
+                && aspace.load_image_range(addr, aligned_len, rw_flags).is_ok()
             {
-                log::warn!(
-                    "linux_abi: mmap ENOMEM(alloc-load) start={:#x} len={:#x}",
-                    free_start, aligned_len
-                );
-                return LINUX_ENOMEM;
+                addr
+            } else {
+                let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
+                    log::warn!("linux_abi: mmap ENOMEM(no-free-range) len={:#x}", aligned_len);
+                    return LINUX_ENOMEM;
+                };
+                if aspace
+                    .load_image_range(free_start, aligned_len, rw_flags)
+                    .is_err()
+                {
+                    log::warn!(
+                        "linux_abi: mmap ENOMEM(alloc-load) start={:#x} len={:#x}",
+                        free_start, aligned_len
+                    );
+                    return LINUX_ENOMEM;
+                }
+                free_start
             }
-            free_start
         };
 
         if !is_anon {
