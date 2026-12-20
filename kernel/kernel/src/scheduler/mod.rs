@@ -460,7 +460,7 @@ pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> 
             iou = timer::add_hard_timer(&mut tm).unwrap();
             drop(wq);
             arch::switch_context_with_hook(&mut hook_holder as *mut _);
-            arch::enable_local_irq();
+            unsafe { arch::enable_local_irq() };
             iou = timer::remove_hard_timer(iou).unwrap();
             reached_deadline = match tm.callback {
                 TimerCallback::Resched(_, timeout) => timeout,
@@ -471,7 +471,7 @@ pub fn suspend_me_until<T>(deadline: Tick, wq: Option<SpinLockGuard<'_, T>>) -> 
         arch::disable_local_irq();
         drop(wq);
         arch::switch_context_with_hook(&mut hook_holder as *mut _);
-        arch::enable_local_irq();
+        unsafe { arch::enable_local_irq() };
     }
     debug_assert!(arch::local_irq_enabled());
     old.finish_resumption();
