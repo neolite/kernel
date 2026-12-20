@@ -77,8 +77,24 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
             write_synthetic_dev_file(b"/dev/.proc_cpuinfo\0", info)
         }
         "/proc/meminfo" => {
-            let info = b"MemTotal:         524288 kB\nMemFree:          400000 kB\nMemAvailable:     400000 kB\n";
+            let info = b"MemTotal:        2097152 kB\nMemFree:         1600000 kB\nMemAvailable:    1600000 kB\nBuffers:           32768 kB\nCached:           131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n";
             write_synthetic_dev_file(b"/dev/.proc_meminfo\0", info)
+        }
+        "/sys/fs/selinux/enforce" => {
+            write_synthetic_dev_file(b"/dev/.selinux_enforce\0", b"0")
+        }
+        "/proc/self/attr/current" | "/proc/thread-self/attr/current" => {
+            write_synthetic_dev_file(b"/dev/.proc_attr_cur\0", b"u:r:zygote:s0\0")
+        }
+        "/proc/self/mounts" | "/proc/mounts" => {
+            let info = b"/dev/vda / ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n";
+            write_synthetic_dev_file(b"/dev/.proc_mounts\0", info)
+        }
+        "/proc/sys/kernel/random/boot_id" => {
+            write_synthetic_dev_file(
+                b"/dev/.proc_boot_id\0",
+                b"00000000-0000-4000-8000-000000000001\n",
+            )
         }
         "/proc/self/stat" | "/proc/1/stat" => {
             let info = b"1 (dalvikvm64) R 0 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";

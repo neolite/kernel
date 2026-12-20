@@ -141,23 +141,17 @@ pub fn do_mmap(
         // and Scudo allocator arenas) are backed by demand-zero anonymous VMAs so
         // gigabyte virtual reservations consume 0 physical RAM until touched.
         if is_anon && !is_fixed && (prot & PROT_EXEC) == 0 && aligned_len >= DEMAND_ANON_THRESHOLD {
-            let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
-                log::warn!("linux_abi: mmap ENOMEM(demand-no-range) len={:#x}", aligned_len);
-                return LINUX_ENOMEM;
-            };
-            let Some(end) = free_start.checked_add(aligned_len) else {
-                return LINUX_ENOMEM;
-            };
-            if let Err(e) = aspace.reserve_anonymous(free_start, end, rw_flags) {
-                log::warn!(
-                    "linux_abi: mmap ENOMEM(demand-reserve) start={:#x} len={:#x} err={:?}",
-                    free_start,
-                    aligned_len,
-                    e
-                );
-                return LINUX_ENOMEM;
+            match aspace.find_and_reserve_anonymous(aligned_len, PAGE_SIZE, rw_flags) {
+                Ok(free_start) => return free_start as isize,
+                Err(e) => {
+                    log::warn!(
+                        "linux_abi: mmap ENOMEM(demand-reserve) len={:#x} err={:?}",
+                        aligned_len,
+                        e
+                    );
+                    return LINUX_ENOMEM;
+                }
             }
-            return free_start as isize;
         }
 
         let start = if is_fixed {

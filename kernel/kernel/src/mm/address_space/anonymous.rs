@@ -47,6 +47,29 @@ impl AddressSpace {
         Ok(vma)
     }
 
+    /// Atomically find a free virtual range and reserve it as a demand-zero anonymous VMA.
+    /// Eliminates concurrent multi-thread `mmap()` races between `find_free_range` and `insert`.
+    pub fn find_and_reserve_anonymous(
+        &self,
+        len: usize,
+        align: usize,
+        flags: MemFlags,
+    ) -> Result<usize, error::Error> {
+        let read = MemFlags::USER | MemFlags::READ;
+        if !(flags == read || flags == (read | MemFlags::WRITE)) {
+            return Err(error::code::EINVAL);
+        }
+        let mut state = self.state.irqsave_lock();
+        let Some(start) = state.find_free_range(self.mmap_min, self.user_end(), len, align) else {
+            return Err(error::code::ENOMEM);
+        };
+        let end = start.checked_add(len).ok_or(error::code::ENOMEM)?;
+        let mut vma = Vma::new(start, end, flags)?;
+        vma.anonymous = true;
+        state.vmas.insert(start, vma);
+        Ok(start)
+    }
+
     pub fn is_anonymous_vma(&self, addr: usize) -> bool {
         let state = self.state.irqsave_lock();
         state
