@@ -96,6 +96,28 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                 b"00000000-0000-4000-8000-000000000001\n",
             )
         }
+        "/proc/self/task" => {
+            let dir = b"/dev/.proc_self_task\0";
+            let tid1 = b"/dev/.proc_self_task/1\0";
+            let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
+            let _ = vfs_syscalls::mkdir(tid1.as_ptr() as *const c_char, 0o755);
+            let fd = vfs_syscalls::open(dir.as_ptr() as *const c_char, libc::O_RDONLY, 0);
+            if fd >= 0 {
+                Some(fd)
+            } else {
+                None
+            }
+        }
+        "/proc/self/fd" => {
+            let dir = b"/dev/.proc_self_fd\0";
+            let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
+            let fd = vfs_syscalls::open(dir.as_ptr() as *const c_char, libc::O_RDONLY, 0);
+            if fd >= 0 {
+                Some(fd)
+            } else {
+                None
+            }
+        }
         "/proc/self/stat" | "/proc/1/stat" => {
             let info = b"1 (dalvikvm64) R 0 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
             write_synthetic_dev_file(b"/dev/.proc_stat\0", info)
@@ -373,6 +395,20 @@ pub mod sys_newfstatat {
         } else if path_str == "/dev/__properties__" {
             let real = b"/system/etc/android_properties.bin\0";
             if vfs_syscalls::stat(real.as_ptr() as *const c_char, &mut bk_stat) < 0 {
+                return LINUX_ENOENT as usize;
+            }
+        } else if path_str == "/proc/self/task" {
+            let dir = b"/dev/.proc_self_task\0";
+            let tid1 = b"/dev/.proc_self_task/1\0";
+            let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
+            let _ = vfs_syscalls::mkdir(tid1.as_ptr() as *const c_char, 0o755);
+            if vfs_syscalls::stat(dir.as_ptr() as *const c_char, &mut bk_stat) < 0 {
+                return LINUX_ENOENT as usize;
+            }
+        } else if path_str == "/proc/self/fd" {
+            let dir = b"/dev/.proc_self_fd\0";
+            let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
+            if vfs_syscalls::stat(dir.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;
             }
         } else {
