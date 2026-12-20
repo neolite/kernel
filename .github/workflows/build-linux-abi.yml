@@ -520,30 +520,6 @@ jobs:
             EGL_DRV=$(basename $(ls /tmp/aosp_work/vendor_fs/lib64/egl/libEGL_*.so | head -n1) | sed 's/^libEGL_//;s/\.so$//')
           fi
           echo "Selected ro.hardware.egl=$EGL_DRV"
-          ls -la /tmp/aosp_work/vendor_fs/lib64/hw/ /tmp/aosp_work/vendor_fs/lib64/egl/ || true
-          python3 - <<'SYMPY'
-          import subprocess, os
-          for p in ["/tmp/aosp_work/vendor_fs/lib64/hw/vulkan.pastel.so", "/tmp/aosp_work/vendor_fs/lib64/egl/libGLESv2_angle.so"]:
-              if os.path.exists(p):
-                  print(f"=== {p} size={os.path.getsize(p)} ===")
-                  r = subprocess.run(["readelf", "-sW", p], capture_output=True, text=True)
-                  best = None
-                  for line in r.stdout.splitlines():
-                      parts = line.split()
-                      if len(parts) >= 8 and parts[3] == "FUNC":
-                          try:
-                              addr = int(parts[1], 16)
-                              sz = int(parts[2], 0)
-                              if addr <= 0x687dc8 < addr + max(sz, 4):
-                                  print("EXACT MATCH:", line)
-                              if addr <= 0x687dc8 and (best is None or addr > best[0]):
-                                  best = (addr, line)
-                          except Exception:
-                              pass
-                  if best:
-                      print("NEAREST FUNC:", best[1])
-                  subprocess.run(["aarch64-linux-gnu-objdump", "-d", "--start-address=0x687da8", "--stop-address=0x687de8", p])
-          SYMPY
           export EGL_DRV
           python3 - <<'PROPPY'
           import os, struct
