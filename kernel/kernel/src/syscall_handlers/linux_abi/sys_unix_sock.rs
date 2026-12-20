@@ -72,12 +72,16 @@ impl UnixSocketTable {
     }
 
     fn alloc_fd(&mut self) -> Option<i32> {
-        let fd = self.next_fd;
-        if fd >= UNIX_FD_BASE + 1024 {
-            return None;
+        const CAP: i32 = 2048;
+        let start = (self.next_fd - UNIX_FD_BASE).rem_euclid(CAP);
+        for i in 0..CAP {
+            let candidate = UNIX_FD_BASE + ((start + i) % CAP);
+            if !self.sockets.contains_key(&candidate) {
+                self.next_fd = UNIX_FD_BASE + ((start + i + 1) % CAP);
+                return Some(candidate);
+            }
         }
-        self.next_fd += 1;
-        Some(fd)
+        None
     }
 }
 
