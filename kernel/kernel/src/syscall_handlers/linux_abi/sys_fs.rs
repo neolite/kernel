@@ -118,7 +118,7 @@ struct LinuxStat {
 
 fn fill_linux_stat_from_blueos(src: &vfs_syscalls::Stat) -> LinuxStat {
     LinuxStat {
-        st_dev: src.st_dev as u64,
+        st_dev: if src.st_dev == 0 { 1 } else { src.st_dev as u64 },
         st_ino: src.st_ino as u64,
         st_mode: src.st_mode as u32,
         st_nlink: src.st_nlink as u32,

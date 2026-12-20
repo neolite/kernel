@@ -197,7 +197,7 @@ impl FileSystem for Ext4FileSystem {
         let stats = self.core.lock().statfs();
         FileSystemInfo {
             magic: EXT4_MAGIC,
-            dev: 0,
+            dev: 1,
             namelen: NAME_MAX,
             bsize: stats.block_size as usize,
             frsize: stats.block_size as usize,
