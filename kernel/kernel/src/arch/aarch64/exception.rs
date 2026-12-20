@@ -213,14 +213,18 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                         return context as *const _ as usize;
                     }
                     #[cfg(all(paging, enable_process))]
-                    if matches!(ec, DataAbortCurrentEL)
-                        && fault
-                            .fault_address
-                            .is_some_and(|a| a.into_raw() < 0x0001_0000_0000_0000)
-                    {
-                        if let Some(proc) = crate::process::current_process() {
-                            if proc.address_space().resolve_page_fault(&fault).is_ok() {
-                                return context as *const _ as usize;
+                    if matches!(ec, DataAbortCurrentEL) {
+                        if let Some(raw) = fault.fault_address.map(|a| a.into_raw()) {
+                            // TTBR0 user address (bit 55 == 0), stripping AArch64 TBI0 tag byte (e.g. Scudo 0xb4...)
+                            if (raw & (1usize << 55)) == 0 {
+                                let mut untagged = fault;
+                                untagged.fault_address =
+                                    Some(crate::mm::VirtualAddress::new(raw & 0x00ff_ffff_ffff_ffff));
+                                if let Some(proc) = crate::process::current_process() {
+                                    if proc.address_space().resolve_page_fault(&untagged).is_ok() {
+                                        return context as *const _ as usize;
+                                    }
+                                }
                             }
                         }
                     }
