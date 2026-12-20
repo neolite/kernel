@@ -364,9 +364,11 @@ pub fn remove_hard_timer<'a>(iou: Iou<'_>) -> Option<Iou<'a>> {
 pub fn reschedule_hard_timer(tm: &mut Timer, deadline: Tick) {
     {
         let mut w = HW_TIMERS.irqsave_lock();
-        let iou = Iou::from_mut(tm);
-        let _ = w.remove(iou);
-        tm.reset();
+        unsafe {
+            let iou = Iou::from_mut(tm);
+            let _ = w.remove(iou);
+            tm.reset();
+        }
         if let TimerMode::Deadline(d) = &mut tm.mode {
             *d = deadline;
             let _ = w.add(tm);
