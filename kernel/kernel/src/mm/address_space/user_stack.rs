@@ -238,6 +238,12 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         }
         let mut cursor = floor.checked_add(align - 1)? & !(align - 1);
         while cursor <= ceil.checked_sub(len)? {
+            if let Some((_, prev)) = self.vmas.range(..=cursor).next_back() {
+                if prev.end() > cursor {
+                    cursor = prev.end().checked_add(align - 1)? & !(align - 1);
+                    continue;
+                }
+            }
             let end = cursor.checked_add(len)?;
             // The first VMA whose start is >= cursor bounds this hole on the
             // right; any VMA overlapping [cursor, end) forces a skip past it.
