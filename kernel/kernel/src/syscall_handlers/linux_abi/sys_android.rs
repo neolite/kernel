@@ -984,6 +984,102 @@ pub mod sys_noop_zero {
     }
 }
 
+pub mod sys_noop_one {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(_ctx: &Context) -> usize {
+        1
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+pub mod sys_ppoll {
+    use super::*;
+
+    const POLLIN: i16 = 0x0001;
+    const POLLOUT: i16 = 0x0004;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            fds_ptr,
+            *mut LinuxPollFd,
+            nfds,
+            usize,
+            tmo_p,
+            *const LinuxTimespec
+        );
+        let max_wait_us: u64 = if tmo_p.is_null() {
+            u64::MAX
+        } else {
+            let ts = unsafe { core::ptr::read_unaligned(tmo_p) };
+            let secs = ts.tv_sec.max(0) as u64;
+            let nsecs = ts.tv_nsec.max(0) as u64;
+            secs.saturating_mul(1_000_000)
+                .saturating_add(nsecs / 1_000)
+                .min(5_000_000)
+        };
+        let pid = current_android_pid();
+        let start_us = time::Tick::now().as_micros() as u64;
+        let count = nfds.min(256);
+        loop {
+            let mut ready = 0usize;
+            if !fds_ptr.is_null() && count > 0 {
+                for i in 0..count {
+                    let mut pfd = unsafe { core::ptr::read_unaligned(fds_ptr.add(i)) };
+                    pfd.revents = 0;
+                    if pfd.fd >= 0 {
+                        if (pfd.events & POLLIN) != 0 {
+                            let readable = if super::super::sys_unix_sock::is_unix_fd(pfd.fd) {
+                                super::super::sys_unix_sock::unix_has_data(pfd.fd)
+                            } else if let Some(path) = super::super::sys_fs::lookup_fd_path(pfd.fd)
+                            {
+                                if path.starts_with("/dev/.eventfd_") {
+                                    super::sys_eventfd2::is_ready(&path)
+                                } else if path.starts_with("/dev/.timerfd_") {
+                                    super::sys_timerfd_create::is_ready(&path)
+                                } else {
+                                    crate::devices::binder::has_pending_for_pid_path(pid, &path)
+                                }
+                            } else {
+                                false
+                            };
+                            if readable {
+                                pfd.revents |= POLLIN;
+                            }
+                        }
+                        if (pfd.events & POLLOUT) != 0 {
+                            pfd.revents |= POLLOUT;
+                        }
+                    }
+                    if pfd.revents != 0 {
+                        ready += 1;
+                    }
+                    unsafe { core::ptr::write_unaligned(fds_ptr.add(i), pfd) };
+                }
+            }
+            if ready > 0
+                || (time::Tick::now().as_micros() as u64).saturating_sub(start_us) >= max_wait_us
+            {
+                return ready;
+            }
+            let coarse =
+                ((20u64 * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000).max(1) as usize;
+            scheduler::suspend_me_for::<()>(time::Tick(coarse), None);
+        }
+    }
+}
+
 pub mod sys_getrlimit {
     use super::*;
 

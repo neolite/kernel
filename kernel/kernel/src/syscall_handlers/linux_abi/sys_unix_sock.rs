@@ -487,6 +487,44 @@ pub mod sys_sockopt_noop {
     }
 }
 
+pub mod sys_getsockname {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, fd, i32, addr, *mut u8, addrlen, *mut u32);
+        if !is_unix_fd(fd) {
+            return LINUX_EBADF as usize;
+        }
+        if !addr.is_null() && !addrlen.is_null() {
+            let max_len = unsafe { core::ptr::read_unaligned(addrlen) } as usize;
+            let bound = UNIX_TABLE
+                .irqsave_lock()
+                .sockets
+                .get(&fd)
+                .and_then(|s| s.bound_path.clone());
+            if max_len >= 2 {
+                unsafe {
+                    core::ptr::write_unaligned(addr as *mut u16, AF_UNIX as u16);
+                }
+                let mut written = 2usize;
+                if let Some(p) = bound {
+                    let n = p.len().min(max_len.saturating_sub(3));
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(p.as_ptr(), addr.add(2), n);
+                        *addr.add(2 + n) = 0;
+                    }
+                    written = 2 + n + 1;
+                }
+                unsafe {
+                    core::ptr::write_unaligned(addrlen, written as u32);
+                }
+            }
+        }
+        0
+    }
+}
+
 pub mod sys_getsockopt {
     use super::*;
 

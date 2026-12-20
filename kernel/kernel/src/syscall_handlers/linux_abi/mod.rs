@@ -25,7 +25,8 @@ pub(super) use sys_android::{
     sys_epoll_pwait, sys_eventfd2, sys_fcntl_linux, sys_fstatfs, sys_ftruncate, sys_futex,
     sys_getrlimit,
     sys_getrusage, sys_gettimeofday, sys_ioctl_linux, sys_kill,
-    sys_madvise, sys_memfd_create, sys_mkdirat, sys_noop_zero, sys_pipe2, sys_prctl,
+    sys_madvise, sys_memfd_create, sys_mkdirat, sys_noop_one, sys_noop_zero, sys_pipe2, sys_ppoll,
+    sys_prctl,
     sys_readlinkat, sys_rt_tgsigqueueinfo, sys_sched_get_priority_max, sys_sched_get_priority_min,
     sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler, sys_sigaltstack, sys_statfs,
     sys_sysinfo, sys_tgkill,
@@ -44,6 +45,6 @@ pub(super) use sys_fs::{
 };
 pub(super) use sys_mmap::{sys_mprotect, sys_mremap};
 pub(super) use sys_unix_sock::{
-    sys_accept4, sys_bind, sys_connect, sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmsg,
-    sys_sendmsg, sys_sendto, sys_socket, sys_socketpair, sys_sockopt_noop,
+    sys_accept4, sys_bind, sys_connect, sys_getsockname, sys_getsockopt, sys_listen, sys_recvfrom,
+    sys_recvmsg, sys_sendmsg, sys_sendto, sys_socket, sys_socketpair, sys_sockopt_noop,
 };
