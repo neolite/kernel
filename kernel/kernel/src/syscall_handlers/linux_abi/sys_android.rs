@@ -543,7 +543,12 @@ pub mod sys_epoll_pwait {
                         break;
                     }
                     if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
-                        if crate::devices::binder::has_pending_for_pid_path(pid, &path) {
+                        let is_ready = if path.starts_with("/dev/.eventfd_") {
+                            super::sys_eventfd2::is_ready(&path)
+                        } else {
+                            crate::devices::binder::has_pending_for_pid_path(pid, &path)
+                        };
+                        if is_ready {
                             unsafe {
                                 core::ptr::write_unaligned(
                                     events.add(ready),
@@ -570,9 +575,54 @@ pub mod sys_epoll_pwait {
 
 pub mod sys_eventfd2 {
     use super::*;
+    use core::sync::atomic::AtomicUsize;
+
+    static EVENTFD_SEQ: AtomicUsize = AtomicUsize::new(1);
+    static EVENTFD_VALS: crate::sync::SpinLock<
+        alloc::collections::BTreeMap<alloc::string::String, u64>,
+    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+    pub fn is_ready(path: &str) -> bool {
+        EVENTFD_VALS.irqsave_lock().get(path).copied().unwrap_or(0) > 0
+    }
+
+    pub fn try_write(fd: i32, buf: *const u8, len: usize) -> Option<isize> {
+        let path = super::super::sys_fs::lookup_fd_path(fd)?;
+        if !path.starts_with("/dev/.eventfd_") {
+            return None;
+        }
+        if buf.is_null() || len < 8 {
+            return Some(LINUX_EINVAL);
+        }
+        let val = unsafe { core::ptr::read_unaligned(buf as *const u64) };
+        let mut map = EVENTFD_VALS.irqsave_lock();
+        let entry = map.entry(path).or_insert(0);
+        *entry = entry.saturating_add(val);
+        Some(8)
+    }
+
+    pub fn try_read(fd: i32, buf: *mut u8, count: usize) -> Option<isize> {
+        let path = super::super::sys_fs::lookup_fd_path(fd)?;
+        if !path.starts_with("/dev/.eventfd_") {
+            return None;
+        }
+        if buf.is_null() || count < 8 {
+            return Some(LINUX_EINVAL);
+        }
+        let mut map = EVENTFD_VALS.irqsave_lock();
+        let entry = map.entry(path).or_insert(0);
+        if *entry == 0 {
+            return Some(-11); // -EAGAIN
+        }
+        let val = *entry;
+        *entry = 0;
+        unsafe { core::ptr::write_unaligned(buf as *mut u64, val) };
+        Some(8)
+    }
 
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, initval, u32);
         let path = b"/dev/null\0";
         let fd = crate::syscall_handlers::vfs_syscalls::open(
             path.as_ptr() as *const c_char,
@@ -582,6 +632,10 @@ pub mod sys_eventfd2 {
         if fd < 0 {
             return LINUX_EINVAL as usize;
         }
+        let id = EVENTFD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = alloc::format!("/dev/.eventfd_{}", id);
+        super::super::sys_fs::record_fd_path(fd, &name);
+        EVENTFD_VALS.irqsave_lock().insert(name, initval as u64);
         fd as usize
     }
 }

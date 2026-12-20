@@ -86,6 +86,9 @@ pub mod sys_read_linux {
         if super::super::sys_unix_sock::is_unix_fd(fd) {
             return super::super::sys_unix_sock::unix_read(fd, buf, count) as usize;
         }
+        if let Some(r) = super::super::sys_android::sys_eventfd2::try_read(fd, buf, count) {
+            return r as usize;
+        }
         vfs_syscalls::read(fd, buf, count) as usize
     }
 }
@@ -109,6 +112,9 @@ pub mod sys_write {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, buf, *const u8, len, usize);
+        if let Some(r) = super::super::sys_android::sys_eventfd2::try_write(fd, buf, len) {
+            return r as usize;
+        }
         write_fd(fd, buf, len) as usize
     }
 }
