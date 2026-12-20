@@ -1046,6 +1046,13 @@ pub mod sys_memfd_create {
 pub mod sys_fcntl_linux {
     use super::*;
 
+    const F_GETLK: usize = 5;
+    const F_SETLK: usize = 6;
+    const F_SETLKW: usize = 7;
+    const F_OFD_GETLK: usize = 36;
+    const F_OFD_SETLK: usize = 37;
+    const F_OFD_SETLKW: usize = 38;
+    const F_UNLCK: i16 = 2;
     const F_DUPFD_CLOEXEC: usize = 1030;
     const F_ADD_SEALS: usize = 1033;
     const F_GET_SEALS: usize = 1034;
@@ -1074,6 +1081,15 @@ pub mod sys_fcntl_linux {
                 }
                 r as usize
             }
+            F_GETLK | F_OFD_GETLK => {
+                if arg != 0 {
+                    unsafe {
+                        core::ptr::write_unaligned(arg as *mut i16, F_UNLCK);
+                    }
+                }
+                0
+            }
+            F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => 0,
             F_ADD_SEALS => {
                 if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
                     let mut map = MEMFD_SEALS.irqsave_lock();
