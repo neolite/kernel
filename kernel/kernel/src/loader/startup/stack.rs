@@ -184,16 +184,15 @@ impl<'a, S: StackString + ?Sized> StartupPlan<'a, S> {
     ) -> Result<StackStart, E> {
         let mut payload = self.top;
         write(self.start.sp, &self.start.argc.to_ne_bytes())?;
-        for (strings, mut slot) in [
-            (self.args.argv, self.start.argv),
+        for (strings, slot_base) in [
             (self.args.envp, self.start.envp),
+            (self.args.argv, self.start.argv),
         ] {
-            for string in strings {
+            for (i, string) in strings.iter().enumerate().rev() {
                 push_string(&mut payload, string.bytes(), &mut write)?;
-                write(slot, &payload.to_ne_bytes())?;
-                slot += WORD;
+                write(slot_base + i * WORD, &payload.to_ne_bytes())?;
             }
-            write(slot, &0usize.to_ne_bytes())?;
+            write(slot_base + strings.len() * WORD, &0usize.to_ne_bytes())?;
         }
 
         let execfn = if let Some(name) = self.args.execfn {
