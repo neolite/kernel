@@ -994,10 +994,12 @@ impl Device for BinderDevice {
                             .get_mut(&pid)
                             .and_then(|q| q.pop_front())
                     };
-                    let mut next_msg = pop_next();
+                    let msg_sz = 4 + core::mem::size_of::<BinderTransactionData>();
+                    let can_deliver_msg = bwr.read_buffer != 0 && rcons + msg_sz <= rsize;
+                    let mut next_msg = if can_deliver_msg { pop_next() } else { None };
                     // Wait cleanly with 10ms coarse sleep (avoids yield_me() AArch64 SMP bug
                     // and keeps timer iheap churn 5x lower than 2ms polling).
-                    if next_msg.is_none() && rsize > 0 && (waiting_reply || rcons == 0) {
+                    if can_deliver_msg && next_msg.is_none() && (waiting_reply || rcons == 0) {
                         for _ in 0..15 {
                             crate::scheduler::suspend_me_for::<()>(crate::time::Tick(10), None);
                             next_msg = pop_next();
