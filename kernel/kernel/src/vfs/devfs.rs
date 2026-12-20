@@ -15,7 +15,7 @@
 use crate::{
     devices::{Device, DeviceManager},
     error::{code, Error},
-    vfs::{inode::InodeFileType, inode_mode::InodeMode, path},
+    vfs::{inode_mode::{InodeFileType, InodeMode}, path},
 };
 use alloc::sync::Arc;
 use log::debug;

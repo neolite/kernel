@@ -111,7 +111,7 @@ impl Device for EvdevDevice {
 
         let mut q = EVENT_QUEUE.irqsave_lock();
         if q.is_empty() {
-            return Err(ErrorKind::WouldBlock);
+            return Err(ErrorKind::TimedOut);
         }
         let mut written = 0usize;
         while written + ev_size <= buf.len() {
