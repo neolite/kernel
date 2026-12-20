@@ -542,25 +542,29 @@ pub mod sys_epoll_pwait {
                     if ready >= maxevents as usize {
                         break;
                     }
-                    if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
-                        let is_ready = if path.starts_with("/dev/.eventfd_") {
+                    let is_ready = if super::super::sys_unix_sock::is_unix_fd(fd) {
+                        super::super::sys_unix_sock::unix_has_data(fd)
+                    } else if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
+                        if path.starts_with("/dev/.eventfd_") {
                             super::sys_eventfd2::is_ready(&path)
                         } else {
                             crate::devices::binder::has_pending_for_pid_path(pid, &path)
-                        };
-                        if is_ready {
-                            unsafe {
-                                core::ptr::write_unaligned(
-                                    events.add(ready),
-                                    LinuxEpollEvent {
-                                        events: 1, // EPOLLIN
-                                        _pad: 0,
-                                        data,
-                                    },
-                                );
-                            }
-                            ready += 1;
                         }
+                    } else {
+                        false
+                    };
+                    if is_ready {
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                events.add(ready),
+                                LinuxEpollEvent {
+                                    events: 1, // EPOLLIN
+                                    _pad: 0,
+                                    data,
+                                },
+                            );
+                        }
+                        ready += 1;
                     }
                 }
             }
@@ -781,6 +785,9 @@ pub mod sys_fcntl_linux {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, cmd, usize, arg, usize);
+        if super::super::sys_unix_sock::is_unix_fd(fd) {
+            return 0;
+        }
         match cmd {
             F_DUPFD_CLOEXEC => {
                 let r = crate::syscall_handlers::vfs_syscalls::fcntl(fd, libc::F_DUPFD, arg);

@@ -76,6 +76,18 @@ pub fn is_unix_fd(fd: i32) -> bool {
     fd >= UNIX_FD_BASE
 }
 
+pub fn unix_has_data(fd: i32) -> bool {
+    let rx = {
+        let tbl = UNIX_TABLE.irqsave_lock();
+        tbl.sockets.get(&fd).and_then(|s| s.rx.clone())
+    };
+    let Some(rx) = rx else {
+        return false;
+    };
+    let pipe = rx.irqsave_lock();
+    !pipe.buf.is_empty() || pipe.closed
+}
+
 fn read_sockaddr_un(addr: *const u8, addrlen: usize) -> Option<Vec<u8>> {
     if addr.is_null() || addrlen < 3 {
         return None;
