@@ -24,7 +24,7 @@ pub const PL011_UART0_BASE: usize =
     mmu::kernel_phys_to_virt(PhysicalAddress::new(0x900_0000)).into_raw();
 pub const PL011_UART0_IRQNUM: IrqNumber = IrqNumber::new(33);
 pub const GENERIC_TIMER_IRQNUM: IrqNumber = IrqNumber::new(30);
-pub const HEAP_SIZE: u64 = 64 * 1024 * 1024;
+pub const HEAP_SIZE: u64 = 256 * 1024 * 1024;
 pub const PSCI_BASE: u32 = 0x84000000;
 // QEMU virt with GICv3 places 16 CPUs in each Aff1 group, varying Aff0 first.
 pub(crate) const CPU_AFFINITIES: [usize; blueos_kconfig::CONFIG_NUM_CORES as usize] = {

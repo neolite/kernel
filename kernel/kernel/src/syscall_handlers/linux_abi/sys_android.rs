@@ -1275,6 +1275,20 @@ pub mod sys_memfd_create {
         alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<crate::mm::PhysicalAddress>>,
     > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
 
+    static MEMFD_SIZES: crate::sync::SpinLock<
+        alloc::collections::BTreeMap<alloc::string::String, u64>,
+    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+    pub fn set_memfd_size(path: &str, size: u64) {
+        MEMFD_SIZES
+            .irqsave_lock()
+            .insert(alloc::string::String::from(path), size);
+    }
+
+    pub fn get_memfd_size(path: &str) -> Option<u64> {
+        MEMFD_SIZES.irqsave_lock().get(path).copied()
+    }
+
     /// Ensure `/dev/.memfd_*` has at least `page_offset + num_pages` shared physical frames
     /// and return the slice for `MAP_SHARED` zero-copy mapping across processes.
     #[cfg(paging)]
@@ -1287,8 +1301,18 @@ pub mod sys_memfd_create {
         let mut map = MEMFD_PAGES.irqsave_lock();
         let frames = map.entry(alloc::string::String::from(path)).or_default();
         let alloc = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance();
+        let old_len = frames.len();
         while frames.len() < need {
-            let pa = alloc.alloc_frame()?;
+            let Some(pa) = alloc.alloc_frame() else {
+                while frames.len() > old_len {
+                    if let Some(p) = frames.pop() {
+                        unsafe {
+                            alloc.free_frame(p);
+                        }
+                    }
+                }
+                return None;
+            };
             let kva = crate::mm::kernel_phys_to_virt(pa);
             unsafe {
                 core::ptr::write_bytes(kva.into_raw() as *mut u8, 0, 4096);
@@ -1389,6 +1413,17 @@ pub mod sys_ftruncate {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, length, i64);
+        if length < 0 {
+            return LINUX_EINVAL as usize;
+        }
+        // Avoid allocating a duplicate multi-MB tmpfs Vec<u8> in kernel heap for memfds!
+        // Their backing storage lives exclusively in MEMFD_PAGES physical frames.
+        if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
+            if p.starts_with("/dev/.memfd_") {
+                super::sys_memfd_create::set_memfd_size(&p, length as u64);
+                return 0;
+            }
+        }
         let r = crate::syscall_handlers::vfs_syscalls::ftruncate(fd, length as libc::off_t);
         if r < 0 {
             return LINUX_EINVAL as usize;

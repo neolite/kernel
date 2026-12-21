@@ -218,6 +218,49 @@ struct BinderMmapRegion {
     base: usize,
     size: usize,
     cursor: usize,
+    live: BTreeMap<usize, usize>,
+}
+
+impl BinderMmapRegion {
+    fn alloc_extent(&mut self, len: usize) -> Option<usize> {
+        if len > self.size {
+            return None;
+        }
+        let try_range = |live: &BTreeMap<usize, usize>, start: usize, end: usize| -> Option<usize> {
+            let mut cur = start;
+            for (&off, &sz) in live.iter() {
+                if off + sz <= cur {
+                    continue;
+                }
+                if cur + len <= off {
+                    return Some(cur);
+                }
+                cur = (off + sz + 7) & !7;
+                if cur + len > end {
+                    return None;
+                }
+            }
+            if cur + len <= end {
+                Some(cur)
+            } else {
+                None
+            }
+        };
+        let off = try_range(&self.live, self.cursor, self.size)
+            .or_else(|| try_range(&self.live, 0, self.size))?;
+        self.live.insert(off, len);
+        self.cursor = (off + len + 7) & !7;
+        if self.cursor >= self.size {
+            self.cursor = 0;
+        }
+        Some(self.base + off)
+    }
+
+    fn free_addr(&mut self, addr: usize) {
+        if addr >= self.base && addr < self.base + self.size {
+            self.live.remove(&(addr - self.base));
+        }
+    }
 }
 
 static BINDER_DEVICES: SpinLock<BTreeMap<&'static str, Arc<BinderDevice>>> =
@@ -242,6 +285,7 @@ pub fn register_binder_mmap(pid: u32, path: &str, base: usize, size: usize) {
                     base,
                     size,
                     cursor: 0,
+                    live: BTreeMap::new(),
                 },
             );
             log::info!(
@@ -354,23 +398,16 @@ impl BinderDevice {
             sg_total += (sg.bytes.len() + 7) & !7;
         }
         let total = data_aligned + off_aligned + sg_total;
-        if total == 0 {
-            return (0, 0);
-        }
+        let alloc_len = total.max(8);
         let data_addr = {
             let mut regions = self.mmap_regions.irqsave_lock();
             let Some(reg) = regions.get_mut(&pid) else {
                 return (0, 0);
             };
-            if total > reg.size {
-                return (0, 0);
+            match reg.alloc_extent(alloc_len) {
+                Some(addr) => addr,
+                None => return (0, 0),
             }
-            if reg.cursor + total > reg.size {
-                reg.cursor = 0;
-            }
-            let addr = reg.base + reg.cursor;
-            reg.cursor += total;
-            addr
         };
         let offsets_addr = if offsets.is_empty() {
             0
@@ -1009,6 +1046,9 @@ impl Device for BinderDevice {
                                             (bwr.write_buffer as usize + off) as *const u64,
                                         )
                                     };
+                                    if let Some(reg) = self.mmap_regions.irqsave_lock().get_mut(&pid) {
+                                        reg.free_addr(data_ptr as usize);
+                                    }
                                     if let Some(node_key) =
                                         self.async_buf_node.irqsave_lock().remove(&(pid, data_ptr))
                                     {

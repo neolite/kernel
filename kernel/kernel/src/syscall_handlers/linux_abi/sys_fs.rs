@@ -433,6 +433,11 @@ pub mod sys_fstat {
         }
         let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
         if let Some(p) = lookup_fd_path(fd) {
+            if p.starts_with("/dev/.memfd_") {
+                if let Some(sz) = crate::syscall_handlers::linux_abi::sys_android::sys_memfd_create::get_memfd_size(&p) {
+                    linux_stat.st_size = sz as i64;
+                }
+            }
             if let Some((uid, gid)) = lookup_path_owner(&p) {
                 linux_stat.st_uid = uid;
                 linux_stat.st_gid = gid;
