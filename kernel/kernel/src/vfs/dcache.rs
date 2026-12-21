@@ -339,11 +339,10 @@ impl Dcache {
             return Err(code::ENOTDIR);
         }
         let mut children = self.children.write();
-        let Some(child) = children.get(name) else {
-            return Err(code::ENOENT);
-        };
-        if child.is_mount_point() {
-            return Err(code::EBUSY);
+        if let Some(child) = children.get(name) {
+            if child.is_mount_point() {
+                return Err(code::EBUSY);
+            }
         }
 
         self.inode.unlink(name)?;
@@ -356,11 +355,10 @@ impl Dcache {
             return Err(code::ENOTDIR);
         }
         let mut children = self.children.write();
-        let Some(child) = children.get(name) else {
-            return Err(code::ENOENT);
-        };
-        if child.is_mount_point() {
-            return Err(code::EBUSY);
+        if let Some(child) = children.get(name) {
+            if child.is_mount_point() {
+                return Err(code::EBUSY);
+            }
         }
         self.inode.rmdir(name)?;
         children.remove(name);

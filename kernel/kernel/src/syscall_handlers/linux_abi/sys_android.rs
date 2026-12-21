@@ -1263,7 +1263,7 @@ pub mod sys_unlinkat {
             crate::syscall_handlers::vfs_syscalls::unlink(path_ptr)
         };
         if r < 0 {
-            return LINUX_ENOENT as usize;
+            return (r as isize) as usize;
         }
         0
     }
