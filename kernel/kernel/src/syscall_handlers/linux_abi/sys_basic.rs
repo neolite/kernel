@@ -191,7 +191,12 @@ pub mod sys_clone {
             usize
         );
         const CLONE_FILES: usize = 0x0000_0400;
-        if (flags & CLONE_THREAD) != 0 && (flags & CLONE_FILES) != 0 {
+        if (flags & CLONE_THREAD) != 0 {
+            if (flags & CLONE_FILES) == 0 {
+                // debuggerd crash pseudothread omits CLONE_FILES; never fork_with_stack()
+                // on a live multi-threaded process (races with active PTEs and stalls 26s).
+                return (-1isize) as usize; // -EPERM
+            }
             return crate::syscall_handlers::clone_thread(
                 flags,
                 child_stack,
