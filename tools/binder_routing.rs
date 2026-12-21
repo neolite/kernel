@@ -146,4 +146,30 @@ mod driver {
         step(&d, 301, BC_REPLY, 0, 0);
         assert_eq!(step(&d, 201, 0, 0, 0), [BR_REPLY]);
     }
+    #[test]
+    fn only_idle_loopers_take_process_work() {
+        let d = device();
+        step(&d, 301, BC_TRANSACTION, 2, 0);
+        assert!(step(&d, 201, 0, 0, 0).is_empty());
+        assert_eq!(step(&d, 201, BC_REGISTER_LOOPER, 0, 0), [BR_TRANSACTION]);
+        step(&d, 401, BC_TRANSACTION, 2, 0);
+        assert!(step(&d, 201, 0, 0, 0).is_empty());
+        assert_eq!(step(&d, 202, BC_ENTER_LOOPER, 0, 0), [BR_TRANSACTION]);
+        step(&d, 202, BC_REPLY, 0, 0);
+        step(&d, 202, BC_EXIT_LOOPER, 0, 0);
+        step(&d, 501, BC_TRANSACTION, 2, 0);
+        assert!(step(&d, 202, 0, 0, 0).is_empty());
+        step(&d, 201, BC_REPLY, 0, 0);
+        assert_eq!(step(&d, 201, 0, 0, 0), [BR_TRANSACTION]);
+    }
+    #[test]
+    fn thread_exit_clears_wait_and_looper_state() {
+        let d = device();
+        step(&d, 201, BC_ENTER_LOOPER, 0, 0);
+        step(&d, 201, BC_TRANSACTION, 3, 0);
+        d.ioctl(BINDER_THREAD_EXIT, 0).unwrap();
+        step(&d, 401, BC_TRANSACTION, 2, 0);
+        assert!(step(&d, 201, 0, 0, 0).is_empty());
+        assert_eq!(step(&d, 201, BC_ENTER_LOOPER, 0, 0), [BR_TRANSACTION]);
+    }
 }

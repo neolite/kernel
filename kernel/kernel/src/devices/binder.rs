@@ -297,6 +297,7 @@ pub struct BinderDevice {
     queues: SpinLock<BTreeMap<u32, VecDeque<QueuedBinderMsg>>>,
     reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
     reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
+    loopers: SpinLock<BTreeMap<u64, u32>>,
     sync_wait_depth: SpinLock<BTreeMap<u64, usize>>,
     objects: SpinLock<BinderObjectTable>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
@@ -312,6 +313,7 @@ impl BinderDevice {
                 queues: SpinLock::new(BTreeMap::new()),
                 reply_queues: SpinLock::new(BTreeMap::new()),
                 reply_stacks: SpinLock::new(BTreeMap::new()),
+                loopers: SpinLock::new(BTreeMap::new()),
                 sync_wait_depth: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
@@ -561,9 +563,16 @@ impl Device for BinderDevice {
             BINDER_SET_MAX_THREADS
             | BINDER_SET_IDLE_TIMEOUT
             | BINDER_SET_IDLE_PRIORITY
-            | BINDER_ENABLE_ONEWAY_SPAM_DETECTION
-            | BINDER_THREAD_EXIT => {
+            | BINDER_ENABLE_ONEWAY_SPAM_DETECTION => {
                 log::info!("binder({}): ioctl {:#x} ok", self.name, request);
+                Ok(())
+            }
+            BINDER_THREAD_EXIT => {
+                let tid = current_binder_tid();
+                self.loopers.irqsave_lock().remove(&tid);
+                self.sync_wait_depth.irqsave_lock().remove(&tid);
+                self.reply_stacks.irqsave_lock().remove(&tid);
+                self.reply_queues.irqsave_lock().remove(&tid);
                 Ok(())
             }
             BINDER_WRITE_READ => {
@@ -572,7 +581,6 @@ impl Device for BinderDevice {
                     let pid = current_binder_pid();
                     let tid = current_binder_tid();
                     let mut send_complete = false;
-                    let mut waiting_reply = false;
                     let mut local_refs: Vec<(u64, u64)> = Vec::new();
 
                     // Process outgoing BC_* commands in write_buffer
@@ -841,14 +849,6 @@ impl Device for BinderDevice {
                                         }
                                     } else {
                                         let is_oneway = (tr.flags & 0x01) != 0;
-                                        if !is_oneway {
-                                            waiting_reply = true;
-                                            *self
-                                                .sync_wait_depth
-                                                .irqsave_lock()
-                                                .entry(tid)
-                                                .or_insert(0) += 1;
-                                        }
                                         let (target_pid, target_ptr, target_cookie) =
                                             if tr.target_handle == 0 {
                                                 (self.context_mgr_pid.load(Ordering::SeqCst), 0, 0)
@@ -873,6 +873,13 @@ impl Device for BinderDevice {
                                             olen,
                                             sg_buffers.len()
                                         );
+                                        if !is_oneway && target_pid != 0 {
+                                            *self
+                                                .sync_wait_depth
+                                                .irqsave_lock()
+                                                .entry(tid)
+                                                .or_insert(0) += 1;
+                                        }
                                         if target_pid != 0 {
                                             let msg = QueuedBinderMsg {
                                                 is_reply: false,
@@ -932,7 +939,12 @@ impl Device for BinderDevice {
                             BC_REQUEST_DEATH_NOTIFICATION | BC_CLEAR_DEATH_NOTIFICATION => {
                                 off = (off + 12).min(wsize)
                             }
-                            BC_REGISTER_LOOPER | BC_ENTER_LOOPER | BC_EXIT_LOOPER => {}
+                            BC_REGISTER_LOOPER | BC_ENTER_LOOPER => {
+                                self.loopers.irqsave_lock().insert(tid, pid);
+                            }
+                            BC_EXIT_LOOPER => {
+                                self.loopers.irqsave_lock().remove(&tid);
+                            }
                             _ => {
                                 log::warn!("binder({}): unknown BC cmd {:#x}", self.name, cmd);
                                 off = wsize;
@@ -972,20 +984,15 @@ impl Device for BinderDevice {
                         }
                         rcons += 4;
                     }
-                    let in_sync_wait = waiting_reply
-                        || self
-                            .sync_wait_depth
-                            .irqsave_lock()
-                            .get(&tid)
-                            .copied()
-                            .unwrap_or(0)
-                            > 0;
-                    // Linux binder wait_for_proc_work invariant:
-                    // 1) Never piggyback an unrelated proc-queue BR_TRANSACTION onto
-                    //    BR_TRANSACTION_COMPLETE for oneway BC_TRANSACTION or BC_REPLY.
-                    // 2) While a thread is waiting for a synchronous BR_REPLY (in_sync_wait),
-                    //    only deliver its own reply_queues[tid] (replies + nested callbacks),
-                    //    never unrelated incoming transactions from queues[pid].
+                    // A thread serving an incoming call can also issue a synchronous
+                    // call. Only its own replies and nested callbacks are eligible until
+                    // both sides of the transaction stack have unwound.
+                    let in_sync_wait = self.sync_wait_depth.irqsave_lock().contains_key(&tid);
+                    let allow_proc_work = !in_sync_wait
+                        && !send_complete
+                        && self.loopers.irqsave_lock().get(&tid) == Some(&pid)
+                        && !self.reply_stacks.irqsave_lock().get(&tid)
+                            .is_some_and(|stack| !stack.is_empty());
                     let pop_next = || -> Option<QueuedBinderMsg> {
                         if let Some(m) = self
                             .reply_queues
@@ -995,7 +1002,7 @@ impl Device for BinderDevice {
                         {
                             return Some(m);
                         }
-                        if in_sync_wait || send_complete {
+                        if !allow_proc_work {
                             return None;
                         }
                         self.queues
@@ -1009,7 +1016,7 @@ impl Device for BinderDevice {
                     let mut next_msg = if can_deliver_msg { pop_next() } else { None };
                     // Wait cleanly with 10ms coarse sleep (avoids yield_me() AArch64 SMP bug
                     // and keeps timer iheap churn 5x lower than 2ms polling).
-                    if can_deliver_msg && next_msg.is_none() && (in_sync_wait || rcons == 0) {
+                    if can_deliver_msg && next_msg.is_none() && rcons == 0 {
                         for _ in 0..15 {
                             crate::scheduler::suspend_me_for::<()>(crate::time::Tick(10), None);
                             next_msg = pop_next();
