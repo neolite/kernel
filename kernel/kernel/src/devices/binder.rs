@@ -297,6 +297,7 @@ pub struct BinderDevice {
     queues: SpinLock<BTreeMap<u32, VecDeque<QueuedBinderMsg>>>,
     reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
     reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
+    sync_wait_depth: SpinLock<BTreeMap<u64, usize>>,
     objects: SpinLock<BinderObjectTable>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
@@ -311,6 +312,7 @@ impl BinderDevice {
                 queues: SpinLock::new(BTreeMap::new()),
                 reply_queues: SpinLock::new(BTreeMap::new()),
                 reply_stacks: SpinLock::new(BTreeMap::new()),
+                sync_wait_depth: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
@@ -841,6 +843,11 @@ impl Device for BinderDevice {
                                         let is_oneway = (tr.flags & 0x01) != 0;
                                         if !is_oneway {
                                             waiting_reply = true;
+                                            *self
+                                                .sync_wait_depth
+                                                .irqsave_lock()
+                                                .entry(tid)
+                                                .or_insert(0) += 1;
                                         }
                                         let (target_pid, target_ptr, target_cookie) =
                                             if tr.target_handle == 0 {
@@ -965,6 +972,20 @@ impl Device for BinderDevice {
                         }
                         rcons += 4;
                     }
+                    let in_sync_wait = waiting_reply
+                        || self
+                            .sync_wait_depth
+                            .irqsave_lock()
+                            .get(&tid)
+                            .copied()
+                            .unwrap_or(0)
+                            > 0;
+                    // Linux binder wait_for_proc_work invariant:
+                    // 1) Never piggyback an unrelated proc-queue BR_TRANSACTION onto
+                    //    BR_TRANSACTION_COMPLETE for oneway BC_TRANSACTION or BC_REPLY.
+                    // 2) While a thread is waiting for a synchronous BR_REPLY (in_sync_wait),
+                    //    only deliver its own reply_queues[tid] (replies + nested callbacks),
+                    //    never unrelated incoming transactions from queues[pid].
                     let pop_next = || -> Option<QueuedBinderMsg> {
                         if let Some(m) = self
                             .reply_queues
@@ -974,7 +995,7 @@ impl Device for BinderDevice {
                         {
                             return Some(m);
                         }
-                        if waiting_reply {
+                        if in_sync_wait || send_complete {
                             return None;
                         }
                         self.queues
@@ -983,11 +1004,12 @@ impl Device for BinderDevice {
                             .and_then(|q| q.pop_front())
                     };
                     let msg_sz = 4 + core::mem::size_of::<BinderTransactionData>();
-                    let can_deliver_msg = bwr.read_buffer != 0 && rcons + msg_sz <= rsize;
+                    let can_deliver_msg =
+                        bwr.read_buffer != 0 && rcons + msg_sz <= rsize && (in_sync_wait || !send_complete);
                     let mut next_msg = if can_deliver_msg { pop_next() } else { None };
                     // Wait cleanly with 10ms coarse sleep (avoids yield_me() AArch64 SMP bug
                     // and keeps timer iheap churn 5x lower than 2ms polling).
-                    if can_deliver_msg && next_msg.is_none() && (waiting_reply || rcons == 0) {
+                    if can_deliver_msg && next_msg.is_none() && (in_sync_wait || rcons == 0) {
                         for _ in 0..15 {
                             crate::scheduler::suspend_me_for::<()>(crate::time::Tick(10), None);
                             next_msg = pop_next();
@@ -999,7 +1021,15 @@ impl Device for BinderDevice {
                     if let Some(msg) = next_msg {
                         let sz = core::mem::size_of::<BinderTransactionData>();
                         if rcons + 4 + sz <= rsize && bwr.read_buffer != 0 {
-                            if !msg.is_reply {
+                            if msg.is_reply {
+                                let mut sw = self.sync_wait_depth.irqsave_lock();
+                                if let Some(d) = sw.get_mut(&tid) {
+                                    *d = d.saturating_sub(1);
+                                    if *d == 0 {
+                                        sw.remove(&tid);
+                                    }
+                                }
+                            } else {
                                 if let Some(ctid) = msg.caller_tid {
                                     self.reply_stacks
                                         .irqsave_lock()
