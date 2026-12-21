@@ -285,6 +285,28 @@ pub fn unix_dup(fd: i32) -> isize {
     new_fd as isize
 }
 
+pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
+    if newfd < UNIX_FD_BASE {
+        return LINUX_EBADF;
+    }
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let Some(orig) = tbl.sockets.get(&oldfd) else {
+        return LINUX_EBADF;
+    };
+    let cloned = UnixSocket {
+        bound_path: None,
+        listening: orig.listening,
+        is_logd: orig.is_logd,
+        nonblock: orig.nonblock,
+        accept_queue: VecDeque::new(),
+        rx: orig.rx.clone(),
+        tx: orig.tx.clone(),
+        peer_cred: orig.peer_cred,
+    };
+    tbl.sockets.insert(newfd, cloned);
+    newfd as isize
+}
+
 pub fn unix_close(fd: i32) -> isize {
     let mut tbl = UNIX_TABLE.irqsave_lock();
     if let Some(sock) = tbl.sockets.remove(&fd) {

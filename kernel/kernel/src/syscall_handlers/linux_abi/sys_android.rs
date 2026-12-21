@@ -1359,7 +1359,7 @@ pub mod sys_dup3 {
             return LINUX_EINVAL as usize;
         }
         if super::super::sys_unix_sock::is_unix_fd(oldfd) {
-            return super::super::sys_unix_sock::unix_dup(oldfd) as usize;
+            return super::super::sys_unix_sock::unix_dup3(oldfd, newfd) as usize;
         }
         let r = crate::syscall_handlers::vfs_syscalls::fcntl(oldfd, libc::F_DUPFD, newfd as usize);
         if r < 0 {
