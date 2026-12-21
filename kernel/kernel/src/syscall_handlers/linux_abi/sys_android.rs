@@ -140,7 +140,33 @@ pub mod sys_futex {
                     return LINUX_EAGAIN as usize;
                 }
                 tbl.entry(key).or_default().push(me);
-                let timed_out = scheduler::suspend_me_for(tick, Some(tbl));
+                let timed_out = if timeout.is_null() && key_tag == 22 && time::Tick::now().0 > 30000 {
+                    let probe_ticks = time::Tick((blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize) * 15);
+                    let probe_to = scheduler::suspend_me_for(probe_ticks, Some(tbl));
+                    if probe_to {
+                        let cur_now = unsafe { (*uaddr).load(Ordering::Acquire) };
+                        log::warn!(
+                            "futex_stall_15s: pid=22 tid={:#x} uaddr={:#x} expected={} cur={}",
+                            me_id,
+                            uaddr as usize,
+                            val,
+                            cur_now
+                        );
+                        let mut tbl2 = FUTEX_TABLE.irqsave_lock();
+                        if unsafe { (*uaddr).load(Ordering::Acquire) } != val {
+                            drop(tbl2);
+                            false
+                        } else {
+                            let me2 = scheduler::current_thread();
+                            tbl2.entry(key).or_default().push(me2);
+                            scheduler::suspend_me_for(time::Tick::MAX, Some(tbl2))
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    scheduler::suspend_me_for(tick, Some(tbl))
+                };
                 {
                     let mut tbl = FUTEX_TABLE.irqsave_lock();
                     if let Some(waiters) = tbl.get_mut(&key) {

@@ -487,20 +487,22 @@ pub mod sys_accept4 {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, _addr, *mut u8, _addrlen, *mut u32, _flags, i32);
-        for _ in 0..5 {
-            let popped = {
+        loop {
+            let (popped, nonblock) = {
                 let mut tbl = UNIX_TABLE.irqsave_lock();
                 match tbl.sockets.get_mut(&fd) {
-                    Some(s) => s.accept_queue.pop_front(),
+                    Some(s) => (s.accept_queue.pop_front(), s.nonblock),
                     None => return LINUX_EBADF as usize,
                 }
             };
             if let Some(peer_fd) = popped {
                 return peer_fd as usize;
             }
-            scheduler::suspend_me_for::<()>(time::Tick(2), None);
+            if nonblock {
+                return LINUX_EAGAIN as usize;
+            }
+            scheduler::suspend_me_for::<()>(time::Tick(5), None);
         }
-        LINUX_EAGAIN as usize
     }
 }
 
