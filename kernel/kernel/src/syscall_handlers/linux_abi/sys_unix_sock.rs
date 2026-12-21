@@ -85,7 +85,7 @@ impl UnixSocketTable {
     }
 
     fn alloc_fd(&mut self) -> Option<i32> {
-        const CAP: i32 = 2048;
+        const CAP: i32 = 32768;
         let start = (self.next_fd - UNIX_FD_BASE).rem_euclid(CAP);
         for i in 0..CAP {
             let candidate = UNIX_FD_BASE + ((start + i) % CAP);
