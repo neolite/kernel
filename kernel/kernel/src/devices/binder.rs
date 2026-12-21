@@ -298,7 +298,6 @@ pub struct BinderDevice {
     reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
     reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
     objects: SpinLock<BinderObjectTable>,
-    pending_refs: SpinLock<BTreeMap<u32, VecDeque<(u64, u64)>>>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
 
@@ -313,7 +312,6 @@ impl BinderDevice {
                 reply_queues: SpinLock::new(BTreeMap::new()),
                 reply_stacks: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
-                pending_refs: SpinLock::new(BTreeMap::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
             BINDER_DEVICES.irqsave_lock().insert(name, dev.clone());
@@ -383,15 +381,8 @@ impl BinderDevice {
                                 data[obj_off + 16..obj_off + 24].try_into().unwrap(),
                             );
                             if sender_pid != pid {
-                                let (node_id, is_new) =
+                                let (node_id, _is_new) =
                                     objs.get_or_create_node(sender_pid, ptr, cookie);
-                                if is_new {
-                                    self.pending_refs
-                                        .irqsave_lock()
-                                        .entry(sender_pid)
-                                        .or_default()
-                                        .push_back((ptr, cookie));
-                                }
                                 let handle = objs.get_or_create_handle(pid, node_id);
                                 let new_hdr = if hdr == BINDER_TYPE_BINDER {
                                     BINDER_TYPE_HANDLE
@@ -580,6 +571,7 @@ impl Device for BinderDevice {
                     let tid = current_binder_tid();
                     let mut send_complete = false;
                     let mut waiting_reply = false;
+                    let mut local_refs: Vec<(u64, u64)> = Vec::new();
 
                     // Process outgoing BC_* commands in write_buffer
                     let mut off = bwr.write_consumed as usize;
@@ -719,12 +711,12 @@ impl Device for BinderDevice {
                                                     .objects
                                                     .irqsave_lock()
                                                     .get_or_create_node(pid, ptr, cookie);
-                                                if is_new {
-                                                    self.pending_refs
-                                                        .irqsave_lock()
-                                                        .entry(pid)
-                                                        .or_default()
-                                                        .push_back((ptr, cookie));
+                                                if is_new
+                                                    && hdr == BINDER_TYPE_BINDER
+                                                    && ptr != 0
+                                                    && cookie != 0
+                                                {
+                                                    local_refs.push((ptr, cookie));
                                                 }
                                             } else if hdr == BINDER_TYPE_FD && obj_off + 24 <= payload.len()
                                             {
@@ -946,17 +938,13 @@ impl Device for BinderDevice {
                     // Deliver pending BR_* events into read_buffer
                     let mut rcons = 0usize;
                     let rsize = bwr.read_size as usize;
-                    // First deliver any pending BR_INCREFS + BR_ACQUIRE for nodes owned by this process
-                    // so IPCThreadState keeps exported HAL services (ConfigStore, IAllocator, IComposer) alive.
-                    while rcons + 40 <= rsize && bwr.read_buffer != 0 {
-                        let next_ref = self
-                            .pending_refs
-                            .irqsave_lock()
-                            .get_mut(&pid)
-                            .and_then(|q| q.pop_front());
-                        let Some((ptr, cookie)) = next_ref else {
+                    // First deliver any BR_INCREFS + BR_ACQUIRE for strong BINDER_TYPE_BINDER nodes
+                    // exported in THIS ioctl so the caller keeps exported HAL/Java services alive
+                    // without ever delivering a stale BR_ACQUIRE to another thread after drop.
+                    for (ptr, cookie) in local_refs {
+                        if rcons + 40 > rsize || bwr.read_buffer == 0 {
                             break;
-                        };
+                        }
                         unsafe {
                             let base = bwr.read_buffer as usize + rcons;
                             core::ptr::write_unaligned(base as *mut u32, BR_INCREFS);
