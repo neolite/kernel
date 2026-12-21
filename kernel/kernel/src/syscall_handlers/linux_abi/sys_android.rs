@@ -85,17 +85,29 @@ pub mod sys_futex {
         {
             return;
         }
-        let snapshot: Vec<(usize, Vec<usize>)> = {
+        let (snapshot, all_pid22): (Vec<(usize, Vec<usize>)>, Vec<(usize, Vec<usize>)>) = {
             let tbl = FUTEX_TABLE.irqsave_lock();
-            tbl.iter()
-                .filter(|((tag, _), ws)| *tag == 22 && ws.len() >= 4)
+            let all: Vec<(usize, Vec<usize>)> = tbl
+                .iter()
+                .filter(|((tag, _), ws)| *tag == 22 && !ws.is_empty())
                 .map(|((_, addr), ws)| (*addr, ws.iter().map(|w| Thread::id(&w.thread)).collect()))
-                .collect()
+                .collect();
+            let hot: Vec<(usize, Vec<usize>)> = all
+                .iter()
+                .filter(|(_, ws)| ws.len() >= 4)
+                .cloned()
+                .collect();
+            (hot, all)
         };
         if snapshot.is_empty() {
             return;
         }
-        log::warn!("futex_dump(pid=22, T={}s): {} keys", now / tps, snapshot.len());
+        log::warn!(
+            "futex_dump(pid=22, T={}s): {} hot / {} total keys",
+            now / tps,
+            snapshot.len(),
+            all_pid22.len()
+        );
         for &(addr, ref tids) in snapshot.iter().take(24) {
             let cur = unsafe { (*(addr as *const AtomicU32)).load(Ordering::Relaxed) };
             let next4 = if (addr & 0xfff) <= 0xff8 {
@@ -117,16 +129,76 @@ pub mod sys_futex {
                 tids.len(),
                 tids
             );
-            let owner = next4 as usize;
-            if (cur & 1) == 1 && owner > 0 && owner < 512 && tids.len() >= 1 {
+            let mut cur_owner = next4 as usize;
+            let mut cur_val = cur;
+            for hop in 0..5 {
+                if (cur_val & 1) != 1 || cur_owner == 0 || cur_owner >= 512 {
+                    break;
+                }
+                let th = LAST_SYSCALL_TH[cur_owner].load(Ordering::Relaxed);
+                let in_sc = LAST_SYSCALL_IN[cur_owner].load(Ordering::Acquire);
+                let nr = LAST_SYSCALL_NR[cur_owner].load(Ordering::Relaxed);
+                let arg0 = LAST_SYSCALL_ARG0[cur_owner].load(Ordering::Relaxed);
+                let live_key = all_pid22
+                    .iter()
+                    .find(|(_, ws)| ws.contains(&th))
+                    .map(|(a, ws)| (*a, ws.len()));
                 log::warn!(
-                    "    -> OWNER tid={} th={:#x} in_syscall={} last_nr={} arg0={:#x}",
-                    owner,
-                    LAST_SYSCALL_TH[owner].load(Ordering::Relaxed),
-                    LAST_SYSCALL_IN[owner].load(Ordering::Acquire),
-                    LAST_SYSCALL_NR[owner].load(Ordering::Relaxed),
-                    LAST_SYSCALL_ARG0[owner].load(Ordering::Relaxed)
+                    "    [hop {}] OWNER tid={} th={:#x} in_sc={} nr={} arg0={:#x} live_futex={:x?}",
+                    hop,
+                    cur_owner,
+                    th,
+                    in_sc,
+                    nr,
+                    arg0,
+                    live_key
                 );
+                if let Some((next_addr, _)) = live_key {
+                    let nv = unsafe { (*(next_addr as *const AtomicU32)).load(Ordering::Relaxed) };
+                    let n4 = if (next_addr & 0xfff) <= 0xff8 {
+                        unsafe { (*((next_addr + 4) as *const AtomicU32)).load(Ordering::Relaxed) }
+                    } else {
+                        0
+                    };
+                    log::warn!(
+                        "      -> waiting on {:#x}: cur={} next4={}",
+                        next_addr,
+                        nv,
+                        n4
+                    );
+                    if n4 as usize == cur_owner {
+                        break;
+                    }
+                    cur_val = nv;
+                    cur_owner = n4 as usize;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn wake_futex_waiter(w: Arc<FutexWaiter>) -> bool {
+        w.woken.store(true, Ordering::Release);
+        match scheduler::queue_ready_thread(thread::SUSPENDED, w.thread.clone()) {
+            Ok(()) => true,
+            Err(state) => {
+                let k = (
+                    w.key_tag.load(Ordering::Relaxed),
+                    w.key_addr.load(Ordering::Relaxed),
+                );
+                log::error!(
+                    "FUTEX_WAKE_FAILED key=({},{:#x}) th={:#x} state={:#x}",
+                    k.0,
+                    k.1,
+                    Thread::id(&w.thread),
+                    state
+                );
+                if state == thread::SUSPENDED {
+                    w.woken.store(false, Ordering::Release);
+                    FUTEX_TABLE.irqsave_lock().entry(k).or_default().push(w);
+                }
+                false
             }
         }
     }
@@ -153,8 +225,7 @@ pub mod sys_futex {
             let Some(w) = next_waiter else {
                 break;
             };
-            w.woken.store(true, Ordering::Release);
-            if scheduler::queue_ready_thread(thread::SUSPENDED, w.thread.clone()).is_ok() {
+            if wake_futex_waiter(w) {
                 woken += 1;
             }
         }
@@ -363,7 +434,7 @@ pub mod sys_futex {
 
                 let mut woken = 0usize;
                 for w in to_wake {
-                    if scheduler::queue_ready_thread(thread::SUSPENDED, w.thread.clone()).is_ok() {
+                    if wake_futex_waiter(w) {
                         woken += 1;
                     }
                 }

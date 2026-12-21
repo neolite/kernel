@@ -45,10 +45,13 @@ const BC_REPLY_SG: u32 = 0x4048_6312;
 
 const BR_TRANSACTION: u32 = 0x8040_7202;
 const BR_REPLY: u32 = 0x8040_7203;
+#[allow(dead_code)]
+const BR_DEAD_REPLY: u32 = 0x0000_7205;
 const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
 const BR_INCREFS: u32 = 0x8010_7207;
 const BR_ACQUIRE: u32 = 0x8010_7208;
 const BR_SPAWN_LOOPER: u32 = 0x0000_720d;
+const BR_FAILED_REPLY: u32 = 0x0000_7211;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -197,12 +200,14 @@ impl BinderObjectTable {
 
 struct QueuedBinderMsg {
     is_reply: bool,
+    is_failed_reply: bool,
     target_ptr: u64,
     target_cookie: u64,
     code: u32,
     flags: u32,
     sender_pid: i32,
     caller_tid: Option<u64>,
+    caller_chain: Vec<(u32, u64)>,
     payload: Vec<u8>,
     offsets: Vec<u8>,
     sg_buffers: Vec<SgBuffer>,
@@ -297,9 +302,10 @@ pub struct BinderDevice {
     context_mgr_pid: AtomicU32,
     queues: SpinLock<BTreeMap<u32, VecDeque<QueuedBinderMsg>>>,
     reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
-    reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
+    reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64, Vec<(u32, u64)>)>>>,
     sync_wait_depth: SpinLock<BTreeMap<u64, usize>>,
     spawned_loopers: SpinLock<BTreeMap<u32, usize>>,
+    max_threads: SpinLock<BTreeMap<u32, usize>>,
     objects: SpinLock<BinderObjectTable>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
@@ -316,6 +322,7 @@ impl BinderDevice {
                 reply_stacks: SpinLock::new(BTreeMap::new()),
                 sync_wait_depth: SpinLock::new(BTreeMap::new()),
                 spawned_loopers: SpinLock::new(BTreeMap::new()),
+                max_threads: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
@@ -561,8 +568,15 @@ impl Device for BinderDevice {
                 log::info!("binder({}): ioctl {:#x} ok (context_mgr pid={})", self.name, request, pid);
                 Ok(())
             }
-            BINDER_SET_MAX_THREADS
-            | BINDER_SET_IDLE_TIMEOUT
+            BINDER_SET_MAX_THREADS => {
+                if arg != 0 {
+                    let req = unsafe { core::ptr::read_unaligned(arg as *const u32) } as usize;
+                    let pid = current_binder_pid();
+                    self.max_threads.irqsave_lock().insert(pid, req.clamp(1, 12));
+                }
+                Ok(())
+            }
+            BINDER_SET_IDLE_TIMEOUT
             | BINDER_SET_IDLE_PRIORITY
             | BINDER_ENABLE_ONEWAY_SPAM_DETECTION
             | BINDER_THREAD_EXIT => {
@@ -814,7 +828,7 @@ impl Device for BinderDevice {
                                             .irqsave_lock()
                                             .get_mut(&tid)
                                             .and_then(|s| s.pop());
-                                        if let Some((caller_pid, caller_tid)) = caller {
+                                        if let Some((caller_pid, caller_tid, _chain)) = caller {
                                             log::info!(
                                                 "binder({}): BC_REPLY pid={} -> pid={} tid={} code={} len={} off={} sg={}",
                                                 self.name,
@@ -830,12 +844,14 @@ impl Device for BinderDevice {
                                             rqs.entry(caller_tid).or_default().push_back(
                                                 QueuedBinderMsg {
                                                     is_reply: true,
+                                                    is_failed_reply: false,
                                                     target_ptr: 0,
                                                     target_cookie: 0,
                                                     code: tr.code,
                                                     flags: tr.flags,
                                                     sender_pid: pid as i32,
                                                     caller_tid: None,
+                                                    caller_chain: Vec::new(),
                                                     payload,
                                                     offsets,
                                                     sg_buffers,
@@ -845,14 +861,6 @@ impl Device for BinderDevice {
                                         }
                                     } else {
                                         let is_oneway = (tr.flags & 0x01) != 0;
-                                        if !is_oneway {
-                                            waiting_reply = true;
-                                            *self
-                                                .sync_wait_depth
-                                                .irqsave_lock()
-                                                .entry(tid)
-                                                .or_insert(0) += 1;
-                                        }
                                         let (target_pid, target_ptr, target_cookie) =
                                             if tr.target_handle == 0 {
                                                 (self.context_mgr_pid.load(Ordering::SeqCst), 0, 0)
@@ -877,9 +885,66 @@ impl Device for BinderDevice {
                                             olen,
                                             sg_buffers.len()
                                         );
-                                        if target_pid != 0 {
+                                        if target_pid == 0 {
+                                            if !is_oneway {
+                                                log::warn!(
+                                                    "binder({}): unresolved sync BC_TRANSACTION pid={} h={} code={} -> BR_FAILED_REPLY",
+                                                    self.name,
+                                                    pid,
+                                                    tr.target_handle,
+                                                    tr.code
+                                                );
+                                                self.reply_queues
+                                                    .irqsave_lock()
+                                                    .entry(tid)
+                                                    .or_default()
+                                                    .push_back(QueuedBinderMsg {
+                                                        is_reply: true,
+                                                        is_failed_reply: true,
+                                                        target_ptr: 0,
+                                                        target_cookie: 0,
+                                                        code: 0,
+                                                        flags: 0,
+                                                        sender_pid: 0,
+                                                        caller_tid: None,
+                                                        caller_chain: Vec::new(),
+                                                        payload: Vec::new(),
+                                                        offsets: Vec::new(),
+                                                        sg_buffers: Vec::new(),
+                                                        pending_fds: Vec::new(),
+                                                    });
+                                            }
+                                        } else {
+                                            let mut caller_chain = Vec::new();
+                                            let nested_target_tid = if !is_oneway {
+                                                waiting_reply = true;
+                                                *self
+                                                    .sync_wait_depth
+                                                    .irqsave_lock()
+                                                    .entry(tid)
+                                                    .or_insert(0) += 1;
+                                                if let Some(top_chain) = self
+                                                    .reply_stacks
+                                                    .irqsave_lock()
+                                                    .get(&tid)
+                                                    .and_then(|s| s.last())
+                                                    .map(|(_, _, ch)| ch.clone())
+                                                {
+                                                    caller_chain = top_chain;
+                                                }
+                                                let found = caller_chain
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|&&(cpid, _)| cpid == target_pid)
+                                                    .map(|&(_, ctid)| ctid);
+                                                caller_chain.push((pid, tid));
+                                                found
+                                            } else {
+                                                None
+                                            };
                                             let msg = QueuedBinderMsg {
                                                 is_reply: false,
+                                                is_failed_reply: false,
                                                 target_ptr,
                                                 target_cookie,
                                                 code: tr.code,
@@ -890,23 +955,11 @@ impl Device for BinderDevice {
                                                 } else {
                                                     Some(tid)
                                                 },
+                                                caller_chain,
                                                 payload,
                                                 offsets,
                                                 sg_buffers,
                                                 pending_fds,
-                                            };
-                                            // Linux binder nested-transaction routing: if `tid` is
-                                            // currently serving a sync call from `(target_pid, ctid)`,
-                                            // deliver this callback to `ctid` (same waiting thread).
-                                            let nested_target_tid = if !is_oneway {
-                                                self.reply_stacks
-                                                    .irqsave_lock()
-                                                    .get(&tid)
-                                                    .and_then(|s| s.last().copied())
-                                                    .filter(|&(cpid, _)| cpid == target_pid)
-                                                    .map(|(_, ctid)| ctid)
-                                            } else {
-                                                None
                                             };
                                             if let Some(target_tid) = nested_target_tid {
                                                 self.reply_queues
@@ -937,12 +990,7 @@ impl Device for BinderDevice {
                                 off = (off + 12).min(wsize)
                             }
                             BC_REGISTER_LOOPER | BC_ENTER_LOOPER => {
-                                let mut sl = self.spawned_loopers.irqsave_lock();
-                                let cnt = sl.entry(pid).or_insert(0);
-                                if *cnt < 4 {
-                                    *cnt += 1;
-                                    spawn_looper = true;
-                                }
+                                spawn_looper = true;
                             }
                             BC_EXIT_LOOPER => {}
                             _ => {
@@ -976,13 +1024,24 @@ impl Device for BinderDevice {
                         rcons += 40;
                     }
                     if spawn_looper && rcons + 4 <= rsize && bwr.read_buffer != 0 {
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                (bwr.read_buffer as usize + rcons) as *mut u32,
-                                BR_SPAWN_LOOPER,
-                            );
+                        let max_t = self
+                            .max_threads
+                            .irqsave_lock()
+                            .get(&pid)
+                            .copied()
+                            .unwrap_or(4);
+                        let mut sl = self.spawned_loopers.irqsave_lock();
+                        let cnt = sl.entry(pid).or_insert(0);
+                        if *cnt < max_t {
+                            *cnt += 1;
+                            unsafe {
+                                core::ptr::write_unaligned(
+                                    (bwr.read_buffer as usize + rcons) as *mut u32,
+                                    BR_SPAWN_LOOPER,
+                                );
+                            }
+                            rcons += 4;
                         }
-                        rcons += 4;
                     }
                     if send_complete && rcons + 4 <= rsize && bwr.read_buffer != 0 {
                         unsafe {
@@ -1001,10 +1060,17 @@ impl Device for BinderDevice {
                             .copied()
                             .unwrap_or(0)
                             > 0;
+                    let serving_sync = self
+                        .reply_stacks
+                        .irqsave_lock()
+                        .get(&tid)
+                        .is_some_and(|s| !s.is_empty());
+                    let wait_for_proc_work = !in_sync_wait && !serving_sync && !send_complete;
                     // Linux binder wait_for_proc_work invariant:
                     // 1) Never piggyback an unrelated proc-queue BR_TRANSACTION onto
                     //    BR_TRANSACTION_COMPLETE for oneway BC_TRANSACTION or BC_REPLY.
-                    // 2) While a thread is waiting for a synchronous BR_REPLY (in_sync_wait),
+                    // 2) While a thread is waiting for a synchronous BR_REPLY (in_sync_wait)
+                    //    or currently serving an incoming sync call (serving_sync),
                     //    only deliver its own reply_queues[tid] (replies + nested callbacks),
                     //    never unrelated incoming transactions from queues[pid].
                     let pop_next = || -> Option<QueuedBinderMsg> {
@@ -1016,7 +1082,7 @@ impl Device for BinderDevice {
                         {
                             return Some(m);
                         }
-                        if in_sync_wait || send_complete {
+                        if !wait_for_proc_work {
                             return None;
                         }
                         self.queues
@@ -1025,8 +1091,14 @@ impl Device for BinderDevice {
                             .and_then(|q| q.pop_front())
                     };
                     let msg_sz = 4 + core::mem::size_of::<BinderTransactionData>();
-                    let can_deliver_msg =
-                        bwr.read_buffer != 0 && rcons + msg_sz <= rsize && (in_sync_wait || !send_complete);
+                    let has_reply_ready = self
+                        .reply_queues
+                        .irqsave_lock()
+                        .get(&tid)
+                        .is_some_and(|q| !q.is_empty());
+                    let can_deliver_msg = bwr.read_buffer != 0
+                        && rcons + msg_sz <= rsize
+                        && (in_sync_wait || has_reply_ready || wait_for_proc_work);
                     let mut next_msg = if can_deliver_msg { pop_next() } else { None };
                     // Wait cleanly with 10ms coarse sleep (avoids yield_me() AArch64 SMP bug
                     // and keeps timer iheap churn 5x lower than 2ms polling).
@@ -1040,6 +1112,17 @@ impl Device for BinderDevice {
                         }
                     }
                     if let Some(msg) = next_msg {
+                        if msg.is_failed_reply {
+                            if rcons + 4 <= rsize && bwr.read_buffer != 0 {
+                                unsafe {
+                                    core::ptr::write_unaligned(
+                                        (bwr.read_buffer as usize + rcons) as *mut u32,
+                                        BR_FAILED_REPLY,
+                                    );
+                                }
+                                rcons += 4;
+                            }
+                        } else {
                         let sz = core::mem::size_of::<BinderTransactionData>();
                         if rcons + 4 + sz <= rsize && bwr.read_buffer != 0 {
                             if msg.is_reply {
@@ -1056,7 +1139,7 @@ impl Device for BinderDevice {
                                         .irqsave_lock()
                                         .entry(tid)
                                         .or_default()
-                                        .push((msg.sender_pid as u32, ctid));
+                                        .push((msg.sender_pid as u32, ctid, msg.caller_chain));
                                 }
                             }
                             let payload_len = msg.payload.len() as u64;
@@ -1105,6 +1188,7 @@ impl Device for BinderDevice {
                                 );
                             }
                             rcons += 4 + sz;
+                        }
                         }
                     }
                     bwr.read_consumed = rcons as u64;
