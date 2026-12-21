@@ -333,7 +333,7 @@ pub mod sys_openat {
                 0o666,
             );
             if fd < 0 {
-                return LINUX_ENOENT as usize;
+                return fd as usize;
             }
             record_fd_path(fd, &name);
             return fd as usize;
@@ -342,7 +342,7 @@ pub mod sys_openat {
             let real = b"/system/etc/android_properties.bin\0";
             let fd = vfs_syscalls::open(real.as_ptr() as *const c_char, libc::O_RDONLY, 0);
             if fd < 0 {
-                return LINUX_ENOENT as usize;
+                return fd as usize;
             }
             record_fd_path(fd, "/system/etc/android_properties.bin");
             return fd as usize;
@@ -357,9 +357,8 @@ pub mod sys_openat {
                 let fd = vfs_syscalls::open(nul.as_ptr() as *const c_char, bk_flags, mode);
                 if fd >= 0 {
                     record_fd_path(fd, &full);
-                    return fd as usize;
                 }
-                return LINUX_ENOENT as usize;
+                return fd as usize;
             }
             return LINUX_ENOENT as usize;
         } else {
@@ -369,13 +368,17 @@ pub mod sys_openat {
             log::info!("linux_abi: openat({}) -> fd={}", path_str, fd);
         }
         if fd < 0 {
-            if (path_str.ends_with(".so") && !path_str.contains("libld_preload"))
+            // VFS already returns a negative errno. File.createNewFile() relies on
+            // EEXIST for O_EXCL to distinguish an existing file from an I/O error.
+            if fd == -libc::EEXIST && (bk_flags & libc::O_EXCL) != 0 {
+                log::debug!("linux_abi: exclusive create found existing file");
+            } else if (path_str.ends_with(".so") && !path_str.contains("libld_preload"))
                 || path_str.contains("config")
                 || path_str.contains("public.libraries")
             {
-                log::info!("linux_abi: missing file: {}", path_str);
+                log::info!("linux_abi: open failed: {} errno={}", path_str, fd);
             }
-            return LINUX_ENOENT as usize;
+            return fd as usize;
         }
         record_fd_path(fd, path_str);
         fd as usize
