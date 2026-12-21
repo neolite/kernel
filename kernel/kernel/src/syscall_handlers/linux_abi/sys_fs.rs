@@ -160,7 +160,64 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
         "/proc/self/cmdline" | "/proc/1/cmdline" => {
             write_synthetic_dev_file(b"/dev/.proc_cmdline\0", b"dalvikvm64\0")
         }
-        _ => None,
+        _ => {
+            // Dynamic /proc/<pid>/{stat,status,cmdline,oom_score_adj,comm} and /proc/self/*
+            // Required by Android ActivityManagerService.isProcessAliveLocked() & Process.getUidForPid().
+            if let Some(rest) = path.strip_prefix("/proc/") {
+                if let Some((pid_part, leaf)) = rest.split_once('/') {
+                    let (linux_pid, kernel_pid) = if pid_part == "self" || pid_part == "thread-self" {
+                        #[cfg(enable_process)]
+                        let kp = crate::process::current_process()
+                            .map(|p| p.pid().0 as u32)
+                            .unwrap_or(1);
+                        #[cfg(not(enable_process))]
+                        let kp = 1u32;
+                        let lp = if kp > 1 { kp - 1 } else { kp };
+                        (lp, kp)
+                    } else if let Ok(lp) = pid_part.parse::<u32>() {
+                        // In BlueOS, user PID 1 is kernel ProcessId 2, so kernel_pid = lp + 1.
+                        (lp, lp.saturating_add(1))
+                    } else {
+                        return None;
+                    };
+                    match leaf {
+                        "stat" => {
+                            let info = alloc::format!(
+                                "{} (android) S 1 {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 1048576 256 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                                linux_pid, linux_pid, linux_pid
+                            );
+                            let dev_path = alloc::format!("/dev/.proc_stat_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), info.as_bytes());
+                        }
+                        "status" => {
+                            let c = super::sys_basic::creds_of_pid(kernel_pid);
+                            let info = alloc::format!(
+                                "Name:\tandroid\nState:\tS (sleeping)\nTgid:\t{}\nPid:\t{}\nPPid:\t1\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
+                                linux_pid, linux_pid,
+                                c.uid, c.euid, c.suid, c.euid,
+                                c.gid, c.egid, c.sgid, c.egid
+                            );
+                            let dev_path = alloc::format!("/dev/.proc_status_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), info.as_bytes());
+                        }
+                        "cmdline" => {
+                            let dev_path = alloc::format!("/dev/.proc_cmdline_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), b"android\0");
+                        }
+                        "comm" => {
+                            let dev_path = alloc::format!("/dev/.proc_comm_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), b"android\n");
+                        }
+                        "oom_score_adj" => {
+                            let dev_path = alloc::format!("/dev/.proc_oom_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), b"0\n");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
