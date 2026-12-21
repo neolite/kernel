@@ -40,19 +40,32 @@ struct LinuxInputAbsinfo {
 
 static EVENT_QUEUE: SpinLock<VecDeque<LinuxInputEvent>> = SpinLock::new(VecDeque::new());
 
+struct TouchState {
+    width: i32,
+    height: i32,
+    cur_x: i32,
+    cur_y: i32,
+    touching: bool,
+    tracking_id: i32,
+}
+
+static TOUCH_STATE: SpinLock<TouchState> = SpinLock::new(TouchState {
+    width: 1280,
+    height: 800,
+    cur_x: 0,
+    cur_y: 0,
+    touching: false,
+    tracking_id: 1,
+});
+
 pub fn has_pending_events() -> bool {
     #[cfg(virtio)]
     crate::devices::virtio::poll_virtio_input();
     !EVENT_QUEUE.irqsave_lock().is_empty()
 }
 
-pub fn push_event(type_: u16, code: u16, value: i32) {
-    let ticks = crate::time::Tick::now().0 as u64;
-    let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64;
-    let tv_sec = (ticks / tps) as i64;
-    let tv_usec = ((ticks % tps) * 1_000_000 / tps) as i64;
-    let mut q = EVENT_QUEUE.irqsave_lock();
-    if q.len() < 256 {
+fn push_raw(q: &mut VecDeque<LinuxInputEvent>, tv_sec: i64, tv_usec: i64, type_: u16, code: u16, value: i32) {
+    if q.len() < 512 {
         q.push_back(LinuxInputEvent {
             tv_sec,
             tv_usec,
@@ -60,6 +73,78 @@ pub fn push_event(type_: u16, code: u16, value: i32) {
             code,
             value,
         });
+    }
+}
+
+pub fn push_event(type_: u16, code: u16, value: i32) {
+    let ticks = crate::time::Tick::now().0 as u64;
+    let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64;
+    let tv_sec = (ticks / tps) as i64;
+    let tv_usec = ((ticks % tps) * 1_000_000 / tps) as i64;
+
+    // Translate QEMU virtio-tablet-device (ABS_X/Y 0..32767 + BTN_LEFT 0x110)
+    // into Linux Multi-Touch Protocol B events expected by Android MultiTouchInputMapper.
+    const EV_SYN: u16 = 0;
+    const EV_KEY: u16 = 1;
+    const EV_ABS: u16 = 3;
+    const SYN_REPORT: u16 = 0;
+    const BTN_LEFT: u16 = 0x110;
+    const BTN_TOUCH: u16 = 0x14a;
+    const ABS_X: u16 = 0;
+    const ABS_Y: u16 = 1;
+    const ABS_MT_SLOT: u16 = 47;
+    const ABS_MT_POSITION_X: u16 = 53;
+    const ABS_MT_POSITION_Y: u16 = 54;
+    const ABS_MT_TRACKING_ID: u16 = 57;
+
+    let mut st = TOUCH_STATE.irqsave_lock();
+    let mut q = EVENT_QUEUE.irqsave_lock();
+    match (type_, code) {
+        (EV_ABS, ABS_X) => {
+            let x = ((value.clamp(0, 32767) as i64) * ((st.width - 1).max(1) as i64) / 32767) as i32;
+            st.cur_x = x;
+            if st.touching {
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_X, x);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, x);
+            }
+        }
+        (EV_ABS, ABS_Y) => {
+            let y = ((value.clamp(0, 32767) as i64) * ((st.height - 1).max(1) as i64) / 32767) as i32;
+            st.cur_y = y;
+            if st.touching {
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_Y, y);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, y);
+            }
+        }
+        (EV_KEY, BTN_LEFT) | (EV_KEY, BTN_TOUCH) => {
+            if value != 0 && !st.touching {
+                st.touching = true;
+                let tid = st.tracking_id;
+                st.tracking_id = st.tracking_id.wrapping_add(1).max(1);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_SLOT, 0);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_TRACKING_ID, tid);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_X, st.cur_x);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_Y, st.cur_y);
+                push_raw(&mut q, tv_sec, tv_usec, EV_KEY, BTN_TOUCH, 1);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, st.cur_x);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, st.cur_y);
+                push_raw(&mut q, tv_sec, tv_usec, EV_SYN, SYN_REPORT, 0);
+            } else if value == 0 && st.touching {
+                st.touching = false;
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_SLOT, 0);
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_TRACKING_ID, -1);
+                push_raw(&mut q, tv_sec, tv_usec, EV_KEY, BTN_TOUCH, 0);
+                push_raw(&mut q, tv_sec, tv_usec, EV_SYN, SYN_REPORT, 0);
+            }
+        }
+        (EV_SYN, SYN_REPORT) => {
+            if st.touching {
+                push_raw(&mut q, tv_sec, tv_usec, EV_SYN, SYN_REPORT, 0);
+            }
+        }
+        _ => {
+            push_raw(&mut q, tv_sec, tv_usec, type_, code, value);
+        }
     }
 }
 
@@ -72,6 +157,11 @@ pub struct EvdevDevice {
 
 impl EvdevDevice {
     pub fn register_default(width: i32, height: i32) {
+        {
+            let mut st = TOUCH_STATE.irqsave_lock();
+            st.width = width;
+            st.height = height;
+        }
         let dev = Arc::new(Self {
             name: String::from("input/event0"),
             id: DeviceId::new(INPUT_MAJOR, EVDEV_MINOR_BASE),
