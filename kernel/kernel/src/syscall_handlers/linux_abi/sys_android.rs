@@ -73,7 +73,25 @@ pub mod sys_futex {
         log::warn!("futex_dump(pid=22, T={}s): {} keys", now / tps, snapshot.len());
         for &(addr, ref tids) in snapshot.iter().take(24) {
             let cur = unsafe { (*(addr as *const AtomicU32)).load(Ordering::Relaxed) };
-            log::warn!("  uaddr={:#x} cur={} waiters({})={:x?}", addr, cur, tids.len(), tids);
+            let next4 = if (addr & 0xfff) <= 0xff8 {
+                unsafe { (*((addr + 4) as *const AtomicU32)).load(Ordering::Relaxed) }
+            } else {
+                0
+            };
+            let next8 = if (addr & 0xfff) <= 0xff4 {
+                unsafe { (*((addr + 8) as *const AtomicU32)).load(Ordering::Relaxed) }
+            } else {
+                0
+            };
+            log::warn!(
+                "  uaddr={:#x} cur={} next4={} next8={} waiters({})={:x?}",
+                addr,
+                cur,
+                next4,
+                next8,
+                tids.len(),
+                tids
+            );
         }
     }
 
