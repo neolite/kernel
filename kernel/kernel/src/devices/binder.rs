@@ -1037,12 +1037,17 @@ impl Device for BinderDevice {
                             );
                             #[cfg(not(all(enable_syscall, syscall_mode = "linux_abi")))]
                             let sender_euid = 0u32;
+                            let linux_sender_pid = if msg.sender_pid > 1 {
+                                msg.sender_pid - 1
+                            } else {
+                                msg.sender_pid
+                            };
                             let tr = BinderTransactionData {
                                 target_handle: msg.target_ptr,
                                 cookie: msg.target_cookie,
                                 code: msg.code,
                                 flags: msg.flags,
-                                sender_pid: msg.sender_pid,
+                                sender_pid: linux_sender_pid,
                                 sender_euid,
                                 data_size: payload_len,
                                 offsets_size: offsets_len,

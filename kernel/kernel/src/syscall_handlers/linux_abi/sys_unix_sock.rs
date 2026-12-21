@@ -65,7 +65,8 @@ fn current_peer_cred() -> (i32, u32, u32) {
     #[cfg(not(enable_process))]
     let pid = 1u32;
     let c = super::sys_basic::creds_of_pid(pid);
-    (pid as i32, c.euid, c.egid)
+    let linux_pid = if pid > 1 { (pid - 1) as i32 } else { pid as i32 };
+    (linux_pid, c.euid, c.egid)
 }
 
 struct UnixSocketTable {
