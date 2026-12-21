@@ -183,7 +183,25 @@ pub mod sys_futex {
                 }
             }
             // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
-            1 | 10 => futex_wake_key(key, val as usize),
+            1 | 10 => {
+                let mut woken = futex_wake_key(key, val as usize);
+                let alt_tag = if key_tag == 0 {
+                    #[cfg(enable_process)]
+                    {
+                        crate::process::current_process().map_or(0, |p| p.pid().0 as usize)
+                    }
+                    #[cfg(not(enable_process))]
+                    {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if alt_tag != key_tag && woken < (val as usize) {
+                    woken += futex_wake_key((alt_tag, uaddr as usize), (val as usize) - woken);
+                }
+                woken
+            }
             // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4) — used by ART ConditionVariable::Broadcast!
             3 | 4 => {
                 if cmd == 4 {
@@ -193,14 +211,35 @@ pub mod sys_futex {
                         return LINUX_EAGAIN as usize;
                     }
                 }
-                let n1 = futex_wake_key(key, usize::MAX);
+                let mut n1 = futex_wake_key(key, usize::MAX);
+                let alt_tag = if key_tag == 0 {
+                    #[cfg(enable_process)]
+                    {
+                        crate::process::current_process().map_or(0, |p| p.pid().0 as usize)
+                    }
+                    #[cfg(not(enable_process))]
+                    {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if alt_tag != key_tag {
+                    n1 += futex_wake_key((alt_tag, uaddr as usize), usize::MAX);
+                }
                 let uaddr2 = ctx.args[4];
                 if uaddr2 != 0 {
                     let _ = futex_wake_key((key_tag, uaddr2), usize::MAX);
+                    if alt_tag != key_tag {
+                        let _ = futex_wake_key((alt_tag, uaddr2), usize::MAX);
+                    }
                 }
                 n1
             }
-            _ => LINUX_ENOSYS as usize,
+            other => {
+                log::warn!("sys_futex: unimplemented cmd={} op={:#x} uaddr={:#x}", other, op, uaddr as usize);
+                LINUX_ENOSYS as usize
+            }
         }
     }
 }
