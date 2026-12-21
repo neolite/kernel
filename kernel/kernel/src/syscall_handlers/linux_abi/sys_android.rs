@@ -88,10 +88,13 @@ pub mod sys_futex {
         let snapshot: Vec<(usize, Vec<usize>)> = {
             let tbl = FUTEX_TABLE.irqsave_lock();
             tbl.iter()
-                .filter(|((tag, _), ws)| *tag == 22 && !ws.is_empty())
+                .filter(|((tag, _), ws)| *tag == 22 && ws.len() >= 4)
                 .map(|((_, addr), ws)| (*addr, ws.iter().map(|w| Thread::id(&w.thread)).collect()))
                 .collect()
         };
+        if snapshot.is_empty() {
+            return;
+        }
         log::warn!("futex_dump(pid=22, T={}s): {} keys", now / tps, snapshot.len());
         for &(addr, ref tids) in snapshot.iter().take(24) {
             let cur = unsafe { (*(addr as *const AtomicU32)).load(Ordering::Relaxed) };

@@ -48,6 +48,7 @@ const BR_REPLY: u32 = 0x8040_7203;
 const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
 const BR_INCREFS: u32 = 0x8010_7207;
 const BR_ACQUIRE: u32 = 0x8010_7208;
+const BR_SPAWN_LOOPER: u32 = 0x0000_720d;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -298,6 +299,7 @@ pub struct BinderDevice {
     reply_queues: SpinLock<BTreeMap<u64, VecDeque<QueuedBinderMsg>>>,
     reply_stacks: SpinLock<BTreeMap<u64, Vec<(u32, u64)>>>,
     sync_wait_depth: SpinLock<BTreeMap<u64, usize>>,
+    spawned_loopers: SpinLock<BTreeMap<u32, usize>>,
     objects: SpinLock<BinderObjectTable>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
@@ -313,6 +315,7 @@ impl BinderDevice {
                 reply_queues: SpinLock::new(BTreeMap::new()),
                 reply_stacks: SpinLock::new(BTreeMap::new()),
                 sync_wait_depth: SpinLock::new(BTreeMap::new()),
+                spawned_loopers: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
@@ -573,6 +576,7 @@ impl Device for BinderDevice {
                     let tid = current_binder_tid();
                     let mut send_complete = false;
                     let mut waiting_reply = false;
+                    let mut spawn_looper = false;
                     let mut local_refs: Vec<(u64, u64)> = Vec::new();
 
                     // Process outgoing BC_* commands in write_buffer
@@ -932,7 +936,15 @@ impl Device for BinderDevice {
                             BC_REQUEST_DEATH_NOTIFICATION | BC_CLEAR_DEATH_NOTIFICATION => {
                                 off = (off + 12).min(wsize)
                             }
-                            BC_REGISTER_LOOPER | BC_ENTER_LOOPER | BC_EXIT_LOOPER => {}
+                            BC_REGISTER_LOOPER | BC_ENTER_LOOPER => {
+                                let mut sl = self.spawned_loopers.irqsave_lock();
+                                let cnt = sl.entry(pid).or_insert(0);
+                                if *cnt < 4 {
+                                    *cnt += 1;
+                                    spawn_looper = true;
+                                }
+                            }
+                            BC_EXIT_LOOPER => {}
                             _ => {
                                 log::warn!("binder({}): unknown BC cmd {:#x}", self.name, cmd);
                                 off = wsize;
@@ -962,6 +974,15 @@ impl Device for BinderDevice {
                             core::ptr::write_unaligned((base + 32) as *mut u64, cookie);
                         }
                         rcons += 40;
+                    }
+                    if spawn_looper && rcons + 4 <= rsize && bwr.read_buffer != 0 {
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                (bwr.read_buffer as usize + rcons) as *mut u32,
+                                BR_SPAWN_LOOPER,
+                            );
+                        }
+                        rcons += 4;
                     }
                     if send_complete && rcons + 4 <= rsize && bwr.read_buffer != 0 {
                         unsafe {
