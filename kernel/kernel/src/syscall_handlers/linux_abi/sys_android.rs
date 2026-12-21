@@ -17,42 +17,56 @@ struct LinuxTimespec {
     tv_nsec: i64,
 }
 
+const REALTIME_EPOCH_SECS: i64 = 1_767_225_600;
+
 pub mod sys_futex {
     use super::*;
-    use alloc::{collections::BTreeMap, vec::Vec};
+    use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+    use core::sync::atomic::{AtomicBool, AtomicUsize};
     use crate::sync::SpinLock;
     use crate::thread::{self, Thread, ThreadNode};
 
+    const FUTEX_PRIVATE_FLAG: i32 = 128;
+    const FUTEX_CLOCK_REALTIME: i32 = 256;
+    const FUTEX_CMD_MASK: i32 = !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
+
+    struct FutexWaiter {
+        thread: ThreadNode,
+        bitset: u32,
+        key_tag: AtomicUsize,
+        key_addr: AtomicUsize,
+        woken: AtomicBool,
+    }
+
     // Dedicated futex wait table completely isolated from kernel SYNC_ENTRIES / SW_TIMER_WORKER.
-    static FUTEX_TABLE: SpinLock<BTreeMap<(usize, usize), Vec<ThreadNode>>> =
+    static FUTEX_TABLE: SpinLock<BTreeMap<(usize, usize), Vec<Arc<FutexWaiter>>>> =
         SpinLock::new(BTreeMap::new());
 
-    fn futex_wake_key(key: (usize, usize), max_wake: usize) -> usize {
+    fn futex_wake_key(key: (usize, usize), max_wake: usize, bitset: u32) -> usize {
         if max_wake == 0 {
             return 0;
         }
         let mut woken = 0usize;
         while woken < max_wake {
-            let next_thread = {
+            let next_waiter = {
                 let mut tbl = FUTEX_TABLE.irqsave_lock();
                 if let Some(waiters) = tbl.get_mut(&key) {
-                    let t = if waiters.is_empty() {
-                        None
-                    } else {
-                        Some(waiters.remove(0))
-                    };
+                    let pos = waiters.iter().position(|w| (w.bitset & bitset) != 0);
+                    let w = pos.map(|i| waiters.remove(i));
                     if waiters.is_empty() {
                         tbl.remove(&key);
                     }
-                    t
+                    w
                 } else {
                     None
                 }
             };
-            let Some(t) = next_thread else {
+            let Some(w) = next_waiter else {
                 break;
             };
-            if scheduler::queue_ready_thread(thread::SUSPENDED, t).is_ok() {
+            w.woken.store(true, Ordering::Release);
+            if scheduler::queue_ready_thread(thread::SUSPENDED, w.thread.clone()).is_ok() {
                 woken += 1;
             }
         }
@@ -79,8 +93,9 @@ pub mod sys_futex {
         if ((uaddr as usize) & 3) != 0 {
             return LINUX_EINVAL as usize;
         }
-        let cmd = op & 0x7f;
-        let is_private = (op & 0x80) != 0;
+        let cmd = op & FUTEX_CMD_MASK;
+        let is_private = (op & FUTEX_PRIVATE_FLAG) != 0;
+        let is_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
         let key_tag = if is_private {
             #[cfg(enable_process)]
             {
@@ -97,35 +112,54 @@ pub mod sys_futex {
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
+                let bitset = if cmd == 9 {
+                    let mask = ctx.args[5] as u32;
+                    if mask == 0 {
+                        return LINUX_EINVAL as usize;
+                    }
+                    mask
+                } else {
+                    FUTEX_BITSET_MATCH_ANY
+                };
+
+                let mut expired_before_wait = false;
                 let tick = if !timeout.is_null() {
                     let ts = unsafe { core::ptr::read(timeout) };
+                    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+                        return LINUX_EINVAL as usize;
+                    }
                     let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64;
                     let ms = if cmd == 9 {
                         // FUTEX_WAIT_BITSET uses absolute timestamp.
-                        let now_ticks = time::Tick::now().0 as u64;
-                        let now_ms = now_ticks.saturating_mul(1000) / tps;
-                        let target_ms = if ts.tv_sec > 1_000_000_000 {
-                            // FUTEX_CLOCK_REALTIME: treat relative to boot epoch (1700000000s)
-                            let sec_since_boot = (ts.tv_sec - 1_700_000_000).max(0) as u64;
+                        let now_us = time::Tick::now().as_micros() as u64;
+                        let now_ms = now_us / 1000;
+                        let target_ms = if is_realtime || ts.tv_sec >= REALTIME_EPOCH_SECS {
+                            let sec_since_boot = (ts.tv_sec - REALTIME_EPOCH_SECS).max(0) as u64;
                             sec_since_boot
                                 .saturating_mul(1000)
-                                .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                                .saturating_add((ts.tv_nsec as u64) / 1_000_000)
                         } else {
-                            (ts.tv_sec.max(0) as u64)
+                            (ts.tv_sec as u64)
                                 .saturating_mul(1000)
-                                .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                                .saturating_add((ts.tv_nsec as u64) / 1_000_000)
                         };
                         if target_ms <= now_ms {
-                            return (-110isize) as usize; // -ETIMEDOUT
+                            expired_before_wait = true;
+                            0
+                        } else {
+                            target_ms - now_ms
                         }
-                        target_ms - now_ms
                     } else {
-                        (ts.tv_sec.max(0) as u64)
+                        (ts.tv_sec as u64)
                             .saturating_mul(1000)
-                            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+                            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
                     };
-                    let ticks = (ms.saturating_mul(tps) / 1000).max(1) as usize;
-                    time::Tick(ticks)
+                    if expired_before_wait {
+                        time::Tick(0)
+                    } else {
+                        let ticks = (ms.saturating_mul(tps) / 1000).max(1) as usize;
+                        time::Tick(ticks)
+                    }
                 } else {
                     // Infinite wait: Tick::MAX avoids consuming hard-timer slots!
                     time::Tick::MAX
@@ -133,50 +167,39 @@ pub mod sys_futex {
 
                 let me = scheduler::current_thread();
                 let me_id = Thread::id(&me);
+                let waiter = Arc::new(FutexWaiter {
+                    thread: me,
+                    bitset,
+                    key_tag: AtomicUsize::new(key.0),
+                    key_addr: AtomicUsize::new(key.1),
+                    woken: AtomicBool::new(false),
+                });
                 let mut tbl = FUTEX_TABLE.irqsave_lock();
                 let cur = unsafe { (*uaddr).load(Ordering::Acquire) };
                 if cur != val {
                     drop(tbl);
                     return LINUX_EAGAIN as usize;
                 }
-                tbl.entry(key).or_default().push(me);
-                let timed_out = if timeout.is_null() && key_tag == 22 && time::Tick::now().0 > 30000 {
-                    let probe_ticks = time::Tick((blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize) * 15);
-                    let probe_to = scheduler::suspend_me_for(probe_ticks, Some(tbl));
-                    if probe_to {
-                        let cur_now = unsafe { (*uaddr).load(Ordering::Acquire) };
-                        log::warn!(
-                            "futex_stall_15s: pid=22 tid={:#x} uaddr={:#x} expected={} cur={}",
-                            me_id,
-                            uaddr as usize,
-                            val,
-                            cur_now
-                        );
-                        let mut tbl2 = FUTEX_TABLE.irqsave_lock();
-                        if unsafe { (*uaddr).load(Ordering::Acquire) } != val {
-                            drop(tbl2);
-                            false
-                        } else {
-                            let me2 = scheduler::current_thread();
-                            tbl2.entry(key).or_default().push(me2);
-                            scheduler::suspend_me_for(time::Tick::MAX, Some(tbl2))
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    scheduler::suspend_me_for(tick, Some(tbl))
-                };
+                if expired_before_wait {
+                    drop(tbl);
+                    return (-110isize) as usize; // -ETIMEDOUT
+                }
+                tbl.entry(key).or_default().push(waiter.clone());
+                let timed_out = scheduler::suspend_me_for(tick, Some(tbl));
                 {
                     let mut tbl = FUTEX_TABLE.irqsave_lock();
-                    if let Some(waiters) = tbl.get_mut(&key) {
-                        waiters.retain(|t| Thread::id(t) != me_id);
+                    let cur_key = (
+                        waiter.key_tag.load(Ordering::Relaxed),
+                        waiter.key_addr.load(Ordering::Relaxed),
+                    );
+                    if let Some(waiters) = tbl.get_mut(&cur_key) {
+                        waiters.retain(|w| !Arc::ptr_eq(w, &waiter) && Thread::id(&w.thread) != me_id);
                         if waiters.is_empty() {
-                            tbl.remove(&key);
+                            tbl.remove(&cur_key);
                         }
                     }
                 }
-                if timed_out {
+                if timed_out && !waiter.woken.load(Ordering::Acquire) {
                     (-110isize) as usize // -ETIMEDOUT
                 } else {
                     0
@@ -184,57 +207,78 @@ pub mod sys_futex {
             }
             // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
             1 | 10 => {
-                let mut woken = futex_wake_key(key, val as usize);
-                let alt_tag = if key_tag == 0 {
-                    #[cfg(enable_process)]
-                    {
-                        crate::process::current_process().map_or(0, |p| p.pid().0 as usize)
+                let bitset = if cmd == 10 {
+                    let mask = ctx.args[5] as u32;
+                    if mask == 0 {
+                        return LINUX_EINVAL as usize;
                     }
-                    #[cfg(not(enable_process))]
-                    {
-                        0
-                    }
+                    mask
                 } else {
-                    0
+                    FUTEX_BITSET_MATCH_ANY
                 };
-                if alt_tag != key_tag && woken < (val as usize) {
-                    woken += futex_wake_key((alt_tag, uaddr as usize), (val as usize) - woken);
-                }
-                woken
+                let max_wake = (val as i32).max(0) as usize;
+                futex_wake_key(key, max_wake, bitset)
             }
-            // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4) — used by ART ConditionVariable::Broadcast!
+            // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4) — used by ART ConditionVariable::Signal/Broadcast!
             3 | 4 => {
-                if cmd == 4 {
-                    let val3 = ctx.args[5] as u32;
-                    let cur = unsafe { (*uaddr).load(Ordering::Acquire) };
-                    if cur != val3 {
-                        return LINUX_EAGAIN as usize;
-                    }
-                }
-                let mut n1 = futex_wake_key(key, usize::MAX);
-                let alt_tag = if key_tag == 0 {
-                    #[cfg(enable_process)]
-                    {
-                        crate::process::current_process().map_or(0, |p| p.pid().0 as usize)
-                    }
-                    #[cfg(not(enable_process))]
-                    {
-                        0
-                    }
-                } else {
-                    0
-                };
-                if alt_tag != key_tag {
-                    n1 += futex_wake_key((alt_tag, uaddr as usize), usize::MAX);
+                let nr_wake_i = val as i32;
+                let nr_requeue_i = ctx.args[3] as i32;
+                if nr_wake_i < 0 || nr_requeue_i < 0 {
+                    return LINUX_EINVAL as usize;
                 }
                 let uaddr2 = ctx.args[4];
-                if uaddr2 != 0 {
-                    let _ = futex_wake_key((key_tag, uaddr2), usize::MAX);
-                    if alt_tag != key_tag {
-                        let _ = futex_wake_key((alt_tag, uaddr2), usize::MAX);
+                if uaddr2 == 0 || (uaddr2 & 3) != 0 {
+                    return LINUX_EINVAL as usize;
+                }
+                let nr_wake = nr_wake_i as usize;
+                let nr_requeue = nr_requeue_i as usize;
+                let key2 = (key_tag, uaddr2);
+
+                let (to_wake, requeued) = {
+                    let mut tbl = FUTEX_TABLE.irqsave_lock();
+                    if cmd == 4 {
+                        let val3 = ctx.args[5] as u32;
+                        let cur = unsafe { (*uaddr).load(Ordering::Acquire) };
+                        if cur != val3 {
+                            return LINUX_EAGAIN as usize;
+                        }
+                    }
+                    let mut to_wake: Vec<Arc<FutexWaiter>> = Vec::new();
+                    let mut to_move: Vec<Arc<FutexWaiter>> = Vec::new();
+                    if let Some(src) = tbl.get_mut(&key) {
+                        let wake_cnt = nr_wake.min(src.len());
+                        for _ in 0..wake_cnt {
+                            let w = src.remove(0);
+                            w.woken.store(true, Ordering::Release);
+                            to_wake.push(w);
+                        }
+                        if key2 != key {
+                            let move_cnt = nr_requeue.min(src.len());
+                            for _ in 0..move_cnt {
+                                let w = src.remove(0);
+                                w.key_tag.store(key2.0, Ordering::Relaxed);
+                                w.key_addr.store(key2.1, Ordering::Relaxed);
+                                to_move.push(w);
+                            }
+                        }
+                        if src.is_empty() {
+                            tbl.remove(&key);
+                        }
+                    }
+                    let moved = to_move.len();
+                    if moved > 0 {
+                        tbl.entry(key2).or_default().extend(to_move);
+                    }
+                    (to_wake, moved)
+                };
+
+                let mut woken = 0usize;
+                for w in to_wake {
+                    if scheduler::queue_ready_thread(thread::SUSPENDED, w.thread.clone()).is_ok() {
+                        woken += 1;
                     }
                 }
-                n1
+                woken + requeued
             }
             other => {
                 log::warn!("sys_futex: unimplemented cmd={} op={:#x} uaddr={:#x}", other, op, uaddr as usize);
@@ -746,7 +790,7 @@ pub mod sys_clock_gettime {
         let nsecs = ((micros % 1_000_000) * 1_000) as i64;
         // Linux CLOCK_REALTIME(0)/REALTIME_COARSE(5): add epoch offset (2026-01-01)
         let tv_sec = match clk_id {
-            0 | 5 => 1_767_225_600i64 + secs,
+            0 | 5 => REALTIME_EPOCH_SECS + secs,
             1 | 2 | 3 | 4 | 6 | 7 => secs,
             _ => return LINUX_EINVAL as usize,
         };
