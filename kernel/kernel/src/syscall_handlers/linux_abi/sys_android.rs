@@ -42,6 +42,40 @@ pub mod sys_futex {
     // Dedicated futex wait table completely isolated from kernel SYNC_ENTRIES / SW_TIMER_WORKER.
     static FUTEX_TABLE: SpinLock<BTreeMap<(usize, usize), Vec<Arc<FutexWaiter>>>> =
         SpinLock::new(BTreeMap::new());
+    static LAST_FUTEX_DUMP_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn maybe_dump_pid22_futex_waiters(key_tag: usize) {
+        if key_tag != 22 {
+            return;
+        }
+        let now = time::Tick::now().0;
+        let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize;
+        if now < tps * 235 {
+            return;
+        }
+        let prev = LAST_FUTEX_DUMP_TICKS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < tps * 20 {
+            return;
+        }
+        if LAST_FUTEX_DUMP_TICKS
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let snapshot: Vec<(usize, Vec<usize>)> = {
+            let tbl = FUTEX_TABLE.irqsave_lock();
+            tbl.iter()
+                .filter(|((tag, _), ws)| *tag == 22 && !ws.is_empty())
+                .map(|((_, addr), ws)| (*addr, ws.iter().map(|w| Thread::id(&w.thread)).collect()))
+                .collect()
+        };
+        log::warn!("futex_dump(pid=22, T={}s): {} keys", now / tps, snapshot.len());
+        for &(addr, ref tids) in snapshot.iter().take(24) {
+            let cur = unsafe { (*(addr as *const AtomicU32)).load(Ordering::Relaxed) };
+            log::warn!("  uaddr={:#x} cur={} waiters({})={:x?}", addr, cur, tids.len(), tids);
+        }
+    }
 
     fn futex_wake_key(key: (usize, usize), max_wake: usize, bitset: u32) -> usize {
         if max_wake == 0 {
@@ -109,6 +143,7 @@ pub mod sys_futex {
             0
         };
         let key = (key_tag, uaddr as usize);
+        maybe_dump_pid22_futex_waiters(key_tag);
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
             0 | 9 => {
