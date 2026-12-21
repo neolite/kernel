@@ -88,7 +88,7 @@ pub fn init_el1_enable_mmu() {
     // tagged pointers (e.g. Bionic Scudo 0xb4... heap tags).
     TCR_EL1.write(
         TCR_EL1::TBI0::Ignored
-            + TCR_EL1::IPS::Bits_32
+            + TCR_EL1::IPS::Bits_36
             + TCR_EL1::TG0::KiB_4
             + TCR_EL1::SH0::Inner
             + TCR_EL1::ORGN0::WriteBack_ReadAlloc_WriteAlloc_Cacheable

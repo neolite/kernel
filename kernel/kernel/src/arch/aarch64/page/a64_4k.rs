@@ -88,7 +88,7 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
     const LEVELS: u8 = LEVELS;
     const VIRT_ADDR_BITS: u8 = 12 + 9 * LEVELS;
     // Matches TCR_EL1.IPS configured by the AArch64 MMU setup.
-    const PHYS_ADDR_BITS: u8 = 32;
+    const PHYS_ADDR_BITS: u8 = 36;
 
     fn table_descriptor(base: usize) -> usize {
         (base & OUTPUT_ADDR_MASK) | 0b11
