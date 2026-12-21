@@ -22,6 +22,11 @@ jobs:
       - name: Add Cargo binaries to PATH
         run: echo "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" >> "$GITHUB_PATH"
 
+      - name: Test Binder transaction routing
+        run: |
+          rustc --edition=2021 --cfg enable_process --test tools/binder_routing.rs -o /tmp/binder-routing
+          /tmp/binder-routing --test-threads=1
+
       - name: Restore GNRT cache
         id: cache-gnrt
         uses: actions/cache@v4
