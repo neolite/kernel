@@ -8,7 +8,9 @@ use alloc::{
     vec::Vec,
 };
 
-pub const UNIX_FD_BASE: i32 = 2048;
+#[path = "unix_fd_range.rs"]
+mod fd_range;
+pub use fd_range::{NOFILE, UNIX_FD_BASE};
 
 const AF_UNIX: i32 = 1;
 const LINUX_EAGAIN: isize = -11;
@@ -85,16 +87,18 @@ impl UnixSocketTable {
     }
 
     fn alloc_fd(&mut self) -> Option<i32> {
-        const CAP: i32 = 32768;
-        let start = (self.next_fd - UNIX_FD_BASE).rem_euclid(CAP);
-        for i in 0..CAP {
-            let candidate = UNIX_FD_BASE + ((start + i) % CAP);
-            if !self.sockets.contains_key(&candidate) {
-                self.next_fd = UNIX_FD_BASE + ((start + i + 1) % CAP);
-                return Some(candidate);
-            }
-        }
-        None
+        self.alloc_fd_from(UNIX_FD_BASE)
+    }
+
+    fn alloc_fd_from(&mut self, min: i32) -> Option<i32> {
+        fd_range::allocate(&mut self.next_fd, min, |fd| self.sockets.contains_key(&fd))
+    }
+
+    fn alloc_pair(&mut self) -> Option<(i32, i32)> {
+        let first = self.alloc_fd()?;
+        let second = self.alloc_fd()?;
+        // Neither endpoint has been inserted yet. A full scan can wrap back to first.
+        (first != second).then_some((first, second))
     }
 }
 
@@ -125,7 +129,7 @@ pub fn unix_has_data(fd: i32) -> bool {
 
 pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
     let mut tbl = UNIX_TABLE.irqsave_lock();
-    let (Some(rfd), Some(wfd)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
+    let Some((rfd, wfd)) = tbl.alloc_pair() else {
         return Err(LINUX_EMFILE);
     };
     let cred = current_peer_cred();
@@ -264,6 +268,13 @@ pub fn unix_read_flags(fd: i32, buf: *mut u8, len: usize, dontwait: bool) -> isi
 }
 
 pub fn unix_dup(fd: i32) -> isize {
+    unix_dup_from(fd, 0)
+}
+
+pub fn unix_dup_from(fd: i32, min: i32) -> isize {
+    if !(0..NOFILE).contains(&min) {
+        return LINUX_EINVAL;
+    }
     let mut tbl = UNIX_TABLE.irqsave_lock();
     let Some(orig) = tbl.sockets.get(&fd) else {
         return LINUX_EBADF;
@@ -278,7 +289,7 @@ pub fn unix_dup(fd: i32) -> isize {
         tx: orig.tx.clone(),
         peer_cred: orig.peer_cred,
     };
-    let Some(new_fd) = tbl.alloc_fd() else {
+    let Some(new_fd) = tbl.alloc_fd_from(min) else {
         return LINUX_EMFILE;
     };
     tbl.sockets.insert(new_fd, cloned);
@@ -286,7 +297,7 @@ pub fn unix_dup(fd: i32) -> isize {
 }
 
 pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
-    if newfd < UNIX_FD_BASE {
+    if !(UNIX_FD_BASE..NOFILE).contains(&newfd) {
         return LINUX_EBADF;
     }
     let mut tbl = UNIX_TABLE.irqsave_lock();
@@ -373,7 +384,7 @@ pub mod sys_socketpair {
         }
         let nonblock = (sock_type & 0x800) != 0;
         let mut tbl = UNIX_TABLE.irqsave_lock();
-        let (Some(fd0), Some(fd1)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
+        let Some((fd0, fd1)) = tbl.alloc_pair() else {
             return LINUX_EMFILE as usize;
         };
         let cred = current_peer_cred();

@@ -22,6 +22,11 @@ jobs:
       - name: Add Cargo binaries to PATH
         run: echo "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" >> "$GITHUB_PATH"
 
+      - name: Test Android descriptor bounds
+        run: |
+          rustc --edition=2021 --test kernel/kernel/src/syscall_handlers/linux_abi/unix_fd_range.rs -o /tmp/fd-range
+          /tmp/fd-range
+
       - name: Restore GNRT cache
         id: cache-gnrt
         uses: actions/cache@v4
@@ -54,13 +59,20 @@ jobs:
           gn gen "$OUT_DIR" --args='board="qemu_virt64_aarch64" build_type="release" syscall_mode="linux_abi"'
           ninja -C "$OUT_DIR" kernel/kernel:linux_abi
 
-      - name: Phase 1 Test - Boot BusyBox rootfs in QEMU (20s, 512M RAM)
+      - name: Upload kernel for HVF checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: hvf-kernel
+          path: out/qemu_virt64_aarch64.release.linux_abi/bin/linux_app
+          if-no-files-found: error
+
+      - name: Phase 1 Test - Boot BusyBox rootfs in QEMU (20s, 6144M RAM)
         run: |
           OUT_DIR="out/qemu_virt64_aarch64.release.linux_abi"
           EXT4=$(ls "$OUT_DIR"/gen/kernel/kernel/tests/linux_abi/*.ext4 | head -n 1)
           echo "=== Booting BusyBox ($EXT4) ==="
           timeout 20 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 1024M \
+            -M virt,virtualization=on,gic-version=3 -m 6144M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
@@ -185,7 +197,7 @@ jobs:
 
           echo "=== Phase 2: Booting Android 13 (/sbin/init -> /system/bin/toybox) on BlueOS Kernel ==="
           timeout 8 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 1024M \
+            -M virt,virtualization=on,gic-version=3 -m 6144M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
@@ -209,7 +221,7 @@ jobs:
             fi
           ) &
           timeout 18 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 1024M \
+            -M virt,virtualization=on,gic-version=3 -m 6144M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor unix:/tmp/qemu-mon.sock,server,nowait -serial stdio \
             -global virtio-mmio.force-legacy=false \
@@ -252,7 +264,7 @@ jobs:
 
           echo "=== Phase 3b: Booting Android 13 ART (/sbin/init -> /system/bin/app_process64) ==="
           timeout 10 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 1024M \
+            -M virt,virtualization=on,gic-version=3 -m 6144M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
@@ -442,7 +454,7 @@ jobs:
 
           echo "=== Stage 2 ART Verification: Running Java Hello.dex inside Android 13 dalvikvm64 ==="
           timeout 85 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 1024M \
+            -M virt,virtualization=on,gic-version=3 -m 6144M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
@@ -1023,7 +1035,7 @@ jobs:
             printf 'rm /sbin/init\nrm /system/bin/gfx_init\nwrite /tmp/aosp_work/gfx_init /system/bin/gfx_init\nsymlink /sbin/init /system/bin/gfx_init\n' | debugfs -w /tmp/aosp_work/system.img || true
           fi
           timeout 120 qemu-system-aarch64 \
-            -M virt,virtualization=on,gic-version=3 -m 1024M \
+            -M virt,virtualization=on,gic-version=3 -m 6144M \
             -cpu cortex-a53 -smp 8 \
             -display none -monitor none -serial stdio \
             -global virtio-mmio.force-legacy=false \
@@ -1134,7 +1146,7 @@ jobs:
             printf 'rm /sbin/init\nrm /system/bin/android_bootanim\nwrite /tmp/aosp_work/android_bootanim /system/bin/android_bootanim\nsymlink /sbin/init /system/bin/android_bootanim\n' | debugfs -w /tmp/aosp_work/system.img || true
             rm -f /tmp/blueos-android13.ppm /tmp/blueos-android13-qemu.png
             (sleep 8; printf "screendump /tmp/blueos-android13.ppm\n"; sleep 1; printf "quit\n") | timeout 15 qemu-system-aarch64 \
-              -M virt,virtualization=on,gic-version=3 -m 1024M \
+              -M virt,virtualization=on,gic-version=3 -m 6144M \
               -cpu cortex-a53 -smp 8 \
               -display none -monitor stdio -serial file:/tmp/bootanim-serial.log \
               -global virtio-mmio.force-legacy=false \

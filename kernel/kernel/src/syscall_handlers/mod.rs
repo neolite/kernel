@@ -303,7 +303,9 @@ macro_rules! syscall_table {
                     $crate::syscall_handlers::linux_abi::sys_android::sys_futex::record_syscall_enter(val, ctx.args[0]);
                     let ret = $crate::syscalls::$mod::handle_context(ctx) as usize;
                     $crate::syscall_handlers::linux_abi::sys_android::sys_futex::record_syscall_exit();
-                    if (ret as isize) < 0 && val != 293 && val != 227 && val != 203 {
+                    if val == LinuxSysno::Dup as usize && (ret as isize) < 0 {
+                        log::info!("linux_abi: dup(fd={}) -> err={}", ctx.args[0] as i32, ret as isize);
+                    } else if (ret as isize) < 0 && val != 293 && val != 227 && val != 203 {
                         log::info!(
                             "linux_abi: {}({}) -> err={}",
                             stringify!($nr),

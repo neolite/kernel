@@ -1363,7 +1363,7 @@ pub mod sys_fcntl_linux {
         map_args!(ctx.args, 0, fd, i32, cmd, usize, arg, usize);
         if super::super::sys_unix_sock::is_unix_fd(fd) {
             if cmd == (libc::F_DUPFD as usize) || cmd == F_DUPFD_CLOEXEC {
-                return super::super::sys_unix_sock::unix_dup(fd) as usize;
+                return super::super::sys_unix_sock::unix_dup_from(fd, arg as i32) as usize;
             }
             return 0;
         }
@@ -1727,7 +1727,10 @@ pub mod sys_getrlimit {
         }
         let (cur, max) = match resource {
             3 => (8 * 1024 * 1024u64, u64::MAX), // RLIMIT_STACK
-            7 => (4096u64, 4096u64),              // RLIMIT_NOFILE
+            7 => { // RLIMIT_NOFILE
+                let limit = super::super::sys_unix_sock::NOFILE as u64;
+                (limit, limit)
+            }
             _ => (u64::MAX, u64::MAX),
         };
         unsafe {
