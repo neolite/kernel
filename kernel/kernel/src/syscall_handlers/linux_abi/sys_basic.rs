@@ -190,7 +190,8 @@ pub mod sys_clone {
             child_tidptr,
             usize
         );
-        if (flags & CLONE_THREAD) != 0 {
+        const CLONE_FILES: usize = 0x0000_0400;
+        if (flags & CLONE_THREAD) != 0 && (flags & CLONE_FILES) != 0 {
             return crate::syscall_handlers::clone_thread(
                 flags,
                 child_stack,
