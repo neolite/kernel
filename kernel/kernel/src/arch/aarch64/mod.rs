@@ -48,6 +48,9 @@ use core::{
 use cpu::{cpu_affinity, cpu_id_from_mpidr};
 use scheduler::ContextSwitchHookHolder;
 
+pub(crate) static BOOTED_AT_EL1: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub(crate) const NR_SWITCH: usize = !0;
 
 // Temporary stack used during early boot (before MMU is enabled).
@@ -135,6 +138,10 @@ macro_rules! enter_el1 {
         10:
         // Direct EL1 entry (Apple HVF / KVM): mask IRQs, enable EL1 MMU, branch to jump_to_high_va.
         msr daifset, #0xf
+        adrp x0, {booted_at_el1}
+        add x0, x0, :lo12:{booted_at_el1}
+        mov w1, #1
+        strb w1, [x0]
         adrp x4, {tmp_stack}
         add x4, x4, :lo12:{tmp_stack}
         ",
@@ -193,6 +200,7 @@ macro_rules! arch_bootstrap {
             kernel_virt_start = const $crate::arch::aarch64::mmu::KERNEL_VIRT_START,
             tmp_stack = sym $crate::arch::aarch64::TEMP_BOOT_STACK,
             cpu_affinities = sym $crate::arch::aarch64::cpu::CPU_AFFINITIES,
+            booted_at_el1 = sym $crate::arch::aarch64::BOOTED_AT_EL1,
             cpu_count = const blueos_kconfig::CONFIG_NUM_CORES,
             mpidr_mask = const $crate::arch::aarch64::cpu::MPIDR_HWID_BITMASK,
             stack_start = sym $stack_start,

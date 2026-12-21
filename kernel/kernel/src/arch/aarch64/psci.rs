@@ -170,19 +170,34 @@ unsafe extern "C" fn psci_call(
 ) -> usize {
     unsafe {
         let ret: usize;
-        core::arch::asm!(
-            // Select the calling method according to PSCI implementation
-            "smc #0",
-            inlateout("x0") func_id as usize => ret,
-            inlateout("x1") arg0 => _,
-            in("x2") arg1,
-            in("x3") arg2,
-            in("x4") arg3,
-            in("x5") arg4,
-            in("x6") arg5,
-            in("x7") arg6,
-            options(nostack)
-        );
+        if super::BOOTED_AT_EL1.load(core::sync::atomic::Ordering::Relaxed) {
+            core::arch::asm!(
+                "hvc #0",
+                inlateout("x0") func_id as usize => ret,
+                inlateout("x1") arg0 => _,
+                in("x2") arg1,
+                in("x3") arg2,
+                in("x4") arg3,
+                in("x5") arg4,
+                in("x6") arg5,
+                in("x7") arg6,
+                options(nostack)
+            );
+        } else {
+            core::arch::asm!(
+                // Select the calling method according to PSCI implementation
+                "smc #0",
+                inlateout("x0") func_id as usize => ret,
+                inlateout("x1") arg0 => _,
+                in("x2") arg1,
+                in("x3") arg2,
+                in("x4") arg3,
+                in("x5") arg4,
+                in("x6") arg5,
+                in("x7") arg6,
+                options(nostack)
+            );
+        }
         ret
     }
 }
