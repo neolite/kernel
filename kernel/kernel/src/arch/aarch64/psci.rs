@@ -170,7 +170,7 @@ unsafe extern "C" fn psci_call(
 ) -> usize {
     unsafe {
         let ret: usize;
-        if super::BOOTED_AT_EL1.load(core::sync::atomic::Ordering::Relaxed) {
+        if super::BOOTED_AT_EL1.load(core::sync::atomic::Ordering::Relaxed) == 1 {
             core::arch::asm!(
                 "hvc #0",
                 inlateout("x0") func_id as usize => ret,

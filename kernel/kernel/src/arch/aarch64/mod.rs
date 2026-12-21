@@ -48,8 +48,9 @@ use core::{
 use cpu::{cpu_affinity, cpu_id_from_mpidr};
 use scheduler::ContextSwitchHookHolder;
 
-pub(crate) static BOOTED_AT_EL1: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+// Non-zero initializer keeps this in `.data` (not `.bss`) so early `.bss` zeroing preserves it.
+pub(crate) static BOOTED_AT_EL1: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0x55);
 
 pub(crate) const NR_SWITCH: usize = !0;
 
