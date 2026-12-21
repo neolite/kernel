@@ -452,7 +452,11 @@ impl InodeOps for Ext4Inode {
             .filesystem()?
             .core
             .lock()
-            .unlink(self.number, Self::file_name(name)?)?;
+            .unlink(self.number, Self::file_name(name)?)
+            .map_err(|err| {
+                log::warn!("ext4: unlink({}) failed: {:?}", name, err);
+                err
+            })?;
         if outcome.requires_reap() {
             // Reaping must wait for the final VFS inode reference. BlueKernel
             // currently has no inode-release callback, so journal recovery owns
