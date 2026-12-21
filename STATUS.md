@@ -1,27 +1,25 @@
 # STATUS.md — Android 13 on Vivo BlueOS Rust Kernel
 
-**Updated**: 2026-12-20  
-**Branch**: `neolite/kernel@linux-abi-exp` (HEAD: `6814336`)  
-**Goal**: Run the real Android 13 graphics subsystem (`SurfaceFlinger` + `RenderEngine` + `IAllocator@2.0` + `IComposer@2.1` + `hwcomposer.blueos.so` + `/system/bin/bootanimation`) rendering live frames onto `/dev/fb0` (`virtio-gpu`) in QEMU on Vivo's Rust BlueOS Kernel — **ACHIEVED & VERIFIED!**
+**Updated**: 2026-12-21  
+**Branch**: `neolite/kernel@linux-abi-exp` (HEAD: `6fb7ea1`)  
+**Goal**: Boot full **Android 13 (`app_process64` Zygote + `system_server` + `SystemUI` + `com.android.launcher3/.uioverrides.QuickstepLauncher`)** rendering live 1280×800 frames onto `/dev/fb0` (`virtio-gpu`) in QEMU on Vivo's Rust BlueOS Kernel — **ACHIEVED & VERIFIED!**
+
+![Android 13 QuickstepLauncher rendered live on Vivo BlueOS Rust Kernel](./images/android13-launcher3-blueos.png)
 
 ---
 
-## Verified Milestones (QEMU `virt64_aarch64`, 8 vCPU, 2 GiB RAM)
+## Verified Milestones (QEMU `virt64_aarch64`, 8 vCPU, Apple HVF / 10 GiB RAM)
 
-| Phase / Stage | Status | Proof / Commit |
+| Phase / Stage | Status | Proof / Key Commits |
 |---|---|---|
 | **Phase 1: BusyBox Linux userspace** | Done | `/sbin/init`, `fork()`, `execve("/bin/sh")`, `wait4()`, 8-core SMP (`59439aa`) |
 | **Phase 2: Android 13 Bionic + `toybox`** | Done | AArch64 `TBI0`, demand-zero `mmap`, `mremap`, `linker64`, `libc.so`, `toybox` |
-| **Phase 3: Full Android 13 Binder IPC** | Done | Per-domain `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`; `BinderNode`/`BinderRef` table, 12-byte death cmds, per-thread reply stacks, nested synchronous callbacks (`onHotplug`), `BC_TRANSACTION_SG`, `BINDER_TYPE_PTR`, `BINDER_TYPE_FD`/`BINDER_TYPE_FDA` (including `AF_UNIX` `BitTube` FDs), `BR_INCREFS`/`BR_ACQUIRE` (`07e29bb`, `8d12eba`, `97fab26`) |
-| **Phase 4: `virtio-gpu` `/dev/fb0` + EL0 graphics** | Done | 1280×800×32bpp framebuffer + EL0 `android_bootanim` + QEMU PNG screenshot (`images/blueos-android13-qemu.png`) |
-| **Stage 2: Real Android 13 ART Java/DEX** | Done | Unmodified `dalvikvm64` + `libart.so` + 6 SMP pthreads executing `/data/hello.dex` -> **`=== HELLO FROM ANDROID 13 ART JAVA ON BLUEOS KERNEL! ===`** (`status 0`) |
-| **Stage 5a–c: 7 Simultaneous Android 13 Processes + Full Graphics HAL Stack** | Done | `servicemanager`, `hwservicemanager`, `configstore@1.1`, `allocator@2.0` (`memfd` zero-copy `MAP_SHARED`), `composer@2.1` (`hwcomposer.blueos.so` -> `/dev/fb0`), `surfaceflinger` (`GLESRenderEngine` / ANGLE / SwiftShader Vulkan 1.2.0), and real `/system/bin/bootanimation` running simultaneously with 0 kernel panics (`c7a0aea`, `a5a1f80`, `663d173`) |
-| **Stage 5d: Real Android 13 `SurfaceFlinger` + `/system/bin/bootanimation` Live Frames on `/dev/fb0`** | **DONE** | Real `eventfd2` (`e81377e`), `AF_UNIX` `BitTube` `dup`/`fcntl`/`epoll`/`BINDER_TYPE_FD` (`bee70ce`, `97fab26`), real `timerfd` for VSync (`ff454df`), and `madvise(MADV_DONTNEED)` page zeroing for Scudo (`6814336`) -> `bootanimation` decodes `bootanimation.zip`, renders via OpenGL ES 3.1 (ANGLE/SwiftShader Vulkan), `SurfaceFlinger` composites via `GLESRenderEngine` and presents frames through `hwcomposer.blueos.so` -> `/dev/fb0` (`virtio-gpu`), verified by live QEMU `screendump` (`images/android13-bootanimation-blueos.png`) |
+| **Phase 3: Full Android 13 Binder IPC** | Done | Per-domain `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`; `BinderNode`/`BinderRef`, `BC_TRANSACTION_SG`, `BINDER_TYPE_PTR`/`FD`/`FDA`, `BR_INCREFS`/`BR_ACQUIRE` (`1e07792`), `wait_for_proc_work` + `serving_sync` (`6181127`, `e2452c9`), full nested callback `caller_chain`, `BR_FAILED_REPLY`, `BR_SPAWN_LOOPER` (`71e0642`), per-node `oneway` FIFO serialization until `BC_FREE_BUFFER` (`d976af4`), and live-extent RX allocator (`d148591`) |
+| **Phase 4: `virtio-gpu` `/dev/fb0` + `SurfaceFlinger` + `bootanimation`** | Done | 1280×800×32bpp framebuffer (`virtio-gpu`) + `ANGLE GLESv2` + `SwiftShader Vulkan 1.2.0` + `allocator@2.0` + `composer@2.1` (`hwcomposer.blueos.so`) → `/dev/fb0` (`images/android13-bootanimation-blueos.png`) |
+| **Phase 5: Full Android 13 `Zygote` + `system_server` + `SystemUI` + `Launcher3`** | **DONE** | Fixed 5 `sys_futex` bugs (`CLOCK_REALTIME` epoch, atomic `FUTEX_REQUEUE`/`CMP_REQUEUE`, `FUTEX_WAIT_BITSET`/`WAKE_BITSET`, wake recovery — `17bed51`, `e2452c9`), `unix_dup3` (`f24ae5c`), 32768 `AF_UNIX` table (`846131f`), `memfd` zero-copy without `tmpfs` heap duplication (`d148591`), and 36-bit IPS 10 GiB DRAM (`051be75`, `6fb7ea1`) → `Phase 600` (`6s`) → `Phase 1000` (`8.45s`) → `sys.boot_completed=1` → `User-0` unlocked → live **SystemUI Status Bar (`12:10` + battery), 3-button Navigation Bar (`◀ ● ■`), LineageOS 20 teal wallpaper, and `QuickstepLauncher` hotseat icons (Camera, Browser, Contacts)** verified via QEMU `screendump` (`images/android13-launcher3-blueos.png`)! |
 
 ---
 
-## Remaining Known Gaps (For Phase 5: Zygote / SystemServer / APK Launcher)
-- `hwcomposer.blueos.so`: swap RGBA→BGRA channels when copying `SurfaceFlinger` client target to `virtio-gpu` `BGRX` `/dev/fb0` (so LineageOS teal renders in original hue instead of olive-gold).
-- `sys_pipe2`: replace `/dev/null` stub with a real in-kernel ring buffer pipe.
-- `sys_getsockopt` / `sys_sendmsg` / `sys_recvmsg`: support `SO_PEERCRED` and `SCM_RIGHTS` FD passing on `AF_UNIX` (needed by `property_service` / `InputChannel`).
-- Userspace signal delivery (`SIGSEGV` / `SIGUSR1`) for ART GC safepoints and implicit null checks.
+## Next Phase (Phase 6)
+- Add reference-counted `SharedBacking` physical frame reclamation for `memfd` / `ashmem` + copy-on-write `fork()` to reduce physical RAM footprint from ~6 GiB down to <1.5 GiB.
+- Boot **crDroid 15 (Android 15 ARM64 GSI)** on BlueOS Kernel.
