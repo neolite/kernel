@@ -54,6 +54,18 @@ struct UnixSocket {
     accept_queue: VecDeque<i32>,
     rx: Option<Arc<SpinLock<UnixPipe>>>,
     tx: Option<Arc<SpinLock<UnixPipe>>>,
+    peer_cred: (i32, u32, u32),
+}
+
+fn current_peer_cred() -> (i32, u32, u32) {
+    #[cfg(enable_process)]
+    let pid = crate::process::current_process()
+        .map(|p| p.pid().0 as u32)
+        .unwrap_or(1);
+    #[cfg(not(enable_process))]
+    let pid = 1u32;
+    let c = super::sys_basic::creds_of_pid(pid);
+    (pid as i32, c.euid, c.egid)
 }
 
 struct UnixSocketTable {
@@ -115,6 +127,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
     let (Some(rfd), Some(wfd)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
         return Err(LINUX_EMFILE);
     };
+    let cred = current_peer_cred();
     let p = UnixPipe::new();
     tbl.sockets.insert(
         rfd,
@@ -126,6 +139,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             accept_queue: VecDeque::new(),
             rx: Some(p.clone()),
             tx: None,
+            peer_cred: cred,
         },
     );
     tbl.sockets.insert(
@@ -138,6 +152,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             accept_queue: VecDeque::new(),
             rx: None,
             tx: Some(p),
+            peer_cred: cred,
         },
     );
     Ok((rfd, wfd))
@@ -260,6 +275,7 @@ pub fn unix_dup(fd: i32) -> isize {
         accept_queue: VecDeque::new(),
         rx: orig.rx.clone(),
         tx: orig.tx.clone(),
+        peer_cred: orig.peer_cred,
     };
     let Some(new_fd) = tbl.alloc_fd() else {
         return LINUX_EMFILE;
@@ -313,6 +329,7 @@ pub mod sys_socket {
                 accept_queue: VecDeque::new(),
                 rx: None,
                 tx: None,
+                peer_cred: current_peer_cred(),
             },
         );
         fd as usize
@@ -336,6 +353,7 @@ pub mod sys_socketpair {
         let (Some(fd0), Some(fd1)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
             return LINUX_EMFILE as usize;
         };
+        let cred = current_peer_cred();
         let p01 = UnixPipe::new();
         let p10 = UnixPipe::new();
         tbl.sockets.insert(
@@ -348,6 +366,7 @@ pub mod sys_socketpair {
                 accept_queue: VecDeque::new(),
                 rx: Some(p10.clone()),
                 tx: Some(p01.clone()),
+                peer_cred: cred,
             },
         );
         tbl.sockets.insert(
@@ -360,6 +379,7 @@ pub mod sys_socketpair {
                 accept_queue: VecDeque::new(),
                 rx: Some(p01),
                 tx: Some(p10),
+                peer_cred: cred,
             },
         );
         unsafe {
@@ -437,6 +457,7 @@ pub mod sys_connect {
         } else {
             return LINUX_EBADF as usize;
         }
+        let caller_cred = current_peer_cred();
         tbl.sockets.insert(
             peer_fd,
             UnixSocket {
@@ -447,6 +468,7 @@ pub mod sys_connect {
                 accept_queue: VecDeque::new(),
                 rx: Some(c2s),
                 tx: Some(s2c),
+                peer_cred: caller_cred,
             },
         );
         if let Some(srv) = tbl.sockets.get_mut(&server_fd) {
@@ -604,16 +626,16 @@ pub mod sys_getsockopt {
                 }
                 SO_PEERCRED => {
                     if max_len >= 12 {
-                        #[cfg(enable_process)]
-                        let pid = crate::process::current_process()
-                            .map(|p| p.pid().0 as i32)
-                            .unwrap_or(1);
-                        #[cfg(not(enable_process))]
-                        let pid = 1i32;
+                        let (pid, uid, gid) = UNIX_TABLE
+                            .irqsave_lock()
+                            .sockets
+                            .get(&fd)
+                            .map(|s| s.peer_cred)
+                            .unwrap_or_else(current_peer_cred);
                         unsafe {
                             core::ptr::write_unaligned(optval as *mut i32, pid);
-                            core::ptr::write_unaligned(optval.add(4) as *mut u32, 0);
-                            core::ptr::write_unaligned(optval.add(8) as *mut u32, 0);
+                            core::ptr::write_unaligned(optval.add(4) as *mut u32, uid);
+                            core::ptr::write_unaligned(optval.add(8) as *mut u32, gid);
                             core::ptr::write_unaligned(optlen, 12);
                         }
                     }
