@@ -306,6 +306,8 @@ pub struct BinderDevice {
     sync_wait_depth: SpinLock<BTreeMap<u64, usize>>,
     spawned_loopers: SpinLock<BTreeMap<u32, usize>>,
     max_threads: SpinLock<BTreeMap<u32, usize>>,
+    async_active: SpinLock<BTreeMap<(u32, u64), VecDeque<QueuedBinderMsg>>>,
+    async_buf_node: SpinLock<BTreeMap<(u32, u64), (u32, u64)>>,
     objects: SpinLock<BinderObjectTable>,
     mmap_regions: SpinLock<BTreeMap<u32, BinderMmapRegion>>,
 }
@@ -323,6 +325,8 @@ impl BinderDevice {
                 sync_wait_depth: SpinLock::new(BTreeMap::new()),
                 spawned_loopers: SpinLock::new(BTreeMap::new()),
                 max_threads: SpinLock::new(BTreeMap::new()),
+                async_active: SpinLock::new(BTreeMap::new()),
+                async_buf_node: SpinLock::new(BTreeMap::new()),
                 objects: SpinLock::new(BinderObjectTable::new()),
                 mmap_regions: SpinLock::new(BTreeMap::new()),
             });
@@ -961,7 +965,24 @@ impl Device for BinderDevice {
                                                 sg_buffers,
                                                 pending_fds,
                                             };
-                                            if let Some(target_tid) = nested_target_tid {
+                                            if is_oneway {
+                                                // Linux binder serializes async (oneway) transactions per
+                                                // target Binder node until BC_FREE_BUFFER releases the
+                                                // active buffer, preventing out-of-order scheduleTransaction!
+                                                let node_key = (target_pid, target_ptr);
+                                                let mut aa = self.async_active.irqsave_lock();
+                                                if let Some(q) = aa.get_mut(&node_key) {
+                                                    q.push_back(msg);
+                                                } else {
+                                                    aa.insert(node_key, VecDeque::new());
+                                                    drop(aa);
+                                                    self.queues
+                                                        .irqsave_lock()
+                                                        .entry(target_pid)
+                                                        .or_default()
+                                                        .push_back(msg);
+                                                }
+                                            } else if let Some(target_tid) = nested_target_tid {
                                                 self.reply_queues
                                                     .irqsave_lock()
                                                     .entry(target_tid)
@@ -981,7 +1002,41 @@ impl Device for BinderDevice {
                                     break;
                                 }
                             }
-                            BC_FREE_BUFFER | BC_DEAD_BINDER_DONE => off = (off + 8).min(wsize),
+                            BC_FREE_BUFFER => {
+                                if off + 8 <= wsize {
+                                    let data_ptr = unsafe {
+                                        core::ptr::read_unaligned(
+                                            (bwr.write_buffer as usize + off) as *const u64,
+                                        )
+                                    };
+                                    if let Some(node_key) =
+                                        self.async_buf_node.irqsave_lock().remove(&(pid, data_ptr))
+                                    {
+                                        let next_async = {
+                                            let mut aa = self.async_active.irqsave_lock();
+                                            if let Some(q) = aa.get_mut(&node_key) {
+                                                if let Some(m) = q.pop_front() {
+                                                    Some(m)
+                                                } else {
+                                                    aa.remove(&node_key);
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(m) = next_async {
+                                            self.queues
+                                                .irqsave_lock()
+                                                .entry(node_key.0)
+                                                .or_default()
+                                                .push_back(m);
+                                        }
+                                    }
+                                }
+                                off = (off + 8).min(wsize);
+                            }
+                            BC_DEAD_BINDER_DONE => off = (off + 8).min(wsize),
                             BC_INCREFS | BC_ACQUIRE | BC_RELEASE | BC_DECREFS => {
                                 off = (off + 4).min(wsize)
                             }
@@ -1152,6 +1207,11 @@ impl Device for BinderDevice {
                                 msg.sg_buffers,
                                 msg.pending_fds,
                             );
+                            if !msg.is_reply && (msg.flags & 0x01) != 0 {
+                                self.async_buf_node
+                                    .irqsave_lock()
+                                    .insert((pid, data_buf), (pid, msg.target_ptr));
+                            }
                             let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
                             #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
                             let sender_euid = crate::syscall_handlers::linux_abi::sys_basic::euid_of_pid(
