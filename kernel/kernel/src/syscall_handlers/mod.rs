@@ -300,7 +300,9 @@ macro_rules! syscall_table {
             use linux_syscalls::LinuxSysno;
             match ctx.nr {
                 $(val if val == LinuxSysno::$nr as usize => {
+                    $crate::syscall_handlers::linux_abi::sys_android::sys_futex::record_syscall_enter(val, ctx.args[0]);
                     let ret = $crate::syscalls::$mod::handle_context(ctx) as usize;
+                    $crate::syscall_handlers::linux_abi::sys_android::sys_futex::record_syscall_exit();
                     if (ret as isize) < 0 && val != 293 && val != 227 {
                         log::info!(
                             "linux_abi: {}({}) -> err={}",

@@ -43,6 +43,28 @@ pub mod sys_futex {
     static FUTEX_TABLE: SpinLock<BTreeMap<(usize, usize), Vec<Arc<FutexWaiter>>>> =
         SpinLock::new(BTreeMap::new());
     static LAST_FUTEX_DUMP_TICKS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_SYSCALL_NR: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+    static LAST_SYSCALL_ARG0: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+    static LAST_SYSCALL_IN: [AtomicBool; 512] = [const { AtomicBool::new(false) }; 512];
+    static LAST_SYSCALL_TH: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+
+    pub fn record_syscall_enter(nr: usize, arg0: usize) {
+        let tid = super::super::sys_basic::current_linux_tid();
+        if tid < 512 {
+            let th_id = Thread::id(&*scheduler::current_thread_ref());
+            LAST_SYSCALL_TH[tid].store(th_id, Ordering::Relaxed);
+            LAST_SYSCALL_NR[tid].store(nr, Ordering::Relaxed);
+            LAST_SYSCALL_ARG0[tid].store(arg0, Ordering::Relaxed);
+            LAST_SYSCALL_IN[tid].store(true, Ordering::Release);
+        }
+    }
+
+    pub fn record_syscall_exit() {
+        let tid = super::super::sys_basic::current_linux_tid();
+        if tid < 512 {
+            LAST_SYSCALL_IN[tid].store(false, Ordering::Release);
+        }
+    }
 
     fn maybe_dump_pid22_futex_waiters(key_tag: usize) {
         if key_tag != 22 {
@@ -92,6 +114,17 @@ pub mod sys_futex {
                 tids.len(),
                 tids
             );
+            let owner = next4 as usize;
+            if (cur & 1) == 1 && owner > 0 && owner < 512 && tids.len() >= 1 {
+                log::warn!(
+                    "    -> OWNER tid={} th={:#x} in_syscall={} last_nr={} arg0={:#x}",
+                    owner,
+                    LAST_SYSCALL_TH[owner].load(Ordering::Relaxed),
+                    LAST_SYSCALL_IN[owner].load(Ordering::Acquire),
+                    LAST_SYSCALL_NR[owner].load(Ordering::Relaxed),
+                    LAST_SYSCALL_ARG0[owner].load(Ordering::Relaxed)
+                );
+            }
         }
     }
 

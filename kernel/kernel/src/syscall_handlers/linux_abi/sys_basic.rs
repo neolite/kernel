@@ -731,16 +731,20 @@ pub fn lookup_child_tid() -> Option<i32> {
     THREAD_TIDS.irqsave_lock().get(&th_id).copied()
 }
 
+pub fn current_linux_tid() -> usize {
+    let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
+    if let Some(&tid) = THREAD_TIDS.irqsave_lock().get(&th_id) {
+        return tid as usize;
+    }
+    current_pid()
+}
+
 pub mod sys_gettid {
     use super::*;
 
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
-        let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
-        if let Some(&tid) = THREAD_TIDS.irqsave_lock().get(&th_id) {
-            return tid as usize;
-        }
-        current_pid()
+        current_linux_tid()
     }
 }
 
