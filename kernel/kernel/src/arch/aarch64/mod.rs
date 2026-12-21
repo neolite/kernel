@@ -71,6 +71,11 @@ macro_rules! enter_el1 {
         orr x0, x0, #(0x3 << 20)
         msr cpacr_el1, x0
         isb
+        // Support booting directly in EL1 (e.g. Apple Silicon HVF or ARM64 Linux KVM).
+        mrs x0, CurrentEL
+        lsr x0, x0, #2
+        cmp x0, #2
+        b.ne 10f
         // Enable CNTP to EL1 for systick.
         mrs     x0, cnthctl_el2
         orr     x0, x0, #3
@@ -127,6 +132,31 @@ macro_rules! enter_el1 {
         add x3, x3, :lo12:{entry}
         msr elr_el2, x3
         eret
+        10:
+        // Direct EL1 entry (Apple HVF / KVM): mask IRQs, enable EL1 MMU, branch to jump_to_high_va.
+        msr daifset, #0xf
+        adrp x4, {tmp_stack}
+        add x4, x4, :lo12:{tmp_stack}
+        ",
+            $crate::aarch64_read_cpu_id!(),
+            "
+        add x9, x9, #1
+        add x4, x4, x9, lsl #12
+        mov sp, x4
+        bl {init_el1_enable_mmu}
+        ldr x12, ={kernel_virt_start}
+        adrp x0, {stack_start}
+        add x0, x0, :lo12:{stack_start}
+        add x0, x0, x12
+        adrp x1, {stack_end}
+        add x1, x1, :lo12:{stack_end}
+        add x1, x1, x12
+        adrp x2, {cont}
+        add x2, x2, :lo12:{cont}
+        add x2, x2, x12
+        adrp x3, {entry}
+        add x3, x3, :lo12:{entry}
+        br x3
         "
         )
     };
