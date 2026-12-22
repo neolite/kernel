@@ -1113,7 +1113,30 @@ pub mod sys_epoll_pwait {
                 return ready;
             }
             let coarse = ((5u64 * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000).max(1) as usize;
+            let t_before = time::Tick::now().as_micros() as u64;
             scheduler::suspend_me_for::<()>(time::Tick(coarse), None);
+            let dt_us = (time::Tick::now().as_micros() as u64).saturating_sub(t_before);
+            {
+                use core::sync::atomic::{AtomicU64, Ordering};
+                static SLEEP_CNT: AtomicU64 = AtomicU64::new(0);
+                static SLEEP_SUM_US: AtomicU64 = AtomicU64::new(0);
+                static SLEEP_MAX_US: AtomicU64 = AtomicU64::new(0);
+                let cnt = SLEEP_CNT.fetch_add(1, Ordering::Relaxed) + 1;
+                let sum = SLEEP_SUM_US.fetch_add(dt_us, Ordering::Relaxed) + dt_us;
+                let _ = SLEEP_MAX_US.fetch_max(dt_us, Ordering::Relaxed);
+                if cnt % 2000 == 0 {
+                    let mx = SLEEP_MAX_US.swap(0, Ordering::Relaxed);
+                    let avg = sum / cnt;
+                    log::info!(
+                        "[epoll-prof] tps={} coarse_ticks={} n={} avg_sleep_us={} max_sleep_us={}",
+                        blueos_kconfig::CONFIG_TICKS_PER_SECOND,
+                        coarse,
+                        cnt,
+                        avg,
+                        mx
+                    );
+                }
+            }
         }
     }
 }

@@ -46,6 +46,7 @@ struct TouchState {
     cur_x: i32,
     cur_y: i32,
     touching: bool,
+    dirty_move: bool,
     tracking_id: i32,
 }
 
@@ -55,6 +56,7 @@ static TOUCH_STATE: SpinLock<TouchState> = SpinLock::new(TouchState {
     cur_x: 0,
     cur_y: 0,
     touching: false,
+    dirty_move: false,
     tracking_id: 1,
 });
 
@@ -102,23 +104,30 @@ pub fn push_event(type_: u16, code: u16, value: i32) {
     match (type_, code) {
         (EV_ABS, ABS_X) => {
             let x = ((value.clamp(0, 32767) as i64) * ((st.width - 1).max(1) as i64) / 32767) as i32;
-            st.cur_x = x;
-            if st.touching {
-                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_X, x);
-                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, x);
+            if x != st.cur_x {
+                st.cur_x = x;
+                if st.touching {
+                    st.dirty_move = true;
+                    push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_X, x);
+                    push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, x);
+                }
             }
         }
         (EV_ABS, ABS_Y) => {
             let y = ((value.clamp(0, 32767) as i64) * ((st.height - 1).max(1) as i64) / 32767) as i32;
-            st.cur_y = y;
-            if st.touching {
-                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_Y, y);
-                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, y);
+            if y != st.cur_y {
+                st.cur_y = y;
+                if st.touching {
+                    st.dirty_move = true;
+                    push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_Y, y);
+                    push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, y);
+                }
             }
         }
         (EV_KEY, BTN_LEFT) | (EV_KEY, BTN_TOUCH) => {
             if value != 0 && !st.touching {
                 st.touching = true;
+                st.dirty_move = false;
                 let tid = st.tracking_id;
                 st.tracking_id = st.tracking_id.wrapping_add(1).max(1);
                 push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_SLOT, 0);
@@ -129,16 +138,31 @@ pub fn push_event(type_: u16, code: u16, value: i32) {
                 push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, st.cur_x);
                 push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, st.cur_y);
                 push_raw(&mut q, tv_sec, tv_usec, EV_SYN, SYN_REPORT, 0);
+                log::info!(
+                    "[touch-trace] T1_push DOWN tid={} ({},{}) us={}",
+                    tid,
+                    st.cur_x,
+                    st.cur_y,
+                    crate::time::Tick::now().as_micros()
+                );
             } else if value == 0 && st.touching {
                 st.touching = false;
+                st.dirty_move = false;
                 push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_SLOT, 0);
                 push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_TRACKING_ID, -1);
                 push_raw(&mut q, tv_sec, tv_usec, EV_KEY, BTN_TOUCH, 0);
                 push_raw(&mut q, tv_sec, tv_usec, EV_SYN, SYN_REPORT, 0);
+                log::info!(
+                    "[touch-trace] T1_push UP ({},{}) us={}",
+                    st.cur_x,
+                    st.cur_y,
+                    crate::time::Tick::now().as_micros()
+                );
             }
         }
         (EV_SYN, SYN_REPORT) => {
-            if st.touching {
+            if st.touching && st.dirty_move {
+                st.dirty_move = false;
                 push_raw(&mut q, tv_sec, tv_usec, EV_SYN, SYN_REPORT, 0);
             }
         }
