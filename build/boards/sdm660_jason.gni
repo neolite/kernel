@@ -1,5 +1,14 @@
 board_default_toolchain = "blueos_aarch64"
 default_linker_script = "${root_gen_dir}/link.pre.ld"
+
+# Low-VA user space (TTBR0) load region for embedded EL0 user ELF images.
+loader_test_relocation = {
+  region = "RAM"
+  origin = "0x40280000"
+  length = "0x100000"
+  permissions = "rwx"
+}
+
 qemu_exe = ""
 qemu_machine = ""
 
