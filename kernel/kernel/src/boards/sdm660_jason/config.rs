@@ -59,9 +59,11 @@ pub const GCC_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0010_0000
 pub const IMEM_RESTART_REASON_VIRT: usize =
     kernel_phys_to_virt(PhysicalAddress::new(0x146b_f65c)).into_raw();
 
-// Physical DRAM range for buddy allocator (low 86 MiB block containing kernel at 0x8008_0000)
+// Physical DRAM span for FirstFitFrameAllocator (0x8000_0000..0x1_b040_0000).
+// Holes between RAM banks (0x8560_0000..0xb040_0000: TZ/modem/ADSP/cont_splash)
+// stay FrameState::Reserved; 86 MiB low + 4 GiB high RAM become Free.
 pub const PHYS_DRAM_BASE: usize = 0x8000_0000;
-pub const PHYS_DRAM_SIZE: usize = 0x0560_0000;
+pub const PHYS_DRAM_SIZE: usize = 0x1_3040_0000;
 
 // Offset from the 2MiB-aligned base, published in the arm64 Image header (0x80000).
 pub const TEXT_OFFSET: usize =
