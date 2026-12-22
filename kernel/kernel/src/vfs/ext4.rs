@@ -53,10 +53,15 @@ impl rsext4::Clock for Ext4Clock {
     }
 }
 
+const BLOCK_CACHE_SLOTS: usize = 8192; // 8192 * 4 KiB = 32 MiB write-through block cache
+const BLOCK_CACHE_SIZE: usize = 4096;
+
 struct Ext4BlockDevice {
     device: Arc<dyn Device>,
     sector_size: u32,
     sector_count: u64,
+    cache_tags: alloc::vec::Vec<u64>,
+    cache_data: alloc::vec::Vec<u8>,
 }
 
 impl Ext4BlockDevice {
@@ -70,6 +75,8 @@ impl Ext4BlockDevice {
             device,
             sector_size,
             sector_count,
+            cache_tags: alloc::vec![u64::MAX; BLOCK_CACHE_SLOTS],
+            cache_data: alloc::vec![0u8; BLOCK_CACHE_SLOTS * BLOCK_CACHE_SIZE],
         })
     }
 
@@ -101,6 +108,31 @@ impl BlockIo for Ext4BlockDevice {
         if written != expected {
             return Err(Ext4Error::io());
         }
+        if self.sector_size == 512 && count > 0 {
+            let s = sector.raw();
+            if (s & 7) == 0 && (count & 7) == 0 {
+                let num_blocks = (count / 8) as usize;
+                let base_blk = s >> 3;
+                for i in 0..num_blocks {
+                    let blk = base_blk + i as u64;
+                    let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
+                    let cache_off = slot * BLOCK_CACHE_SIZE;
+                    let buf_off = i * BLOCK_CACHE_SIZE;
+                    self.cache_data[cache_off..cache_off + BLOCK_CACHE_SIZE]
+                        .copy_from_slice(&buffer[buf_off..buf_off + BLOCK_CACHE_SIZE]);
+                    self.cache_tags[slot] = blk;
+                }
+            } else {
+                let first_blk = s >> 3;
+                let last_blk = (s + u64::from(count) - 1) >> 3;
+                for blk in first_blk..=last_blk {
+                    let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
+                    if self.cache_tags[slot] == blk {
+                        self.cache_tags[slot] = u64::MAX;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -108,6 +140,33 @@ impl BlockIo for Ext4BlockDevice {
         let expected = self.expected_len(count)?;
         if buffer.len() != expected {
             return Err(Ext4Error::invalid_block_size(buffer.len(), expected));
+        }
+        if self.sector_size == 512 && count > 0 && (sector.raw() & 7) == 0 && (count & 7) == 0 {
+            let num_blocks = (count / 8) as usize;
+            let base_blk = sector.raw() >> 3;
+            for i in 0..num_blocks {
+                let blk = base_blk + i as u64;
+                let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
+                let cache_off = slot * BLOCK_CACHE_SIZE;
+                let buf_off = i * BLOCK_CACHE_SIZE;
+                if self.cache_tags[slot] != blk {
+                    let read = self
+                        .device
+                        .read(
+                            blk * BLOCK_CACHE_SIZE as u64,
+                            &mut self.cache_data[cache_off..cache_off + BLOCK_CACHE_SIZE],
+                            false,
+                        )
+                        .map_err(|_| Ext4Error::io())?;
+                    if read != BLOCK_CACHE_SIZE {
+                        return Err(Ext4Error::io());
+                    }
+                    self.cache_tags[slot] = blk;
+                }
+                buffer[buf_off..buf_off + BLOCK_CACHE_SIZE]
+                    .copy_from_slice(&self.cache_data[cache_off..cache_off + BLOCK_CACHE_SIZE]);
+            }
+            return Ok(());
         }
         let read = self
             .device
