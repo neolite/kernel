@@ -37,6 +37,7 @@ impl FramebufferOps for JasonFramebuffer {
 
     fn variable_info(&self) -> Result<FramebufferVariableInfo, ErrorKind> {
         super::sdhci::dump_saved_log();
+        super::usb_adb::dump_saved_log();
         Ok(FramebufferVariableInfo {
             xres: FB_WIDTH as u32,
             yres: FB_HEIGHT as u32,

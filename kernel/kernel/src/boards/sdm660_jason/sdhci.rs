@@ -55,6 +55,12 @@ pub fn dump_saved_log() {
 }
 
 type Result<T> = core::result::Result<T, &'static str>;
+const BLOCK: usize = 0x04;
+const ONE_SECTOR: u32 = (1 << 16) | 512;
+const MODE_CMD: usize = 0x0c;
+const READ_COUNTED: u32 = (1 << 4) | (1 << 1); // READ | BLK_CNT_EN, DMA off
+const HOST_CTRL: usize = 0x28;
+const DMA_SEL: u8 = 0x18;
 const STATE: usize = 0x24;
 const POWER: usize = 0x29;
 const CLOCK: usize = 0x2c;
@@ -106,6 +112,12 @@ fn failure(reason: &'static str) -> &'static str {
         half(CLOCK),
         byte(POWER),
         half(0x3c)
+    );
+    emmc_log!(
+        "BLK={:08x} MODECMD={:08x} H1={:02x}",
+        reg(BLOCK),
+        reg(MODE_CMD),
+        byte(HOST_CTRL)
     );
     reason
 }
@@ -174,7 +186,7 @@ fn command(cmd: u8, arg: u32) -> Result<u32> {
     if !gpt::allowed(cmd) {
         return Err("forbidden command");
     }
-    let flags: u16 = match cmd {
+    let flags: u32 = match cmd {
         0 => 0,
         1 => 2,     // R3
         2 => 9,     // R2
@@ -184,13 +196,26 @@ fn command(cmd: u8, arg: u32) -> Result<u32> {
     };
     wait(STATE, 3, 0, "inhibit timeout")?;
     write(IRQ, EVENTS);
-    if cmd == 17 {
-        write16(4, 512u16);
-        write16(6, 1u16);
-    }
+    let mode = if cmd == 17 {
+        // Normalize LK's DMA selection without changing bus width or timing.
+        write8(HOST_CTRL, byte(HOST_CTRL) & !DMA_SEL);
+        write(BLOCK, ONE_SECTOR);
+        let blk = reg(BLOCK);
+        let host = byte(HOST_CTRL);
+        let invalid = blk != ONE_SECTOR || host & DMA_SEL != 0;
+        if arg == 0 || invalid {
+            emmc_log!("[eMMC] PIO BLK={:08x} H1={:02x}", blk, host);
+        }
+        if invalid {
+            return Err("PIO setup readback");
+        }
+        READ_COUNTED
+    } else {
+        0
+    };
     write(8, arg);
-    write16(0xc, if cmd == 17 { 0x10u16 } else { 0u16 });
-    write16(0xe, (cmd as u16) << 8 | flags);
+    // Latch the transfer mode in the same bus transaction that starts CMD.
+    write(MODE_CMD, (cmd as u32) << 24 | flags << 16 | mode);
     wait(IRQ, DONE, DONE, "command timeout")?;
     write(IRQ, DONE);
     let response = reg(0x10);
@@ -309,9 +334,7 @@ fn prepare(cold: bool) -> Result<()> {
     // High-capacity eMMC 5.1 uses fixed 512-byte blocks; CMD16 is illegal in DDR/HS400.
     let host2 = half(0x3e) & 7;
     if host2 != 4 && host2 != 5 {
-        if command(16, 512).is_err() {
-            reset_lines();
-        }
+        command(16, 512)?;
     }
     Ok(())
 }
@@ -324,7 +347,17 @@ fn block(lba: u32, data: &mut Sector) -> Result<()> {
     for chunk in data.chunks_exact_mut(4) {
         chunk.copy_from_slice(&reg(0x20).to_le_bytes());
     }
-    wait(IRQ, TRANSFER, TRANSFER, "transfer timeout")?;
+    if let Err(reason) = wait(IRQ, TRANSFER, TRANSFER, "transfer timeout") {
+        emmc_log!(
+            "LBA={} HEAD={:08x}{:08x} END={:02x}{:02x}",
+            lba,
+            u32::from_be_bytes(data[..4].try_into().unwrap()),
+            u32::from_be_bytes(data[4..8].try_into().unwrap()),
+            data[510],
+            data[511]
+        );
+        return Err(reason);
+    }
     write(IRQ, TRANSFER);
     Ok(())
 }

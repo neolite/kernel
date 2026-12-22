@@ -1,7 +1,7 @@
 //! Polling USB debug gadget for LK handoff. No shell interpreter or authentication.
 //! Only the worker owns the controller and the reserved splash DMA range.
 use super::{adb_proto::*, config::*, sdhci};
-use crate::{arch::aarch64::psci, kearly_println, scheduler, thread, time::Tick};
+use crate::{arch::aarch64::psci, kearly_println, scheduler, sync::SpinLock, thread, time::Tick};
 use core::{
     fmt::{self, Write},
     ptr::{read_volatile, write_volatile},
@@ -18,6 +18,15 @@ pub fn reboot_to_fastboot() -> ! {
 }
 
 const GCTL: usize = 0xc110;
+const DSBLCLKGTNG: u32 = 1;
+const GUSB2PHYCFG: usize = 0xc200;
+const SUSPHY: u32 = 1 << 6;
+const ENBLSLPM: u32 = 1 << 8;
+const QHS: usize = 0xf8810;
+const QSS: usize = 0xf8830;
+const UTMI_OTG_VBUS_VALID: u32 = 1 << 20;
+const SW_SESSVLD_SEL: u32 = 1 << 28;
+const LANE0_PWR_PRESENT: u32 = 1 << 24;
 const GSNPSID: usize = 0xc120;
 const GEVNTADRLO: usize = 0xc400;
 const GEVNTADRHI: usize = 0xc404;
@@ -52,6 +61,72 @@ fn wait(offset: usize, mask: u32, want: u32) -> Result<u32> {
         core::hint::spin_loop();
     }
     Err("DWC3 register timeout")
+}
+
+// Only the worker accesses MMIO. The framebuffer replays a consistent copy.
+#[derive(Clone, Copy)]
+struct Status {
+    id: u32,
+    dsts: u32,
+    dctl: u32,
+    qhs: u32,
+    usb2: u32,
+    events: u32,
+    error: Option<&'static str>,
+}
+static SAVED: SpinLock<Result<Status>> = SpinLock::new(Err("worker pending"));
+
+impl Status {
+    fn print(self) {
+        if let Some(reason) = self.error {
+            kearly_println!("[USB] ERR {}", reason);
+        } else {
+            kearly_println!("[USB] READY");
+        }
+        kearly_println!(
+            "[USB] ID={:08x} DSTS={:08x} DCTL={:08x}",
+            self.id,
+            self.dsts,
+            self.dctl
+        );
+        kearly_println!(
+            "QHS={:08x} GUSB2={:08x} evts={}",
+            self.qhs,
+            self.usb2,
+            self.events
+        );
+    }
+}
+
+pub fn dump_saved_log() {
+    static SHOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if SHOWN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let status = *SAVED.irqsave_lock();
+    match status {
+        Ok(status) => status.print(),
+        Err(message) => kearly_println!("[USB] {}", message),
+    }
+}
+
+fn save_status(events: u32, error: Option<&'static str>) -> Status {
+    let status = Status {
+        id: reg(GSNPSID),
+        dsts: reg(DSTS),
+        dctl: reg(DCTL),
+        qhs: reg(QHS),
+        usb2: reg(GUSB2PHYCFG),
+        events,
+        error,
+    };
+    *SAVED.irqsave_lock() = Ok(status);
+    status
+}
+
+fn wake_phy() {
+    write(GCTL, (reg(GCTL) & !(3 << 12)) | (2 << 12) | DSBLCLKGTNG);
+    write(GUSB2PHYCFG, reg(GUSB2PHYCFG) & !(SUSPHY | ENBLSLPM));
 }
 
 // Event ring at offset zero. One aligned TRB per physical endpoint.
@@ -162,15 +237,20 @@ impl Gadget {
             return Err("unexpected DWC3 ID");
         }
         write(DCTL, reg(DCTL) & !RUN_STOP);
-        wait(DSTS, DEVCTRLHLT, DEVCTRLHLT)?;
+        wait(DSTS, DEVCTRLHLT, DEVCTRLHLT).map_err(|_| "halt timeout")?;
+        wake_phy();
         write(DCTL, reg(DCTL) | CSFTRST);
-        wait(DCTL, CSFTRST, 0)?;
-        write(GCTL, (reg(GCTL) & !(3 << 12)) | (2 << 12));
+        wait(DCTL, CSFTRST, 0).map_err(|_| "reset timeout")?;
+        wake_phy();
+        // Restore the Qualcomm software session override after LK disconnect.
+        write(QSS, reg(QSS) | LANE0_PWR_PRESENT);
+        write(QHS, reg(QHS) | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
         write(DCFG, reg(DCFG) & !(ADDR_MASK | 7));
+        // COUNT subtracts acknowledged bytes. A zero write leaves LK events pending.
+        write(GEVNTCOUNT, reg(GEVNTCOUNT) & 0xfffc);
         write(GEVNTADRLO, phys(0));
         write(GEVNTADRHI, 0);
         write(GEVNTSIZ, RING as u32);
-        write(GEVNTCOUNT, 0);
         write(DEVTEN, 7);
         command(0, DEPSTARTCFG, 0, 0)?;
         configure(0, 64, false)?;
@@ -178,6 +258,7 @@ impl Gadget {
         write(DALEPENA, 3);
         self.setup()?;
         write(DCTL, reg(DCTL) | RUN_STOP);
+        wait(DSTS, DEVCTRLHLT, 0).map_err(|_| "run timeout")?;
         Ok(())
     }
     fn start(&mut self, ep: usize, buf: usize, len: usize, kind: u32) -> Result<()> {
@@ -693,6 +774,7 @@ impl Write for Status<'_> {
 }
 
 extern "C" fn worker() {
+    *SAVED.irqsave_lock() = Err("initializing");
     let mut g = Gadget {
         cursor: 0,
         resource: [0; 4],
@@ -707,22 +789,30 @@ extern "C" fn worker() {
         g.adb.reset();
         g.configured = false;
         if let Err(reason) = g.init() {
-            kearly_println!("[USB] init: {}", reason);
+            save_status(0, Some(reason)).print();
             return;
         }
+        let mut events = 0u32;
+        save_status(events, None).print();
         let mut idle = 0;
         let mut burst = 0;
         loop {
             match g.poll_once() {
                 Ok(true) => {
+                    events = events.saturating_add(1);
                     idle = 0;
                     burst += 1;
                     if burst == 32 {
+                        save_status(events, None);
                         burst = 0;
                         scheduler::yield_me();
                     }
                 }
                 Ok(false) if idle < 64 => {
+                    if idle == 0 {
+                        save_status(events, None);
+                        burst = 0;
+                    }
                     idle += 1;
                     scheduler::yield_me();
                 }
@@ -730,7 +820,7 @@ extern "C" fn worker() {
                     scheduler::suspend_me_for::<()>(Tick(1), None);
                 }
                 Err(reason) => {
-                    kearly_println!("[USB] reinitializing: {}", reason);
+                    save_status(events, Some(reason)).print();
                     write(DCTL, reg(DCTL) & !RUN_STOP);
                     scheduler::suspend_me_for::<()>(Tick(2), None);
                     break;
@@ -744,7 +834,10 @@ pub fn start_usb_adb_thread() {
     let node = thread::Builder::new(thread::Entry::C(worker))
         .set_stack(stack)
         .build();
+    // IDLE is the expected pre-queue state. Builder defaults to normal
+    // priority (MAX_THREAD_PRIORITY / 2), including after timer wakeups.
     if scheduler::queue_ready_thread(thread::IDLE, node).is_err() {
-        kearly_println!("[USB] failed to queue worker");
+        *SAVED.irqsave_lock() = Err("ERR failed to queue worker");
+        kearly_println!("[USB] ERR failed to queue worker");
     }
 }
