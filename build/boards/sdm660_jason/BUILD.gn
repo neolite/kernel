@@ -1,11 +1,28 @@
 import("//build/default_targets.gni")
 import("//build/templates/board.gni")
 import("//build/templates/linker_script.gni")
+import("//build/templates/reload_autoconf_and_build.gni")
 
 generate_linker_script("default_linker_script") {
   preprocessor = "aarch64-none-elf-cpp"
   template = "//kernel/arch/arm/arm64/link.x"
   output = "${root_gen_dir}/link.pre.ld"
+}
+
+if (syscall_mode == "linux_abi") {
+  reload_autoconf_and_build("jason_linux_app") {
+    app_conf = [ "linux_abi.conf" ]
+    crate_name = "jason_linux_app"
+    crate_type = "bin"
+    sources = [ "//kernel/kernel/src/kernel_image.rs" ]
+    deps = [ "//kernel/kernel:blueos" ]
+    linker_script = "${root_gen_dir}/link.pre.ld"
+    rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
+    configs = [
+      "//build/boards/sdm660_jason:kernel_config",
+      "//kernel/kconfig:kconfigs",
+    ]
+  }
 }
 
 blueos_board("sdm660_jason") {

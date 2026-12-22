@@ -28,6 +28,30 @@ pub fn init() -> Result<(), Error> {
     ROOT_DIR.try_call_once(|| -> Result<Arc<Dcache>, Error> {
         #[cfg(rootfs_tmpfs)]
         let rootfs = TmpFileSystem::new();
+        #[cfg(all(
+            rootfs_tmpfs,
+            target_board = "sdm660_jason",
+            syscall_mode = "linux_abi"
+        ))]
+        {
+            use crate::vfs::inode::{InodeFileType, InodeMode};
+            static JASON_INIT_ELF: &[u8] = include_bytes!("/tmp/jason_init.elf");
+            static BUSYBOX_ELF: &[u8] = include_bytes!("/tmp/busybox_aarch64");
+            let root_inode = rootfs.root_inode();
+            let sbin = root_inode.create("sbin", InodeFileType::Directory, InodeMode::from(0o755))?;
+            let bin = root_inode.create("bin", InodeFileType::Directory, InodeMode::from(0o755))?;
+            let _ = root_inode.create("tmp", InodeFileType::Directory, InodeMode::from(0o777));
+            let init_file = sbin.create("init", InodeFileType::Regular, InodeMode::from(0o755))?;
+            init_file.write_at(0, JASON_INIT_ELF, false)?;
+            let bb_file = bin.create("busybox", InodeFileType::Regular, InodeMode::from(0o755))?;
+            bb_file.write_at(0, BUSYBOX_ELF, false)?;
+            let _ = bin.create_symlink("sh", "/bin/busybox", InodeMode::from(0o777));
+            crate::kearly_println!(
+                "[INITRAMFS] POPULATED /sbin/init ({}B) + /bin/busybox ({}B) IN TMPFS",
+                JASON_INIT_ELF.len(),
+                BUSYBOX_ELF.len()
+            );
+        }
         #[cfg(rootfs_ext4)]
         let rootfs = Ext4FileSystem::new(BLOCK_STORAGE_DEVICE_NAME)?;
         let root = Dcache::new_root(rootfs.root_inode());

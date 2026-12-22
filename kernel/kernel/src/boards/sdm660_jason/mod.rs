@@ -2,6 +2,7 @@
 
 mod config;
 mod fb_console;
+pub mod framebuffer;
 
 use crate::{arch, arch::irq, scheduler, support::SmpStagedInit};
 use alloc::boxed::Box;

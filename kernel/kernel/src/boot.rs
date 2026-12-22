@@ -124,6 +124,9 @@ extern "C" fn init() {
     #[cfg(gpio)]
     crate::boards::init_gpio();
 
+    #[cfg(target_board = "sdm660_jason")]
+    crate::boards::framebuffer::register();
+
     #[cfg(enable_vfs)]
     init_vfs();
 
