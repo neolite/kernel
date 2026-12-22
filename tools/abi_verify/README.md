@@ -26,8 +26,21 @@ cargo +nightly fuzz run linux_abi
 
 The separate fuzz manifest isolates the optional `libfuzzer-sys` dependency.
 The first input byte selects UNIX sockets, Binder, memory or epoll. Both fuzz
-runners use the same property checks. The seven Kani harnesses check bounded
-socket and epoll state transitions plus symbolic 64-bit arithmetic.
+runners use the same property checks. The 21 Kani harnesses include four display checks. Run `cargo test` for the
+fake display tests, including two full 1080×1920 frames.
+
+## Display coverage
+
+- The flip proof checks the dirty flag for an arbitrary write after any
+  prefix of writes. A symbolic pixel distinguishes consecutive frames.
+  The fake display snapshots the staging bytes on each MDP kick.
+- Packing checks every possible row and byte for 4320 and 4352 byte strides.
+- VSYNC preserves phase for positive periods, including 16,666,666 ns.
+  Zero periods and unrepresentable future ticks return `None`.
+- The HWC2 model consumes validation and target state on present. A timeout
+  or failed write cancels pending presentation (error 6). Cancellation is
+  a presenter requirement, not a rollback provided by the board driver.
+  The next full frame overwrites any partially staged bytes.
 
 ## Source correspondence
 

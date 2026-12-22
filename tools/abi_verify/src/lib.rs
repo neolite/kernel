@@ -466,3 +466,6 @@ fn check_wait4(first: i32, sibling: i32) {
 fn wait4_status_and_siblings() {
     check_wait4(-1, 0x1234);
 }
+
+#[cfg(any(test, kani))]
+mod display;
