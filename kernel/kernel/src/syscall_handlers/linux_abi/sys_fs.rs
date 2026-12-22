@@ -365,7 +365,10 @@ fn android_backing_file(path: &str) -> Option<&'static CStr> {
     match path {
         "/vendor/lib64/hw/hwcomposer.blueos.so"
         | "/system/lib64/hw/hwcomposer.blueos.so"
-        | "/odm/lib64/hw/hwcomposer.blueos.so" => Some(c"/tmp/hwcomposer.blueos.so"),
+        | "/odm/lib64/hw/hwcomposer.blueos.so"
+        | "/vendor/lib64/hw/hwcomposer.default.so"
+        | "/system/lib64/hw/hwcomposer.default.so"
+        | "/vendor/lib64/hw/hwcomposer.pastel.so" => Some(c"/tmp/hwcomposer.blueos.so"),
         "/dev/__properties__" | "/dev/__properties__/properties_serial" => {
             Some(c"/tmp/android_properties.bin")
         }
