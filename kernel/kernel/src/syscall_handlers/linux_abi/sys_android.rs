@@ -66,6 +66,24 @@ pub mod sys_futex {
         }
     }
 
+    pub fn active_syscalls(out: &mut [(usize, usize, usize)]) -> usize {
+        let mut count = 0usize;
+        for tid in 1..512 {
+            if count >= out.len() {
+                break;
+            }
+            if LAST_SYSCALL_IN[tid].load(Ordering::Acquire) {
+                out[count] = (
+                    tid,
+                    LAST_SYSCALL_NR[tid].load(Ordering::Relaxed),
+                    LAST_SYSCALL_ARG0[tid].load(Ordering::Relaxed),
+                );
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn maybe_dump_pid22_futex_waiters(key_tag: usize) {
         if key_tag != 22 {
             return;

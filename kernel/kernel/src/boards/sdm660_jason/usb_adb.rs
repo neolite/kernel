@@ -869,6 +869,17 @@ fn snapshot(data: &mut [u8]) -> usize {
         reg(DSTS)
     );
     let _ = writeln!(buf, "[eMMC] log {} bytes", sdhci::saved_log_bytes().len());
+    #[cfg(syscall_mode = "linux_abi")]
+    {
+        let mut active = [(0usize, 0usize, 0usize); 32];
+        let n = crate::syscall_handlers::linux_abi::sys_android::sys_futex::active_syscalls(
+            &mut active,
+        );
+        let _ = writeln!(buf, "[SYSCALLS] {} active threads:", n);
+        for &(tid, nr, arg0) in &active[..n] {
+            let _ = writeln!(buf, "  tid={} nr={} arg0={:#x}", tid, nr, arg0);
+        }
+    }
     buf.len
 }
 
