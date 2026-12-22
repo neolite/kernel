@@ -968,7 +968,7 @@ pub mod sys_uname {
         copy_str(&mut uts.sysname, b"Linux");
         copy_str(&mut uts.nodename, b"blueos");
         copy_str(&mut uts.release, b"6.12.0-blueos");
-        copy_str(&mut uts.version, b"#1 SMP BlueOS");
+        copy_str(&mut uts.version, b"#1 SMP PREEMPT Tue Dec 22 08:00:00 UTC 2026");
         copy_str(&mut uts.machine, b"aarch64");
         copy_str(&mut uts.domainname, b"(none)");
         unsafe {
