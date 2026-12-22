@@ -240,6 +240,13 @@ impl Ext4FileSystem {
         let device = DeviceManager::get()
             .get_block_device(device_name)
             .ok_or(code::ENODEV)?;
+        Self::mount_device(device, options)
+    }
+
+    pub(super) fn mount_device(
+        device: Arc<dyn Device>,
+        options: MountOptions,
+    ) -> Result<Arc<Self>, Error> {
         let device = Ext4BlockDevice::new(device, options.readonly)?;
         let services = MountServices::new(Ext4Clock, (), NoopObserver);
         let mut core = Ext4::mount(device, services, options).map_err(ext4_error)?;

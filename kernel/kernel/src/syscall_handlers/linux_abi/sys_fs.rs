@@ -91,7 +91,51 @@ fn write_synthetic_dev_file(dev_path: &[u8], content: &[u8]) -> Option<i32> {
     Some(wfd)
 }
 
+#[cfg(target_board = "sdm660_jason")]
+fn open_selinux_class(path: &str) -> Option<i32> {
+    let (class, entry) = path.split_once('/')?;
+    let (prefix, index) = match class {
+        "service_manager" => ("sm", b"1"),
+        "hwservice_manager" => ("hsm", b"2"),
+        _ => return None,
+    };
+    if entry == "index" {
+        let file = alloc::format!("/tmp/.selinux_cls_{}_index\0", prefix);
+        return write_synthetic_dev_file(file.as_bytes(), index);
+    }
+
+    // libselinux enumerates perms before opening each permission by name.
+    let dir = alloc::format!("/tmp/.selinux_cls_{}_perms", prefix);
+    let nul = alloc::format!("{}\0", dir);
+    let _ = vfs_syscalls::mkdir(nul.as_ptr() as *const c_char, 0o755);
+    let enumerate = entry.trim_end_matches('/') == "perms";
+    for (name, value) in [("add", b"1"), ("find", b"2"), ("list", b"3")] {
+        if !enumerate && entry.strip_prefix("perms/") != Some(name) {
+            continue;
+        }
+        let file = alloc::format!("{}/{}\0", dir, name);
+        let fd = write_synthetic_dev_file(file.as_bytes(), value)?;
+        if !enumerate {
+            return Some(fd);
+        }
+        let _ = vfs_syscalls::close(fd);
+    }
+    if !enumerate {
+        return None;
+    }
+    let fd = vfs_syscalls::open(nul.as_ptr() as *const c_char, libc::O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    record_fd_path(fd, &dir);
+    Some(fd)
+}
+
 fn try_open_synthetic_proc(path: &str) -> Option<i32> {
+    #[cfg(target_board = "sdm660_jason")]
+    if let Some(class) = path.strip_prefix("/sys/fs/selinux/class/") {
+        return open_selinux_class(class);
+    }
     match path {
         "/proc/self/maps" | "/proc/1/maps" => {
             #[cfg(paging)]

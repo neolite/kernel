@@ -24,6 +24,8 @@ use crate::{
 };
 use log::debug;
 
+#[cfg(target_board = "sdm660_jason")]
+mod apex;
 mod dcache;
 mod devfs;
 pub mod dirent;
@@ -139,9 +141,17 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
                 }
             }
         }
-        // Wire Android 15 bootstrap APEXes (com.android.i18n for libandroidicu.so, etc.)
+        let name = "com.android.i18n";
+        match apex::mount_apex_ext4(
+            root,
+            &apex_dir,
+            name,
+            "/system_ro/system/apex/com.android.i18n.apex",
+        ) {
+            Ok(()) => append_log(format_args!("[apex] mounted /apex/{} read-only", name)),
+            Err(err) => append_log(format_args!("[apex] {} mount failed: {:?}", name, err)),
+        }
         for apex_name in [
-            "com.android.i18n",
             "com.android.art",
             "com.android.conscrypt",
             "com.android.os.statsd",
