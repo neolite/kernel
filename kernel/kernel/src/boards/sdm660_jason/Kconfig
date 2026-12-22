@@ -1,0 +1,13 @@
+# Board specific configuration for Xiaomi Mi Note 3 (Qualcomm SDM660, jason)
+
+config SOC_SDM660_JASON
+    bool "sdm660_jason"
+    default y
+    select AARCH64
+    select PAGING
+
+config NUM_IRQS
+    default 512
+
+config BUDDY_MAX_ORDER
+    default 14

@@ -1,0 +1,40 @@
+import("//build/default_targets.gni")
+import("//build/templates/board.gni")
+import("//build/templates/linker_script.gni")
+
+generate_linker_script("default_linker_script") {
+  preprocessor = "aarch64-none-elf-cpp"
+  template = "//kernel/arch/arm/arm64/link.x"
+  output = "${root_gen_dir}/link.pre.ld"
+}
+
+blueos_board("sdm660_jason") {
+  kernel_config = {
+    cflags = [ "--static" ]
+    ldflags = [
+      "-nostartfiles",
+      "-Wl,-gc-sections",
+    ]
+    rustflags = [
+      "--cfg",
+      "target_board=\"sdm660_jason\"",
+      "-Zemit-stack-sizes",
+      "-Crelocation-model=static",
+      "-Clinker=aarch64-none-elf-gcc",
+    ]
+    foreach(item, ldflags) {
+      rustflags += [ "-Clink-arg=${item}" ]
+    }
+  }
+
+  app_config = {
+    rustflags = [
+      "--cfg",
+      "target_board=\"sdm660_jason\"",
+      "-Clinker=aarch64-none-elf-gcc",
+    ]
+  }
+
+  default = [ "//shell" ]
+  check_all = []
+}

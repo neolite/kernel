@@ -1,0 +1,248 @@
+// Live 1080x1920 32bpp XRGB8888 Framebuffer Console for Xiaomi Mi Note 3 (SDM660)
+// Implements blueos_hal::uart::Uart so all kearly_println!/kprintln!/log::info! output
+// renders directly on the real smartphone display via cont_splash_mem + MDP_CTL0_START.
+
+use super::config::{FB_HEIGHT, FB_VIRT_ADDR, FB_WIDTH, MDP_CTL0_FLUSH_VIRT, MDP_CTL0_START_VIRT};
+use crate::sync::SpinLock;
+use blueos_driver::uart::{InterruptType, UartConfig, UartCtrlStatus};
+use blueos_hal::{
+    err::{HalError, Result},
+    plat::PlatPeri,
+    uart::Uart,
+    Configuration, Has8bitDataReg, HasFifo, HasInterruptReg, HasLineStatusReg,
+};
+use core::ptr::write_volatile;
+
+const SCALE: usize = 3;
+const CHAR_W: usize = 6 * SCALE; // 18 px
+const CHAR_H: usize = 9 * SCALE; // 27 px
+const MARGIN_X: usize = 24;
+const MARGIN_Y: usize = 80;
+const MAX_COLS: usize = (FB_WIDTH - MARGIN_X * 2) / CHAR_W; // 57 cols
+const MAX_ROWS: usize = (FB_HEIGHT - MARGIN_Y * 2) / CHAR_H; // 65 rows
+
+const BG_COLOR: u32 = 0xFF0A_162E;
+const FG_COLOR: u32 = 0xFF00_FFAA;
+const HDR_COLOR: u32 = 0xFF00_E5FF;
+
+struct FbState {
+    initialized: bool,
+    col: usize,
+    row: usize,
+}
+
+static FB_STATE: SpinLock<FbState> = SpinLock::new(FbState {
+    initialized: false,
+    col: 0,
+    row: 0,
+});
+
+fn glyph_5x7(c: u8) -> [u8; 7] {
+    match c {
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b'/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        b'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        _ => [0; 7],
+    }
+}
+
+#[inline(always)]
+fn put_pixel(x: usize, y: usize, color: u32) {
+    if x < FB_WIDTH && y < FB_HEIGHT {
+        let p = (FB_VIRT_ADDR + (y * FB_WIDTH + x) * 4) as *mut u32;
+        unsafe { write_volatile(p, color) };
+    }
+}
+
+fn fill_rect(x0: usize, y0: usize, w: usize, h: usize, color: u32) {
+    for y in y0..(y0 + h).min(FB_HEIGHT) {
+        for x in x0..(x0 + w).min(FB_WIDTH) {
+            put_pixel(x, y, color);
+        }
+    }
+}
+
+fn kick_mdp() {
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack));
+        write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0049);
+        core::arch::asm!("dsb sy", options(nostack));
+        write_volatile(MDP_CTL0_START_VIRT as *mut u32, 1);
+        core::arch::asm!("dsb sy", options(nostack));
+    }
+}
+
+fn clear_screen() {
+    fill_rect(0, 0, FB_WIDTH, FB_HEIGHT, BG_COLOR);
+    fill_rect(20, 48, FB_WIDTH - 40, 6, HDR_COLOR);
+    fill_rect(20, FB_HEIGHT - 48, FB_WIDTH - 40, 6, HDR_COLOR);
+}
+
+fn draw_char(col: usize, row: usize, ch: u8, color: u32) {
+    let x0 = MARGIN_X + col * CHAR_W;
+    let y0 = MARGIN_Y + row * CHAR_H;
+    fill_rect(x0, y0, CHAR_W, CHAR_H, BG_COLOR);
+    let up = if ch.is_ascii_lowercase() && ch != b'x' {
+        ch - 32
+    } else {
+        ch
+    };
+    let rows = glyph_5x7(up);
+    for (ry, &bits) in rows.iter().enumerate() {
+        for rx in 0..5 {
+            if (bits & (1 << (4 - rx))) != 0 {
+                fill_rect(x0 + rx * SCALE, y0 + ry * SCALE, SCALE, SCALE, color);
+            }
+        }
+    }
+}
+
+pub struct FbConsoleUart;
+
+impl FbConsoleUart {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+unsafe impl Sync for FbConsoleUart {}
+unsafe impl Send for FbConsoleUart {}
+
+impl Configuration<UartConfig> for FbConsoleUart {
+    type Target = ();
+    fn configure(&self, _param: &UartConfig) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Uart<UartConfig, (), InterruptType, UartCtrlStatus> for FbConsoleUart {
+    fn set_break_signal(&self, _enable: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Has8bitDataReg for FbConsoleUart {
+    fn read_data8(&self) -> Result<u8> {
+        Err(HalError::NotReady)
+    }
+
+    fn write_data8(&self, data: u8) {
+        let mut st = FB_STATE.irqsave_lock();
+        if !st.initialized {
+            st.initialized = true;
+            clear_screen();
+        }
+        match data {
+            b'\r' => {
+                st.col = 0;
+            }
+            b'\n' => {
+                st.col = 0;
+                st.row += 1;
+                if st.row >= MAX_ROWS {
+                    st.row = 0;
+                    clear_screen();
+                }
+                kick_mdp();
+            }
+            0x20..=0x7e => {
+                let color = if st.row < 2 { HDR_COLOR } else { FG_COLOR };
+                draw_char(st.col, st.row, data, color);
+                st.col += 1;
+                if st.col >= MAX_COLS {
+                    st.col = 0;
+                    st.row += 1;
+                    if st.row >= MAX_ROWS {
+                        st.row = 0;
+                        clear_screen();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_data_ready(&self) -> bool {
+        false
+    }
+}
+
+impl HasLineStatusReg for FbConsoleUart {
+    fn is_bus_busy(&self) -> bool {
+        false
+    }
+}
+
+impl HasFifo for FbConsoleUart {
+    fn enable_fifo(&self, _num: u8) -> Result<()> {
+        Ok(())
+    }
+    fn is_tx_fifo_full(&self) -> bool {
+        false
+    }
+    fn is_rx_fifo_empty(&self) -> bool {
+        true
+    }
+}
+
+impl HasInterruptReg for FbConsoleUart {
+    type InterruptType = InterruptType;
+    fn clear_interrupt(&self, _int_type: Self::InterruptType) {}
+    fn disable_interrupt(&self, _intr: Self::InterruptType) {}
+    fn enable_interrupt(&self, _intr: Self::InterruptType) {}
+    fn get_interrupt(&self) -> Self::InterruptType {
+        InterruptType::Unknown
+    }
+}
+
+impl PlatPeri for FbConsoleUart {
+    fn enable(&self) {}
+    fn disable(&self) {}
+}
