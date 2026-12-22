@@ -440,6 +440,11 @@ pub mod sys_mremap {
                 if new_addr == 0 || new_addr % PAGE_SIZE != 0 {
                     return LINUX_EINVAL as usize;
                 }
+                if old_addr.checked_add(copy_len).is_none()
+                    || new_addr.checked_add(aligned_new).is_none()
+                {
+                    return LINUX_EFAULT as usize;
+                }
                 let mut kbuf = vec![0u8; copy_len];
                 aspace.read_mapped_bytes(old_addr, &mut kbuf);
 

@@ -1,0 +1,19 @@
+[package]
+name = "abi_verify_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+abi_verify = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "linux_abi"
+path = "../fuzz_targets.rs"
+test = false
+doc = false
+bench = false

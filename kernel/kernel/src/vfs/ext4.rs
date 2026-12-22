@@ -145,15 +145,18 @@ impl BlockIo for Ext4BlockDevice {
             let num_blocks = (count / 8) as usize;
             let base_blk = sector.raw() >> 3;
             for i in 0..num_blocks {
-                let blk = base_blk + i as u64;
+                let blk = base_blk.checked_add(i as u64).ok_or_else(Ext4Error::io)?;
                 let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
                 let cache_off = slot * BLOCK_CACHE_SIZE;
                 let buf_off = i * BLOCK_CACHE_SIZE;
                 if self.cache_tags[slot] != blk {
+                    let dev_off = blk
+                        .checked_mul(BLOCK_CACHE_SIZE as u64)
+                        .ok_or_else(Ext4Error::io)?;
                     let read = self
                         .device
                         .read(
-                            blk * BLOCK_CACHE_SIZE as u64,
+                            dev_off,
                             &mut self.cache_data[cache_off..cache_off + BLOCK_CACHE_SIZE],
                             false,
                         )

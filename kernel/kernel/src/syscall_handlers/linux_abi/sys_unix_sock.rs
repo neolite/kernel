@@ -1018,9 +1018,11 @@ pub mod sys_recvmsg {
         if !is_unix_fd(fd) {
             return LINUX_EBADF as usize;
         }
+        let peek = (flags & 0x2) != 0;
         let dontwait = (flags & 0x40) != 0;
         let mut msg = unsafe { core::ptr::read_unaligned(msg_ptr) };
         let mut total: isize = 0;
+        let mut out_msg_flags: i32 = 0;
         if !msg.msg_iov.is_null() && msg.msg_iovlen > 0 {
             let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
             let (rx_opt, nonblock, is_packet) = {
@@ -1040,7 +1042,12 @@ pub mod sys_recvmsg {
                 for attempt in 0..=max_waits {
                     {
                         let mut pipe = rx.irqsave_lock();
-                        if let Some(pkt) = pipe.packets.pop_front() {
+                        let next_pkt = if peek {
+                            pipe.packets.front().cloned()
+                        } else {
+                            pipe.packets.pop_front()
+                        };
+                        if let Some(pkt) = next_pkt {
                             pkt_opt = Some(pkt);
                             break;
                         }
@@ -1067,6 +1074,9 @@ pub mod sys_recvmsg {
                             off += n;
                             total += n as isize;
                         }
+                    }
+                    if off < pkt.len() {
+                        out_msg_flags |= 0x20; // MSG_TRUNC
                     }
                 } else if !eof {
                     return LINUX_EAGAIN as usize;
@@ -1151,7 +1161,7 @@ pub mod sys_recvmsg {
             }
         }
         msg.msg_controllen = out_ctrl_len;
-        msg.msg_flags = 0;
+        msg.msg_flags = out_msg_flags;
         unsafe { core::ptr::write_unaligned(msg_ptr, msg) };
         total as usize
     }

@@ -542,7 +542,9 @@ impl BinderDevice {
                 let child_rx_addr = sg_addrs[i].1;
                 for j in 0..sg_buffers.len() {
                     if sg_buffers[j].obj_index == parent_idx
-                        && parent_off + 8 <= sg_buffers[j].bytes.len()
+                        && parent_off
+                            .checked_add(8)
+                            .is_some_and(|end| end <= sg_buffers[j].bytes.len())
                     {
                         sg_buffers[j].bytes[parent_off..parent_off + 8]
                             .copy_from_slice(&child_rx_addr.to_le_bytes());
@@ -687,8 +689,9 @@ impl Device for BinderDevice {
                                                 .try_into()
                                                 .unwrap(),
                                         ) as usize;
-                                        if obj_off + core::mem::size_of::<BinderBufferObject>()
-                                            <= payload.len()
+                                        if obj_off
+                                            .checked_add(core::mem::size_of::<BinderBufferObject>())
+                                            .is_some_and(|end| end <= payload.len())
                                         {
                                             let bo = unsafe {
                                                 core::ptr::read_unaligned(
@@ -832,10 +835,19 @@ impl Device for BinderDevice {
                                                 {
                                                     let nfds = (fda.num_fds as usize).min(64);
                                                     for k in 0..nfds {
-                                                        let byte_off =
-                                                            fda.parent_offset as usize + k * 4;
-                                                        if byte_off + 4
-                                                            <= sg_buffers[sg_idx].bytes.len()
+                                                        let Some(byte_off) = (fda.parent_offset
+                                                            as usize)
+                                                            .checked_add(k * 4)
+                                                        else {
+                                                            break;
+                                                        };
+                                                        if byte_off
+                                                            .checked_add(4)
+                                                            .is_some_and(|end| {
+                                                                end <= sg_buffers[sg_idx]
+                                                                    .bytes
+                                                                    .len()
+                                                            })
                                                         {
                                                             let sender_fd = i32::from_le_bytes(
                                                                 sg_buffers[sg_idx].bytes

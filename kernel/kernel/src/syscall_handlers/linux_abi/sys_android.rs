@@ -1064,7 +1064,7 @@ pub mod sys_epoll_pwait {
         Other,
     }
 
-    fn resolve_watched(pid: u32, epfd: i32) -> (alloc::vec::Vec<(WatchedKind, u64)>, bool) {
+    fn resolve_watched(pid: u32, epfd: i32) -> (alloc::vec::Vec<(WatchedKind, u32, u64)>, bool) {
         let raw = EPOLL_WATCHES
             .irqsave_lock()
             .get(&(pid, epfd))
@@ -1072,7 +1072,7 @@ pub mod sys_epoll_pwait {
             .unwrap_or_default();
         let mut out = alloc::vec::Vec::with_capacity(raw.len());
         let mut has_input = false;
-        for (fd, _ev_mask, data) in raw {
+        for (fd, ev_mask, data) in raw {
             let kind = if super::super::sys_unix_sock::is_unix_fd(fd) {
                 WatchedKind::Unix(fd)
             } else if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
@@ -1089,7 +1089,7 @@ pub mod sys_epoll_pwait {
             } else {
                 WatchedKind::Other
             };
-            out.push((kind, data));
+            out.push((kind, ev_mask, data));
         }
         (out, has_input)
     }
@@ -1112,7 +1112,7 @@ pub mod sys_epoll_pwait {
         let max_wait_ms = if timeout_ms < 0 {
             u64::MAX
         } else {
-            (timeout_ms as u64).min(1000)
+            timeout_ms as u64
         };
         let start_us = time::Tick::now().as_micros() as u64;
         let max_us = max_wait_ms.saturating_mul(1000);
@@ -1132,9 +1132,12 @@ pub mod sys_epoll_pwait {
             }
             let mut ready = 0usize;
             if !events.is_null() && maxevents > 0 {
-                for (kind, data) in &watched {
+                for (kind, ev_mask, data) in &watched {
                     if ready >= maxevents as usize {
                         break;
+                    }
+                    if (*ev_mask & 1) == 0 && *ev_mask != 0 {
+                        continue;
                     }
                     let is_ready = match kind {
                         WatchedKind::Unix(fd) => super::super::sys_unix_sock::unix_has_data(*fd),
