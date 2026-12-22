@@ -130,7 +130,7 @@ impl FramebufferOps for JasonFramebuffer {
             self.dirty = false;
             let count = Self::kick_mdp();
             if count <= 5 {
-                crate::kinfo!("[FB0] commit #{} -> MDP_CTL0_START ok", count);
+                crate::kearly_println!("[FB0] commit #{} -> MDP_CTL0_START ok", count);
             }
         }
         Ok(())
