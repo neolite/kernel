@@ -148,6 +148,63 @@ unsafe fn load_user_variable_info(
     Ok(unsafe { *ptr })
 }
 
+/// Linux AArch64 (LP64) `struct fb_fix_screeninfo` layout (80 bytes).
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct LinuxFbFixScreeninfo {
+    id: [libc::c_char; 16],
+    smem_start: u64,
+    smem_len: u32,
+    type_: u32,
+    type_aux: u32,
+    visual: u32,
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    _pad0: u16,
+    line_length: u32,
+    _pad1: u32,
+    mmio_start: u64,
+    mmio_len: u32,
+    accel: u32,
+    capabilities: u16,
+    reserved: [u16; 2],
+    _pad2: u16,
+}
+
+const _: [(); 80] = [(); core::mem::size_of::<LinuxFbFixScreeninfo>()];
+
+unsafe fn store_user_linux_fixed_info(
+    ptr: *mut LinuxFbFixScreeninfo,
+    fixed_info: &FramebufferFixedInfo,
+) -> Result<(), ErrorKind> {
+    if ptr.is_null() {
+        return Err(ErrorKind::InvalidInput);
+    }
+    let linux_info = LinuxFbFixScreeninfo {
+        id: fixed_info.id,
+        smem_start: fixed_info.smem_start as u64,
+        smem_len: fixed_info.smem_len,
+        type_: fixed_info.type_,
+        type_aux: fixed_info.type_aux,
+        visual: fixed_info.visual,
+        xpanstep: fixed_info.xpanstep,
+        ypanstep: fixed_info.ypanstep,
+        ywrapstep: fixed_info.ywrapstep,
+        _pad0: 0,
+        line_length: fixed_info.line_length,
+        _pad1: 0,
+        mmio_start: fixed_info.mmio_start as u64,
+        mmio_len: fixed_info.mmio_len,
+        accel: fixed_info.accel,
+        capabilities: fixed_info.capabilities,
+        reserved: fixed_info.reserved,
+        _pad2: 0,
+    };
+    unsafe { *ptr = linux_info };
+    Ok(())
+}
+
 unsafe fn store_user_fixed_info(
     ptr: *mut FramebufferFixedInfo,
     fixed_info: &FramebufferFixedInfo,
@@ -320,7 +377,13 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
         const LINUX_FBIOGET_FSCREENINFO: u32 = 0x4602;
         const LINUX_FBIOPAN_DISPLAY: u32 = 0x4606;
         match request {
-            req if req == FBIOGET_FSCREENINFO || req == LINUX_FBIOGET_FSCREENINFO => {
+            req if req == LINUX_FBIOGET_FSCREENINFO => {
+                let fixed_info = self.ops.read().fixed_info()?;
+                unsafe {
+                    store_user_linux_fixed_info(arg as *mut LinuxFbFixScreeninfo, &fixed_info)
+                }
+            }
+            req if req == FBIOGET_FSCREENINFO => {
                 let fixed_info = self.ops.read().fixed_info()?;
                 unsafe { store_user_fixed_info(arg as *mut FramebufferFixedInfo, &fixed_info) }
             }
