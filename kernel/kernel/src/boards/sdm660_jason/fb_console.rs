@@ -110,7 +110,7 @@ fn fill_rect(x0: usize, y0: usize, w: usize, h: usize, color: u32) {
 
 static LAST_CONSOLE_KICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-fn kick_mdp() {
+pub fn kick_mdp() {
     let (mut now, frq): (u64, u64);
     unsafe {
         core::arch::asm!(
@@ -121,7 +121,7 @@ fn kick_mdp() {
             options(nomem, nostack),
         );
     }
-    let min_gap = (frq / 60).max(320_000); // >= 16.6ms pacing for Sharp TD4322 DSI CMD-mode
+    let min_gap = (frq / 15).max(1_280_000); // >= 66ms pacing so Sharp TD4322 DSI CMD-mode never tears
     let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Relaxed);
     while now.wrapping_sub(prev) < min_gap {
         core::hint::spin_loop();
