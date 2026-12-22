@@ -835,12 +835,12 @@ pub mod sys_getdents64 {
                 break;
             }
             let name_bytes = &name_slice[..name_len];
-            let linux_d_type = if d_type != 0 {
-                d_type
-            } else if name_bytes == b"." || name_bytes == b".." {
+            let linux_d_type = if name_bytes == b"." || name_bytes == b".." {
                 4 // DT_DIR
+            } else if d_type != 0 {
+                d_type
             } else {
-                0
+                8 // DT_REG fallback for synthetic tmpfs entries
             };
             unsafe {
                 let p = dirp.add(dst_off);
