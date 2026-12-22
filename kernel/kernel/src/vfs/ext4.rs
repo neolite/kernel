@@ -60,23 +60,36 @@ struct Ext4BlockDevice {
     device: Arc<dyn Device>,
     sector_size: u32,
     sector_count: u64,
+    readonly: bool,
     cache_tags: alloc::vec::Vec<u64>,
     cache_data: alloc::vec::Vec<u8>,
 }
 
 impl Ext4BlockDevice {
-    fn new(device: Arc<dyn Device>) -> Result<Self, Error> {
+    fn new(device: Arc<dyn Device>, readonly: bool) -> Result<Self, Error> {
         let sector_size = u32::from(device.sector_size().map_err(|_| code::EIO)?);
         let sector_count = device.capacity().map_err(|_| code::EIO)?;
         if sector_size == 0 {
             return Err(code::EINVAL);
         }
+        let slots = if readonly { 1024 } else { BLOCK_CACHE_SLOTS };
+        let mut cache_tags = alloc::vec::Vec::new();
+        let mut cache_data = alloc::vec::Vec::new();
+        cache_tags
+            .try_reserve_exact(slots)
+            .map_err(|_| code::ENOMEM)?;
+        cache_data
+            .try_reserve_exact(slots * BLOCK_CACHE_SIZE)
+            .map_err(|_| code::ENOMEM)?;
+        cache_tags.resize(slots, u64::MAX);
+        cache_data.resize(slots * BLOCK_CACHE_SIZE, 0);
         Ok(Self {
             device,
+            readonly,
             sector_size,
             sector_count,
-            cache_tags: alloc::vec![u64::MAX; BLOCK_CACHE_SLOTS],
-            cache_data: alloc::vec![0u8; BLOCK_CACHE_SLOTS * BLOCK_CACHE_SIZE],
+            cache_tags,
+            cache_data,
         })
     }
 
@@ -97,6 +110,9 @@ impl Ext4BlockDevice {
 
 impl BlockIo for Ext4BlockDevice {
     fn write(&mut self, buffer: &[u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+        if self.readonly {
+            return Err(Ext4Error::io());
+        }
         let expected = self.expected_len(count)?;
         if buffer.len() != expected {
             return Err(Ext4Error::invalid_block_size(buffer.len(), expected));
@@ -115,7 +131,7 @@ impl BlockIo for Ext4BlockDevice {
                 let base_blk = s >> 3;
                 for i in 0..num_blocks {
                     let blk = base_blk + i as u64;
-                    let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
+                    let slot = (blk as usize) & (self.cache_tags.len() - 1);
                     let cache_off = slot * BLOCK_CACHE_SIZE;
                     let buf_off = i * BLOCK_CACHE_SIZE;
                     self.cache_data[cache_off..cache_off + BLOCK_CACHE_SIZE]
@@ -126,7 +142,7 @@ impl BlockIo for Ext4BlockDevice {
                 let first_blk = s >> 3;
                 let last_blk = (s + u64::from(count) - 1) >> 3;
                 for blk in first_blk..=last_blk {
-                    let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
+                    let slot = (blk as usize) & (self.cache_tags.len() - 1);
                     if self.cache_tags[slot] == blk {
                         self.cache_tags[slot] = u64::MAX;
                     }
@@ -146,7 +162,7 @@ impl BlockIo for Ext4BlockDevice {
             let base_blk = sector.raw() >> 3;
             for i in 0..num_blocks {
                 let blk = base_blk.checked_add(i as u64).ok_or_else(Ext4Error::io)?;
-                let slot = (blk as usize) & (BLOCK_CACHE_SLOTS - 1);
+                let slot = (blk as usize) & (self.cache_tags.len() - 1);
                 let cache_off = slot * BLOCK_CACHE_SIZE;
                 let buf_off = i * BLOCK_CACHE_SIZE;
                 if self.cache_tags[slot] != blk {
@@ -197,29 +213,65 @@ impl BlockIo for Ext4BlockDevice {
     }
 }
 
+fn ext4_error(error: Ext4Error) -> Error {
+    #[cfg(target_board = "sdm660_jason")]
+    crate::boards::sdhci::append_log(format_args!("[ext4] {:?}", error));
+    error.into()
+}
+
 pub struct Ext4FileSystem {
     core: Mutex<Ext4Core>,
     root: Arc<Ext4Inode>,
     anonymous: Arc<TmpFileSystem>,
+    readonly: bool,
     mounted: AtomicBool,
 }
 
 impl Ext4FileSystem {
     pub fn new(device_name: &str) -> Result<Arc<Self>, Error> {
+        Self::open(device_name, MountOptions::read_write())
+    }
+
+    pub fn new_read_only(device_name: &str) -> Result<Arc<Self>, Error> {
+        Self::open(device_name, MountOptions::read_only_no_journal_replay())
+    }
+
+    fn open(device_name: &str, options: MountOptions) -> Result<Arc<Self>, Error> {
         let device = DeviceManager::get()
             .get_block_device(device_name)
             .ok_or(code::ENODEV)?;
-        let device = Ext4BlockDevice::new(device)?;
+        let device = Ext4BlockDevice::new(device, options.readonly)?;
         let services = MountServices::new(Ext4Clock, (), NoopObserver);
-        let mut core = Ext4::mount(device, services, MountOptions::read_write())?;
-        let root_info = core.inode(core.root_inode())?;
+        let mut core = Ext4::mount(device, services, options).map_err(ext4_error)?;
+        let root_info = core.inode(core.root_inode()).map_err(ext4_error)?;
 
         Ok(Arc::new_cyclic(move |weak_fs| Self {
             core: Mutex::new(core),
             root: Ext4Inode::new_root(weak_fs.clone(), root_info),
             anonymous: TmpFileSystem::new(),
-            mounted: AtomicBool::new(true),
+            readonly: options.readonly,
+            // The writable root is registered directly. Secondary mounts use Dcache::mount.
+            mounted: AtomicBool::new(!options.readonly),
         }))
+    }
+
+    #[cfg(target_board = "sdm660_jason")]
+    pub(super) fn log_root_entries(&self) {
+        use crate::boards::sdhci::append_log;
+        let entries = self
+            .core
+            .lock()
+            .read_directory(self.root.number, DirectoryCursor::Start, 12);
+        match entries {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Ok(name) = str::from_utf8(&entry.name) {
+                        append_log(format_args!("[system_ro] /{:.64}", name));
+                    }
+                }
+            }
+            Err(err) => append_log(format_args!("[system_ro] readdir failed: {:?}", err)),
+        }
     }
 
     fn check_mounted(&self) -> Result<(), Error> {
@@ -259,6 +311,7 @@ impl FileSystem for Ext4FileSystem {
         let stats = self.core.lock().statfs();
         FileSystemInfo {
             magic: EXT4_MAGIC,
+            flags: usize::from(self.readonly), // Linux ST_RDONLY = 1
             dev: 1,
             namelen: NAME_MAX,
             bsize: stats.block_size as usize,
@@ -380,7 +433,7 @@ impl InodeOps for Ext4Inode {
             .core
             .lock()
             .read_inode(self.number, offset as u64, buf)
-            .map_err(Into::into)
+            .map_err(ext4_error)
     }
 
     fn readlink(&self, buf: &mut [u8]) -> Result<usize, Error> {
@@ -431,7 +484,8 @@ impl InodeOps for Ext4Inode {
         let info = fs
             .core
             .lock()
-            .lookup_child(self.number, Self::file_name(name)?)?
+            .lookup_child(self.number, Self::file_name(name)?)
+            .map_err(ext4_error)?
             .ok_or(code::ENOENT)?;
         Ok(self.child(info))
     }

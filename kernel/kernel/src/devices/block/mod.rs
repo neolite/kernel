@@ -88,6 +88,14 @@ pub trait ErrorType {
 }
 
 pub trait BlockDriverOps: Send + Sync + ErrorType {
+    fn device_id(&self) -> DeviceId {
+        DeviceId::new(0, 0)
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// Gets the capacity of the block device, in 512 byte ([`SECTOR_SIZE`]) sectors.
     fn capacity(&self) -> u64;
     /// Get the sector size in bytes.
@@ -182,7 +190,7 @@ impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Device for Block<E, SECTOR
     }
 
     fn id(&self) -> DeviceId {
-        todo!()
+        self.driver.lock().device_id()
     }
 
     fn read(&self, pos: u64, buf: &mut [u8], _is_nonblocking: bool) -> Result<usize, ErrorKind> {
@@ -195,7 +203,14 @@ impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Device for Block<E, SECTOR
         let start_sector = (pos / SECTOR_SIZE as u64) as usize;
         let sector_offset = (pos % SECTOR_SIZE as u64) as usize;
         let sectors_coverred = (sector_offset + max_read).div_ceil(SECTOR_SIZE);
-        let mut sector_buf = vec![0u8; sectors_coverred * SECTOR_SIZE];
+        let bytes = sectors_coverred
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let mut sector_buf = alloc::vec::Vec::new();
+        sector_buf
+            .try_reserve_exact(bytes)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        sector_buf.resize(bytes, 0);
         self.driver
             .lock()
             .read_blocks(start_sector, &mut sector_buf)
@@ -206,6 +221,10 @@ impl<E: embedded_io::Error, const SECTOR_SIZE: usize> Device for Block<E, SECTOR
     }
 
     fn write(&self, pos: u64, buf: &[u8], _is_nonblocking: bool) -> Result<usize, ErrorKind> {
+        // Reject even partial writes before a read-modify-write touches the device.
+        if self.driver.lock().is_read_only() {
+            return Err(ErrorKind::PermissionDenied);
+        }
         // TODO: handle nonblocking write
         let total_write_size = min(buf.len() as u64, self.total_size.saturating_sub(pos)) as usize;
         if total_write_size == 0 {

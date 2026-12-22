@@ -1,13 +1,24 @@
-//! Single-user early boot probe. Single-sector ADMA2 reads only.
+//! Serialized GPT probe and read-only system partition. Single-sector ADMA2 reads only.
 use super::{
     config::{SDHCI_BASE, SDHCI_DMA_PHYS, SDHCI_DMA_SIZE, SDHCI_DMA_VIRT},
-    gpt::{self, Sector, Table},
+    gpt::{self, PartitionSlice, Sector, Table},
 };
-use crate::kearly_println;
+use crate::{
+    devices::{
+        block::{Block, BlockDriverOps, ErrorType},
+        DeviceId, DeviceManager,
+    },
+    kearly_println,
+    sync::SpinLock,
+};
+use alloc::{string::String, sync::Arc};
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const LOG_CAP: usize = 2048;
+static CONTROLLER: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
+static LOG_LOCK: SpinLock<()> = SpinLock::new(());
+
+const LOG_CAP: usize = 8192;
 static mut LOG_BUF: [u8; LOG_CAP] = [0; LOG_CAP];
 static LOG_LEN: AtomicUsize = AtomicUsize::new(0);
 static LOG_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -21,7 +32,9 @@ impl core::fmt::Write for LogBuf {
         let n = bytes.len().min(avail);
         if n > 0 {
             unsafe {
-                LOG_BUF[len..len + n].copy_from_slice(&bytes[..n]);
+                // Never form a mutable reference overlapping a published log slice.
+                let dst = core::ptr::addr_of_mut!(LOG_BUF).cast::<u8>().add(len);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
             }
             LOG_LEN.store(len + n, Ordering::Release);
         }
@@ -31,15 +44,20 @@ impl core::fmt::Write for LogBuf {
 
 macro_rules! emmc_log {
     ($($arg:tt)*) => {{
-        kearly_println!($($arg)*);
-        let _ = writeln!(LogBuf, $($arg)*);
+        append_log(format_args!($($arg)*));
     }};
 }
 
-/// The sole boot writer publishes an immutable prefix after each append.
+pub fn append_log(args: core::fmt::Arguments<'_>) {
+    let _guard = LOG_LOCK.lock();
+    kearly_println!("{}", args);
+    let _ = writeln!(LogBuf, "{}", args);
+}
+
+/// Writers only extend the published prefix, never overwrite it.
 pub fn saved_log_bytes() -> &'static [u8] {
     let len = LOG_LEN.load(Ordering::Acquire).min(LOG_CAP);
-    unsafe { &LOG_BUF[..len] }
+    unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(LOG_BUF).cast::<u8>(), len) }
 }
 
 pub fn dump_saved_log() {
@@ -375,7 +393,8 @@ fn block(lba: u32, data: &mut Sector) -> Result<()> {
     Ok(())
 }
 
-fn dump() -> Result<()> {
+fn dump() -> Result<Option<PartitionSlice>> {
+    let mut system = None;
     let mut sector = [0; 512];
     block(0, &mut sector)?;
     if sector[510..] != [0x55, 0xaa]
@@ -406,6 +425,15 @@ fn dump() -> Result<()> {
             let label = core::str::from_utf8(&name)
                 .unwrap_or("")
                 .trim_end_matches('\0');
+            if label == "system" {
+                if system.is_some() {
+                    return Err("duplicate system partition");
+                }
+                system = Some(PartitionSlice {
+                    start: u32::try_from(first).map_err(|_| "system LBA overflow")?,
+                    blocks,
+                });
+            }
             let base = label
                 .strip_suffix("_a")
                 .or_else(|| label.strip_suffix("_b"))
@@ -430,10 +458,12 @@ fn dump() -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(system)
 }
 
 pub fn probe_and_dump_gpt() -> Result<()> {
+    let mut system = CONTROLLER.lock();
+    *system = None;
     let power = byte(POWER);
     emmc_log!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
     emmc_log!(
@@ -446,19 +476,134 @@ pub fn probe_and_dump_gpt() -> Result<()> {
     );
     const REQUIRED: u32 = (1 << 19) | (1 << 28); // ADMA2 and v3 64-bit addressing
     if reg(0x40) & REQUIRED != REQUIRED {
+        emmc_log!("[eMMC] ADMA64 unsupported");
         return Err("ADMA64 unsupported");
     }
+    let result = with_events(|| {
+        prepare(power & 1 == 0)?;
+        *system = dump()?;
+        Ok(())
+    });
+    if let Err(reason) = result {
+        emmc_log!("[eMMC] skipped: {}", reason);
+    }
+    result
+}
+
+// Caller holds CONTROLLER for the entire transaction including IRQ cleanup.
+fn with_events(operation: impl FnOnce() -> Result<()>) -> Result<()> {
     let enable = reg(ENABLE);
     let signal = reg(SIGNAL);
     write(SIGNAL, 0u32);
     write(ENABLE, enable | EVENTS);
     write(IRQ, EVENTS);
-    let result = prepare(power & 1 == 0).and_then(|_| dump());
-    if let Err(reason) = result {
-        emmc_log!("[eMMC] skipped: {}", reason);
-    }
+    let result = operation();
     write(IRQ, EVENTS);
     write(ENABLE, enable);
     write(SIGNAL, signal);
     result
+}
+
+fn read_sector_locked(lba: u32, sector: &mut Sector) -> Result<()> {
+    let _guard = CONTROLLER.lock();
+    with_events(|| block(lba, sector))
+}
+
+#[derive(Debug, thiserror::Error)]
+enum EmmcBlockError {
+    #[error("read-only eMMC")]
+    ReadOnly,
+    #[error("invalid eMMC sector range")]
+    InvalidRange,
+    #[error("eMMC read failed: {0}")]
+    Read(&'static str),
+}
+
+impl embedded_io::Error for EmmcBlockError {
+    fn kind(&self) -> embedded_io::ErrorKind {
+        use embedded_io::ErrorKind;
+        match self {
+            Self::ReadOnly => ErrorKind::PermissionDenied,
+            Self::InvalidRange => ErrorKind::InvalidInput,
+            Self::Read(_) => ErrorKind::Other,
+        }
+    }
+}
+
+struct EmmcReadOnlyBlock {
+    slice: PartitionSlice,
+}
+
+impl ErrorType for EmmcReadOnlyBlock {
+    type Error = EmmcBlockError;
+}
+
+impl BlockDriverOps for EmmcReadOnlyBlock {
+    fn device_id(&self) -> DeviceId {
+        DeviceId::new(179, 1)
+    }
+
+    fn is_read_only(&self) -> bool {
+        !PartitionSlice::allow_write()
+    }
+
+    fn capacity(&self) -> u64 {
+        self.slice.blocks
+    }
+
+    fn sector_size(&self) -> u16 {
+        512
+    }
+
+    fn read_blocks(
+        &mut self,
+        block_id: usize,
+        buf: &mut [u8],
+    ) -> core::result::Result<(), Self::Error> {
+        let first = self
+            .slice
+            .translate(block_id as u64, (buf.len() / 512) as u64);
+        let Some(first) = first.filter(|_| buf.len() % 512 == 0) else {
+            emmc_log!("[eMMC] invalid block={} bytes={}", block_id, buf.len());
+            return Err(EmmcBlockError::InvalidRange);
+        };
+        for (index, chunk) in buf.chunks_exact_mut(512).enumerate() {
+            let lba = first + index as u32; // translate checked the last LBA
+            let sector = chunk.try_into().map_err(|_| EmmcBlockError::InvalidRange)?;
+            read_sector_locked(lba, sector).map_err(|reason| {
+                emmc_log!("[eMMC] CMD17 LBA={} failed: {}", lba, reason);
+                EmmcBlockError::Read(reason)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(
+        &mut self,
+        _block_id: usize,
+        _buf: &[u8],
+    ) -> core::result::Result<(), Self::Error> {
+        Err(EmmcBlockError::ReadOnly)
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+pub fn register_system_block() -> bool {
+    const NAME: &str = "emmc-system";
+    let Some(slice) = *CONTROLLER.lock() else {
+        emmc_log!("[eMMC] no system partition");
+        return false;
+    };
+    let driver = Arc::new(SpinLock::new(EmmcReadOnlyBlock { slice }));
+    let result = Block::<EmmcBlockError, 512>::new(NAME, driver).and_then(|block| {
+        DeviceManager::get().register_device(String::from(NAME), Arc::new(block))
+    });
+    if let Err(err) = result {
+        emmc_log!("[eMMC] register emmc-system failed: {:?}", err);
+        return false;
+    }
+    true
 }

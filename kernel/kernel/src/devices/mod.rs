@@ -27,8 +27,8 @@ use embedded_io::ErrorKind;
 use libc::*;
 use spin::{Once, RwLock as SpinRwLock};
 pub mod binder;
-// Block storage subsystem: virtio backend or flash backend.
-#[cfg(any(virtio, enable_block))]
+// Block storage subsystem: virtio, flash or Jason eMMC.
+#[cfg(any(virtio, enable_block, target_board = "sdm660_jason"))]
 pub mod block;
 pub mod bus;
 pub mod clock;

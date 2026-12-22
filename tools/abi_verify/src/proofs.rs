@@ -286,3 +286,39 @@ fn adb_service_routing_safe() {
         assert!(matches!(route, ShellLog | ShellStatus | Framebuffer));
     }
 }
+
+#[kani::proof]
+fn emmc_partition_slice_bounds() {
+    let slice = gpt::PartitionSlice {
+        start: kani::any(),
+        blocks: kani::any(),
+    };
+    let rel: u64 = kani::any();
+    let count: u64 = kani::any();
+    // Independent, widened specification also checks that valid requests succeed.
+    let start = u128::from(slice.start);
+    let end = u128::from(rel) + u128::from(count);
+    let translated = slice.translate(rel, count);
+    assert_eq!(
+        translated.is_some(),
+        count != 0 && end <= u128::from(slice.blocks) && start + end <= (1u128 << 32)
+    );
+    if let Some(first) = translated {
+        assert_eq!(u128::from(first), start + u128::from(rel));
+        let offset: u64 = kani::any();
+        kani::assume(offset < count);
+        let sector = first + u32::try_from(offset).unwrap();
+        assert!(sector >= slice.start);
+        assert!(u128::from(sector) < start + u128::from(slice.blocks));
+    }
+}
+
+#[kani::proof]
+fn emmc_read_only_policy() {
+    assert!(!gpt::PartitionSlice::allow_write());
+    let cmd: u8 = kani::any();
+    // Reject every command outside identification, selection, status and single read.
+    if gpt::allowed(cmd) {
+        assert!(matches!(cmd, 0 | 1 | 2 | 3 | 7 | 13 | 16 | 17));
+    }
+}

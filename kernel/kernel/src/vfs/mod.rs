@@ -27,7 +27,7 @@ use log::debug;
 mod dcache;
 mod devfs;
 pub mod dirent;
-#[cfg(rootfs_ext4)]
+#[cfg(any(rootfs_ext4, target_board = "sdm660_jason"))]
 mod ext4;
 #[cfg(fatfs)]
 mod fatfs;
@@ -74,6 +74,57 @@ fn ensure_mount_directory(parent: &alloc::sync::Arc<Dcache>, name: &str) -> Resu
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(target_board = "sdm660_jason")]
+pub(crate) fn mount_system_ro() -> Result<(), Error> {
+    use crate::boards::sdhci::append_log;
+
+    let fs = ext4::Ext4FileSystem::new_read_only("emmc-system")?;
+    let root = root::get_root_dir();
+    ensure_mount_directory(root, "system_ro")?;
+    let point = Dcache::new(
+        fs.root_inode(),
+        String::from("system_ro"),
+        root.get_weak_ref(),
+    );
+    point.mount(fs.clone())?;
+    append_log(format_args!(
+        "[system_ro] mounted emmc-system read-only at /system_ro"
+    ));
+
+    fs.log_root_entries();
+
+    // Resolve through the mounted dcache, including the system-as-root layout.
+    for path in ["system/build.prop", "build.prop"] {
+        let mut buf = [0u8; 4096];
+        let result = root
+            .lookup("system_ro")
+            .and_then(|dir| path.split('/').try_fold(dir, |dir, name| dir.lookup(name)));
+        let result = result.and_then(|entry| entry.inode().read_at(0, &mut buf, false));
+        match result {
+            Err(err) => append_log(format_args!("[system_ro] {} failed: {:?}", path, err)),
+            Ok(0) => append_log(format_args!("[system_ro] {} empty", path)),
+            Ok(n) => {
+                append_log(format_args!("[system_ro] {} read {} bytes", path, n));
+                for bytes in buf[..n].split(|b| *b == b'\n') {
+                    if let Ok(line) = core::str::from_utf8(bytes) {
+                        if line.starts_with("ro.build.version.release=")
+                            || line.starts_with("ro.product.model=")
+                            || line.starts_with("ro.build.fingerprint=")
+                            || line.starts_with("ro.product.system.model=")
+                            || line.starts_with("ro.system.build.fingerprint=")
+                            || line.starts_with("ro.system.build.version.release=")
+                        {
+                            append_log(format_args!("{}", line));
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Initialize the virtual file system

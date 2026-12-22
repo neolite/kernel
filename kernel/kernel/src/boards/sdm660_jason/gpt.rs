@@ -80,3 +80,24 @@ impl Table {
         Some((start, end - start + 1, &e[56..128]))
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct PartitionSlice {
+    pub start: u32,
+    pub blocks: u64,
+}
+
+impl PartitionSlice {
+    pub fn translate(&self, rel_block: u64, count: u64) -> Option<u32> {
+        let end = rel_block.checked_add(count)?;
+        if count == 0 || end > self.blocks {
+            return None;
+        }
+        self.start.checked_add(u32::try_from(end - 1).ok()?)?;
+        self.start.checked_add(u32::try_from(rel_block).ok()?)
+    }
+
+    pub const fn allow_write() -> bool {
+        false
+    }
+}

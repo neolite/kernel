@@ -135,6 +135,13 @@ extern "C" fn init() {
     #[cfg(enable_vfs)]
     init_vfs();
 
+    #[cfg(all(enable_vfs, target_board = "sdm660_jason"))]
+    if crate::boards::sdhci::register_system_block() {
+        if let Err(err) = vfs::mount_system_ro() {
+            crate::boards::sdhci::append_log(format_args!("[system_ro] mount failed: {:?}", err));
+        }
+    }
+
     scheduler::init();
     logger::logger_init();
     log::info!("BlueOS kernel booted");
