@@ -210,3 +210,37 @@ fn binder_fda_four_byte_window_matches_widened_arithmetic() {
         assert_eq!(range.end - range.start, 4);
     }
 }
+
+#[kani::proof]
+#[kani::unwind(18)]
+fn gpt_bounds() {
+    let header: gpt::Sector = kani::any();
+    if let Some(table) = gpt::Table::parse(&header) {
+        let index: u32 = kani::any();
+        let sector: gpt::Sector = kani::any();
+        if let Some((lba, offset)) = table.location(index) {
+            assert!(index < table.count() && lba >= 2 && offset <= 384);
+            let first = u64::from_le_bytes(header[40..48].try_into().unwrap());
+            let entries = u64::from_le_bytes(header[72..80].try_into().unwrap());
+            let stride = u32::from_le_bytes(header[84..88].try_into().unwrap());
+            assert!(entries <= lba as u64 && (lba as u64) < first);
+            assert!(offset + stride as usize <= 512);
+            assert!((lba as u64 - entries) * 512 + offset as u64 == index as u64 * stride as u64);
+            if let Some((start, blocks, name)) = table.entry(&sector, index) {
+                assert!(start > lba as u64 && blocks > 0 && name.len() == 72);
+                assert!(start + blocks <= u32::MAX as u64);
+            }
+        } else {
+            assert!(index >= table.count());
+        }
+    }
+}
+
+#[kani::proof]
+fn emmc_read_only() {
+    let cmd: u8 = kani::any();
+    if matches!(cmd, 24 | 25 | 27 | 28 | 29 | 35 | 36 | 38 | 42 | 56) {
+        assert!(!gpt::allowed(cmd));
+    }
+    assert_eq!(gpt::allowed(cmd), matches!(cmd,0..=3|7|13|16..=17));
+}

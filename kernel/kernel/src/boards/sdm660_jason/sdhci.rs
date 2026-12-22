@@ -1,0 +1,323 @@
+//! Single-user early boot probe. No DMA, data-out mode or card writes.
+use super::{
+    config::SDHCI_BASE,
+    gpt::{self, Sector, Table},
+};
+use crate::kearly_println;
+
+type Result<T> = core::result::Result<T, &'static str>;
+const STATE: usize = 0x24;
+const POWER: usize = 0x29;
+const CLOCK: usize = 0x2c;
+const IRQ: usize = 0x30;
+const ENABLE: usize = 0x34;
+const SIGNAL: usize = 0x38;
+// MSM v5 (MCI removed) maps these in HC, not the adjacent legacy core page.
+const PWR_STATUS: usize = 0x240;
+const PWR_CLEAR: usize = 0x248;
+const PWR_ACK: usize = 0x24c;
+const DONE: u32 = 1;
+const TRANSFER: u32 = 2;
+const READY: u32 = 1 << 5;
+const ERRORS: u32 = 0x07ff_8000;
+const EVENTS: u32 = ERRORS | DONE | TRANSFER | READY;
+const RCA: u32 = 1 << 16;
+
+// All callers use naturally aligned offsets in the mapped HC page.
+macro_rules! registers {
+    ($read:ident, $write:ident, $ty:ty) => {
+        fn $read(offset: usize) -> $ty {
+            unsafe { core::ptr::read_volatile((SDHCI_BASE + offset) as *const $ty) }
+        }
+        fn $write(offset: usize, value: $ty) {
+            unsafe { core::ptr::write_volatile((SDHCI_BASE + offset) as *mut $ty, value) }
+        }
+    };
+}
+registers!(byte, write8, u8);
+registers!(half, write16, u16);
+registers!(reg, write, u32);
+
+fn failure(reason: &'static str) -> &'static str {
+    kearly_println!(
+        "[eMMC] CMD{} STATE={:08x} IRQ/ERR={:08x}",
+        half(0xe) >> 8,
+        reg(STATE),
+        reg(IRQ)
+    );
+    kearly_println!(
+        "RESP={:08x} PWRSTS={:08x} ACK={:08x}",
+        reg(0x10),
+        reg(PWR_STATUS),
+        reg(PWR_ACK)
+    );
+    kearly_println!(
+        "CLK={:04x} PWR={:02x} AUTOERR={:04x}",
+        half(CLOCK),
+        byte(POWER),
+        half(0x3c)
+    );
+    reason
+}
+
+fn ticks() -> u64 {
+    let n: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntpct_el0",out(reg)n,options(nostack));
+    }
+    n
+}
+fn elapsed(start: u64, ms: u64) -> bool {
+    let hz: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0",out(reg)hz,options(nostack));
+    }
+    ticks().wrapping_sub(start) >= (hz / 1000) * ms
+}
+
+fn wait(offset: usize, mask: u32, want: u32, reason: &'static str) -> Result<()> {
+    let start = ticks();
+    for _ in 0..10_000_000 {
+        if reg(IRQ) & ERRORS != 0 {
+            return Err(failure("controller error"));
+        }
+        if reg(offset) & mask == want {
+            return Ok(());
+        }
+        if elapsed(start, 250) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    Err(failure(reason))
+}
+
+fn power_on() -> Result<()> {
+    let power = byte(POWER);
+    if power & 1 != 0 {
+        return Ok(());
+    }
+    // Only resume a retained voltage selection. Never guess a PMIC rail
+    // or acknowledge a request to change I/O voltage.
+    if !matches!(power & 14, 10 | 12 | 14) || reg(PWR_STATUS) & 15 != 0 {
+        return Err(failure("unknown supply or pending power event"));
+    }
+    write8(POWER, power | 1);
+    wait(PWR_STATUS, 2, 2, "BUS_ON timeout")?;
+    let pending = reg(PWR_STATUS) & 15;
+    // Qualcomm requires retrying CLEAR until the latch drops.
+    for _ in 0..10 {
+        write(PWR_CLEAR, pending);
+        if reg(PWR_STATUS) & 15 == 0 {
+            if pending != 2 {
+                write(PWR_ACK, 10u32); // BUS_FAIL | IO_FAIL
+                return Err(failure("unsupported power transition"));
+            }
+            write(PWR_ACK, 5u32); // BUS_SUCCESS | IO_SUCCESS
+            return wait(0x28, 1 << 8, 1 << 8, "power latch timeout");
+        }
+    }
+    Err(failure("power clear timeout"))
+}
+
+fn command(cmd: u8, arg: u32) -> Result<u32> {
+    if !gpt::allowed(cmd) {
+        return Err("forbidden command");
+    }
+    let flags: u16 = match cmd {
+        0 => 0,
+        1 => 2,     // R3
+        2 => 9,     // R2
+        7 => 0x1b,  // R1b
+        17 => 0x3a, // R1 with data
+        _ => 0x1a,
+    };
+    wait(STATE, 3, 0, "inhibit timeout")?;
+    write(IRQ, EVENTS);
+    if cmd == 17 {
+        write16(4, 512u16);
+        write16(6, 1u16);
+    }
+    write(8, arg);
+    write16(0xc, if cmd == 17 { 0x10u16 } else { 0u16 });
+    write16(0xe, (cmd as u16) << 8 | flags);
+    wait(IRQ, DONE, DONE, "command timeout")?;
+    write(IRQ, DONE);
+    let response = reg(0x10);
+    if cmd >= 3 && response & 0xfffb_a080 != 0 {
+        return Err(failure("card status error"));
+    }
+    if cmd == 7 {
+        wait(STATE, 2, 0, "select busy timeout")?;
+    }
+    Ok(response)
+}
+
+fn identify() -> Result<()> {
+    // Only restart in legacy, one-bit identification mode. Require a
+    // conservative divider for a source clock up to 400 MHz.
+    let clk = half(CLOCK);
+    let div = (clk >> 8) | ((clk & 0xc0) << 2);
+    if byte(0x28) & 0x26 != 0 || half(0x3e) & 7 != 0 || div < 500 || clk & 0x20 != 0 {
+        return Err("need LK legacy identification clock");
+    }
+    // Allow more than 74 initial clocks after enabling card clock.
+    let start = ticks();
+    for _ in 0..1_000_000 {
+        if elapsed(start, 2) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !elapsed(start, 2) {
+        return Err(failure("timer stalled"));
+    }
+    command(0, 0)?;
+    let start = ticks();
+    for _ in 0..1000 {
+        let ocr = command(1, 0x40ff_8080)?;
+        if ocr >> 31 != 0 {
+            if ocr & (1 << 30) == 0 {
+                return Err("byte-addressed eMMC");
+            }
+            command(2, 0)?;
+            command(3, RCA)?;
+            return Ok(());
+        }
+        if elapsed(start, 1200) {
+            break;
+        }
+        let pause = ticks();
+        for _ in 0..100_000 {
+            if elapsed(pause, 1) {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    Err(failure("CMD1 timeout"))
+}
+
+fn prepare(cold: bool) -> Result<()> {
+    power_on()?;
+    let clk = half(CLOCK);
+    if clk & 1 == 0 {
+        return Err(failure("internal clock off"));
+    }
+    wait(CLOCK, 2, 2, "clock unstable")?;
+    if clk & 4 == 0 {
+        write16(CLOCK, clk | 4);
+    }
+    if cold {
+        identify()?;
+    }
+    let state = (command(13, RCA)? >> 9) & 15;
+    match state {
+        4 => {}
+        3 => {
+            command(7, RCA)?;
+        }
+        0..=2 if !cold => {
+            identify()?;
+            command(7, RCA)?;
+        }
+        _ => return Err(failure("unsupported card state")),
+    }
+    if command(13, RCA)? & 0x1f00 != 0x900 {
+        return Err(failure("card not ready"));
+    }
+    command(16, 512)?;
+    Ok(())
+}
+
+fn block(lba: u32, data: &mut Sector) -> Result<()> {
+    command(17, lba)?;
+    wait(IRQ, READY, READY, "read ready timeout")?;
+    wait(STATE, 1 << 11, 1 << 11, "FIFO timeout")?;
+    write(IRQ, READY);
+    for chunk in data.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&reg(0x20).to_le_bytes());
+    }
+    wait(IRQ, TRANSFER, TRANSFER, "transfer timeout")?;
+    write(IRQ, TRANSFER);
+    Ok(())
+}
+
+fn dump() -> Result<()> {
+    let mut sector = [0; 512];
+    block(0, &mut sector)?;
+    if sector[510..] != [0x55, 0xaa]
+        || !sector[446..510]
+            .chunks_exact(16)
+            .any(|p| p[4] == 0xee && p[8..12] == [1, 0, 0, 0])
+    {
+        return Err("missing protective MBR");
+    }
+    block(1, &mut sector)?;
+    let table = Table::parse(&sector).ok_or("invalid GPT header")?;
+    kearly_println!("[GPT] {} slots   start LBA   size", table.count());
+    let mut cached = None;
+    for i in 0..table.count() {
+        let (lba, _) = table.location(i).ok_or("invalid GPT slot")?;
+        if cached != Some(lba) {
+            block(lba, &mut sector)?;
+            cached = Some(lba);
+        }
+        if let Some((first, blocks, raw)) = table.entry(&sector, i) {
+            let mut name = [0; 36];
+            for (dst, pair) in name.iter_mut().zip(raw.chunks_exact(2)) {
+                if pair == [0, 0] {
+                    break;
+                }
+                *dst = if pair[1] == 0 { pair[0] } else { b'?' };
+            }
+            let label = core::str::from_utf8(&name)
+                .unwrap_or("")
+                .trim_end_matches('\0');
+            let base = label
+                .strip_suffix("_a")
+                .or_else(|| label.strip_suffix("_b"))
+                .unwrap_or(label);
+            if matches!(
+                base,
+                "boot"
+                    | "system"
+                    | "vendor"
+                    | "userdata"
+                    | "recovery"
+                    | "persist"
+                    | "cache"
+                    | "modem"
+                    | "dtbo"
+                    | "vbmeta"
+                    | "super"
+                    | "misc"
+                    | "cust"
+            ) {
+                kearly_println!("{:<12} {:>10}  {} MiB", label, first, blocks / 2048);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn probe_and_dump_gpt() -> Result<()> {
+    let power = byte(POWER);
+    kearly_println!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
+    kearly_println!(
+        "STATE={:08x} CLK={:04x} PWR={:02x}",
+        reg(STATE),
+        half(CLOCK),
+        power
+    );
+    let enable = reg(ENABLE);
+    let signal = reg(SIGNAL);
+    write(SIGNAL, 0u32);
+    write(ENABLE, enable | EVENTS);
+    write(IRQ, EVENTS);
+    let result = prepare(power & 1 == 0).and_then(|_| dump());
+    write(IRQ, EVENTS);
+    write(ENABLE, enable);
+    write(SIGNAL, signal);
+    result
+}

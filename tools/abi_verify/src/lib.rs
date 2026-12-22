@@ -325,3 +325,30 @@ fn epoll_timeout_us(timeout_ms: i32) -> u64 {
     };
     wait.saturating_mul(1000)
 }
+
+#[path = "../../../kernel/kernel/src/boards/sdm660_jason/gpt.rs"]
+pub mod gpt;
+
+#[test]
+fn last_gpt_slot() {
+    let mut h = [0; 512];
+    h[..8].copy_from_slice(b"EFI PART");
+    h[12] = 92;
+    h[24] = 1;
+    h[32] = 200;
+    h[40] = 34;
+    h[48] = 166;
+    h[72] = 2;
+    h[80] = 128;
+    h[84] = 128;
+    let t = gpt::Table::parse(&h).unwrap();
+    assert_eq!(t.location(127), Some((33, 384)));
+    assert_eq!(t.location(128), None);
+    let mut s = [0; 512];
+    s[384] = 1;
+    s[416] = 34;
+    s[424] = 166;
+    assert_eq!(t.entry(&s, 127).unwrap().1, 133);
+    h[72] = 3;
+    assert!(gpt::Table::parse(&h).is_none());
+}

@@ -125,7 +125,12 @@ extern "C" fn init() {
     crate::boards::init_gpio();
 
     #[cfg(target_board = "sdm660_jason")]
-    crate::boards::framebuffer::register();
+    {
+        crate::boards::framebuffer::register();
+        if let Err(reason) = crate::boards::sdhci::probe_and_dump_gpt() {
+            crate::kearly_println!("[eMMC] skipped: {}", reason);
+        }
+    }
 
     #[cfg(enable_vfs)]
     init_vfs();

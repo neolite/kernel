@@ -3,6 +3,9 @@
 mod config;
 mod fb_console;
 pub mod framebuffer;
+mod gpt;
+pub mod sdhci;
+pub use config::{GCC_BASE, IMEM_RESTART_REASON_VIRT, SDHCI_VENDOR_BASE};
 
 use crate::{arch, arch::irq, scheduler, support::SmpStagedInit};
 use alloc::boxed::Box;

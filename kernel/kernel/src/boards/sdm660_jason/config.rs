@@ -34,6 +34,11 @@ pub const MDP_CTL0_START_VIRT: usize =
 // Qualcomm SDM660 eMMC 5.1 SDHCI (/soc/sdhci@c0c4000)
 pub const SDHCI_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_4000)).into_raw();
 
+pub const SDHCI_VENDOR_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_5000)).into_raw();
+pub const GCC_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0010_0000)).into_raw();
+pub const IMEM_RESTART_REASON_VIRT: usize =
+    kernel_phys_to_virt(PhysicalAddress::new(0x146b_f65c)).into_raw();
+
 // Physical DRAM range for buddy allocator (low 86 MiB block containing kernel at 0x8008_0000)
 pub const PHYS_DRAM_BASE: usize = 0x8000_0000;
 pub const PHYS_DRAM_SIZE: usize = 0x0560_0000;
@@ -60,12 +65,20 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
         PhysicalAddress::new(0x8000_0000),
         PhysicalAddress::new(0x8560_0000),
     )),
-    // High RAM (512 MiB window starting at 0xb040_0000 for paged heap & future userspace)
+    // High RAM (4 GiB window starting at 0xb040_0000 for paged heap & future userspace)
     MemoryBank::RAM((
         PhysicalAddress::new(0xb040_0000),
-        PhysicalAddress::new(0xd040_0000),
+        PhysicalAddress::new(0x1_b040_0000),
     )),
     // Low MMIO peripherals (0x0000_0000..0x4000_0000 1 GiB block — disjoint from RAM)
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x0010_0000),
+        PhysicalAddress::new(0x0019_4000),
+    )),
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x146b_f000),
+        PhysicalAddress::new(0x146c_0000),
+    )),
     // eMMC 5.1 SDHCI
     MemoryBank::MMIO((
         PhysicalAddress::new(0x0c0c_4000),
