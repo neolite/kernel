@@ -145,7 +145,7 @@ pub fn kick_mdp() {
             options(nomem, nostack),
         );
     }
-    let min_gap = (frq / 25).max(768_000); // max 25 Hz (~40ms) — non-blocking skip if too soon
+    let min_gap = (frq / 8).max(2_400_000); // max 8 Hz (~125ms) — keeps Sharp TD4322 DSI idle (no ryab!)
     let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Relaxed);
     if prev != 0 && now.wrapping_sub(prev) < min_gap {
         return;

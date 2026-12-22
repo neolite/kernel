@@ -8,7 +8,7 @@ use crate::{
 
 // Verified from live /soc/timer in jason.dtb: Non-Secure Physical Timer is PPI 2 -> INTID 18 (Level).
 pub const GENERIC_TIMER_IRQNUM: IrqNumber = IrqNumber::new(18);
-pub const HEAP_SIZE: u64 = 64 * 1024 * 1024;
+pub const HEAP_SIZE: u64 = 512 * 1024 * 1024;
 // ARM64 PSCI 1.0 SMC64 base (CPU_ON = 0xC400_0003) on Qualcomm SDM660 TrustZone.
 pub const PSCI_BASE: u32 = 0xC400_0000;
 
