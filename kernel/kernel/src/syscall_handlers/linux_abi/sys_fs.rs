@@ -834,13 +834,21 @@ pub mod sys_getdents64 {
             if dst_off + linux_reclen > count {
                 break;
             }
+            let name_bytes = &name_slice[..name_len];
+            let linux_d_type = if d_type != 0 {
+                d_type
+            } else if name_bytes == b"." || name_bytes == b".." {
+                4 // DT_DIR
+            } else {
+                0
+            };
             unsafe {
                 let p = dirp.add(dst_off);
                 core::ptr::write_bytes(p, 0, linux_reclen);
                 core::ptr::write_unaligned(p as *mut u64, d_ino);
                 core::ptr::write_unaligned(p.add(8) as *mut i64, d_off);
                 core::ptr::write_unaligned(p.add(16) as *mut u16, linux_reclen as u16);
-                *p.add(18) = d_type;
+                *p.add(18) = linux_d_type;
                 core::ptr::copy_nonoverlapping(name_slice.as_ptr(), p.add(19), name_len);
                 *p.add(19 + name_len) = 0;
             }
