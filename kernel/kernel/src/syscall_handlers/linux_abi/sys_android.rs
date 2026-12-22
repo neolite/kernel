@@ -1290,13 +1290,21 @@ pub mod sys_statfs {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _path, *const c_char, buf, *mut u64);
+        map_args!(ctx.args, 0, path, *const c_char, buf, *mut u64);
         if buf.is_null() {
             return LINUX_EFAULT as usize;
         }
+        let mut magic: u64 = 0xef53; // EXT4_SUPER_MAGIC
+        if !path.is_null() {
+            if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(path) }.to_str() {
+                if s.starts_with("/sys/fs/selinux") {
+                    magic = 0xf97c_ff8c; // SELINUX_MAGIC
+                }
+            }
+        }
         unsafe {
             core::ptr::write_bytes(buf as *mut u8, 0, 120);
-            *buf.add(0) = 0xef53; // EXT4_SUPER_MAGIC
+            *buf.add(0) = magic;
             *buf.add(1) = 4096; // f_bsize
             *buf.add(2) = 655360; // f_blocks
             *buf.add(3) = 200000; // f_bfree
