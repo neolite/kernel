@@ -1094,9 +1094,9 @@ pub mod sys_epoll_pwait {
             let kind = if super::super::sys_unix_sock::is_unix_fd(fd) {
                 WatchedKind::Unix(fd)
             } else if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
-                if path.starts_with("/dev/.eventfd_") {
+                if path.starts_with("/tmp/.eventfd_") || path.starts_with("/dev/.eventfd_") {
                     WatchedKind::EventFd(path)
-                } else if path.starts_with("/dev/.timerfd_") {
+                } else if path.starts_with("/tmp/.timerfd_") || path.starts_with("/dev/.timerfd_") {
                     WatchedKind::TimerFd(path)
                 } else if path.starts_with("/dev/input/event") {
                     has_input = true;
@@ -1233,7 +1233,7 @@ pub mod sys_eventfd2 {
 
     pub fn try_write(fd: i32, buf: *const u8, len: usize) -> Option<isize> {
         let path = super::super::sys_fs::lookup_fd_path(fd)?;
-        if !path.starts_with("/dev/.eventfd_") {
+        if !path.starts_with("/tmp/.eventfd_") && !path.starts_with("/dev/.eventfd_") {
             return None;
         }
         if buf.is_null() || len < 8 {
@@ -1248,7 +1248,7 @@ pub mod sys_eventfd2 {
 
     pub fn try_read(fd: i32, buf: *mut u8, count: usize) -> Option<isize> {
         let path = super::super::sys_fs::lookup_fd_path(fd)?;
-        if !path.starts_with("/dev/.eventfd_") {
+        if !path.starts_with("/tmp/.eventfd_") && !path.starts_with("/dev/.eventfd_") {
             return None;
         }
         if buf.is_null() || count < 8 {
@@ -1278,7 +1278,7 @@ pub mod sys_eventfd2 {
             return LINUX_EINVAL as usize;
         }
         let id = EVENTFD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = alloc::format!("/dev/.eventfd_{}", id);
+        let name = alloc::format!("/tmp/.eventfd_{}", id);
         super::super::sys_fs::record_fd_path(fd, &name);
         EVENTFD_VALS.irqsave_lock().insert(name, initval as u64);
         fd as usize
@@ -1815,9 +1815,9 @@ pub mod sys_ppoll {
                                 super::super::sys_unix_sock::unix_has_data(pfd.fd)
                             } else if let Some(path) = super::super::sys_fs::lookup_fd_path(pfd.fd)
                             {
-                                if path.starts_with("/dev/.eventfd_") {
+                                if path.starts_with("/tmp/.eventfd_") || path.starts_with("/dev/.eventfd_") {
                                     super::sys_eventfd2::is_ready(&path)
-                                } else if path.starts_with("/dev/.timerfd_") {
+                                } else if path.starts_with("/tmp/.timerfd_") || path.starts_with("/dev/.timerfd_") {
                                     super::sys_timerfd_create::is_ready(&path)
                                 } else {
                                     crate::devices::binder::has_pending_for_pid_path(pid, &path)
@@ -1912,7 +1912,7 @@ pub mod sys_timerfd_create {
 
     pub fn try_read(fd: i32, buf: *mut u8, count: usize) -> Option<isize> {
         let path = super::super::sys_fs::lookup_fd_path(fd)?;
-        if !path.starts_with("/dev/.timerfd_") {
+        if !path.starts_with("/tmp/.timerfd_") && !path.starts_with("/dev/.timerfd_") {
             return None;
         }
         if buf.is_null() || count < 8 {
@@ -1953,7 +1953,7 @@ pub mod sys_timerfd_create {
             return LINUX_EINVAL as usize;
         }
         let id = TIMERFD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = alloc::format!("/dev/.timerfd_{}", id);
+        let name = alloc::format!("/tmp/.timerfd_{}", id);
         super::super::sys_fs::record_fd_path(fd, &name);
         TIMERFD_MAP.irqsave_lock().insert(
             name,
@@ -1993,7 +1993,7 @@ pub mod sys_timerfd_settime {
         let Some(path) = super::super::sys_fs::lookup_fd_path(fd) else {
             return 0;
         };
-        if !path.starts_with("/dev/.timerfd_") {
+        if !path.starts_with("/tmp/.timerfd_") && !path.starts_with("/dev/.timerfd_") {
             return 0;
         }
         let int_sec = unsafe { core::ptr::read_unaligned(new_val as *const i64) };
