@@ -50,6 +50,7 @@ struct UnixSocket {
     bound_path: Option<Vec<u8>>,
     listening: bool,
     is_logd: bool,
+    is_lmkd: bool,
     nonblock: bool,
     accept_queue: VecDeque<i32>,
     rx: Option<Arc<SpinLock<UnixPipe>>>,
@@ -136,6 +137,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             bound_path: None,
             listening: false,
             is_logd: false,
+            is_lmkd: false,
             nonblock: true,
             accept_queue: VecDeque::new(),
             rx: Some(p.clone()),
@@ -149,6 +151,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             bound_path: None,
             listening: false,
             is_logd: false,
+            is_lmkd: false,
             nonblock: true,
             accept_queue: VecDeque::new(),
             rx: None,
@@ -186,13 +189,28 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
     if buf.is_null() {
         return LINUX_EFAULT;
     }
-    let (tx, is_logd) = {
+    let (tx, rx, is_logd, is_lmkd) = {
         let tbl = UNIX_TABLE.irqsave_lock();
         match tbl.sockets.get(&fd) {
-            Some(s) => (s.tx.clone(), s.is_logd),
+            Some(s) => (s.tx.clone(), s.rx.clone(), s.is_logd, s.is_lmkd),
             None => return LINUX_EBADF,
         }
     };
+    if is_lmkd {
+        if len >= 4 {
+            let data = unsafe { core::slice::from_raw_parts(buf, len) };
+            let cmd = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            // LMK_GETKILLCNT (4) and LMK_UPDATE_PROPS (7) expect an 8-byte ack reply.
+            if cmd == 4 || cmd == 7 {
+                if let Some(rx_pipe) = rx {
+                    let mut reply = [0u8; 8];
+                    reply[0..4].copy_from_slice(&cmd.to_be_bytes());
+                    rx_pipe.irqsave_lock().buf.extend(reply);
+                }
+            }
+        }
+        return len as isize;
+    }
     if is_logd {
         // Print printable logcat payload from /dev/socket/logdw directly to console!
         let data = unsafe { core::slice::from_raw_parts(buf, len) };
@@ -283,6 +301,7 @@ pub fn unix_dup(fd: i32) -> isize {
         bound_path: None,
         listening: orig.listening,
         is_logd: orig.is_logd,
+        is_lmkd: orig.is_lmkd,
         nonblock: orig.nonblock,
         accept_queue: VecDeque::new(),
         rx: orig.rx.clone(),
@@ -308,6 +327,7 @@ pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
         bound_path: None,
         listening: orig.listening,
         is_logd: orig.is_logd,
+        is_lmkd: orig.is_lmkd,
         nonblock: orig.nonblock,
         accept_queue: VecDeque::new(),
         rx: orig.rx.clone(),
@@ -359,6 +379,7 @@ pub mod sys_socket {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                is_lmkd: false,
                 nonblock,
                 accept_queue: VecDeque::new(),
                 rx: None,
@@ -396,6 +417,7 @@ pub mod sys_socketpair {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                is_lmkd: false,
                 nonblock,
                 accept_queue: VecDeque::new(),
                 rx: Some(p10.clone()),
@@ -409,6 +431,7 @@ pub mod sys_socketpair {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                is_lmkd: false,
                 nonblock,
                 accept_queue: VecDeque::new(),
                 rx: Some(p01),
@@ -477,6 +500,14 @@ pub mod sys_connect {
             }
             return LINUX_EBADF as usize;
         }
+        if path.as_slice() == b"/dev/socket/lmkd" {
+            if let Some(client) = tbl.sockets.get_mut(&fd) {
+                client.is_lmkd = true;
+                client.rx = Some(UnixPipe::new());
+                return 0;
+            }
+            return LINUX_EBADF as usize;
+        }
         let Some(&server_fd) = tbl.listeners.get(&path) else {
             return LINUX_ENOENT as usize;
         };
@@ -498,6 +529,7 @@ pub mod sys_connect {
                 bound_path: None,
                 listening: false,
                 is_logd: false,
+                is_lmkd: false,
                 nonblock: false,
                 accept_queue: VecDeque::new(),
                 rx: Some(c2s),
