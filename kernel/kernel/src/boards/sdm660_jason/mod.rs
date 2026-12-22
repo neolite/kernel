@@ -10,6 +10,7 @@ use blueos_kconfig::CONFIG_NUM_CORES;
 
 pub(crate) use config::{CPU_AFFINITIES, MEMORY_BANKS};
 pub use config::{PHYS_DRAM_BASE, PHYS_DRAM_SIZE, TEXT_OFFSET};
+pub use fb_console::panic_write_line;
 pub type ClockImpl = crate::devices::clock::gic_generic_timer::GenericClock;
 
 static STAGING: SmpStagedInit = SmpStagedInit::new();
@@ -77,13 +78,75 @@ pub(crate) fn init() {
     STAGING.run(4, false, arch::irq::cpu_init);
     let _ = arch::irq::register_handler(config::GENERIC_TIMER_IRQNUM, Box::new(TimerIrq {}));
     STAGING.run(5, false, || {
+        irq::set_trigger(
+            config::GENERIC_TIMER_IRQNUM,
+            arch::current_cpu_id(),
+            irq::IrqTrigger::Level,
+        );
         irq::enable_irq_with_priority(
             config::GENERIC_TIMER_IRQNUM,
             arch::current_cpu_id(),
             irq::Priority::Normal,
         );
     });
-    crate::kearly_println!("[3/4] GICV3 + CPU_INIT + TIMER IRQ 30: OK!");
+    // Isolated CPU0 timer self-test (IRQs still masked): prove CNTP expiry sets GICR_ISPENDR0 bit 18.
+    {
+        let gicr_sgi_base = config::GICR + 0x1_0000;
+        let ispend_before =
+            unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0200) as *const u32) };
+        let (cntfrq, cnt0): (u64, u64);
+        unsafe {
+            core::arch::asm!(
+                "mrs {0}, cntfrq_el0",
+                "mrs {1}, cntpct_el0",
+                out(reg) cntfrq,
+                out(reg) cnt0,
+                options(nomem, nostack),
+            );
+            let target = cnt0 + (cntfrq / 200).max(10_000);
+            core::arch::asm!(
+                "msr cntp_cval_el0, {0}",
+                "mov x9, #1",
+                "msr cntp_ctl_el0, x9",
+                "isb",
+                in(reg) target,
+                out("x9") _,
+                options(nomem, nostack),
+            );
+        }
+        let mut ctl_after: u64 = 0;
+        for _ in 0..2_000_000u32 {
+            unsafe {
+                core::arch::asm!("mrs {0}, cntp_ctl_el0", out(reg) ctl_after, options(nomem, nostack));
+            }
+            if (ctl_after & 4) != 0 {
+                break;
+            }
+        }
+        let ispend_after =
+            unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0200) as *const u32) };
+        let isenabler =
+            unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0100) as *const u32) };
+        unsafe {
+            // Disarm test timer cleanly before scheduler takes over.
+            core::arch::asm!("msr cntp_ctl_el0, xzr", "isb", options(nomem, nostack));
+        }
+        crate::kearly_println!(
+            "[3/4] GICV3 + TIMER IRQ {} (LEVEL) SELF-TEST:",
+            u32::from(config::GENERIC_TIMER_IRQNUM)
+        );
+        crate::kearly_println!(
+            "      CNTFRQ={} CTL=0x{:x} ISEN=0x{:08x}",
+            cntfrq,
+            ctl_after,
+            isenabler
+        );
+        crate::kearly_println!(
+            "      ISPENDR0: 0x{:08x} -> 0x{:08x}",
+            ispend_before,
+            ispend_after
+        );
+    }
     #[cfg(smp)]
     STAGING.run(6, true, || arch::secondary_cpu_setup(config::PSCI_BASE));
     #[cfg(smp)]
@@ -107,8 +170,8 @@ pub struct TimerIrq;
 impl IsrDesc for TimerIrq {
     fn service_isr(&self) {
         let t = TIMER_IRQ_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        if t == 1 || (t <= 1000 && t % 100 == 0) {
-            crate::kearly_println!("[IRQ 30] GENERIC TIMER TICK={} ({}s)", t, t / 100);
+        if t <= 5 || t % 20 == 0 {
+            crate::kearly_println!("[IRQ 18] TIMER FIRED #{}", t);
         }
         crate::time::handle_clock_interrupt();
     }

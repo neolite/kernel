@@ -258,6 +258,7 @@ mod tests {
         let _guard = DisableInterruptGuard::new();
         #[cfg(target_board = "sdm660_jason")]
         {
+            crate::boards::panic_write_line("!!! KERNEL PANIC (SEE LOG) !!!");
             crate::kearly_println!("!!! KERNEL PANIC !!!");
             crate::kearly_println!("{}", info);
             loop {

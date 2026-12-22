@@ -6,7 +6,8 @@ use crate::{
     mm::{kernel_phys_to_virt, memory_bank::MemoryBank, PhysicalAddress},
 };
 
-pub const GENERIC_TIMER_IRQNUM: IrqNumber = IrqNumber::new(30);
+// Verified from live /soc/timer in jason.dtb: Non-Secure Physical Timer is PPI 2 -> INTID 18 (Level).
+pub const GENERIC_TIMER_IRQNUM: IrqNumber = IrqNumber::new(18);
 pub const HEAP_SIZE: u64 = 64 * 1024 * 1024;
 pub const PSCI_BASE: u32 = 0x84000000;
 

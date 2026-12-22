@@ -143,6 +143,44 @@ fn draw_char(col: usize, row: usize, ch: u8, color: u32) {
     }
 }
 
+static PANIC_IN_PROGRESS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free, allocation-free fatal banner on the bottom row of the display.
+/// Safe to call even if `FB_STATE` is already held during a panic or sync fault.
+pub fn panic_write_line(msg: &str) {
+    if PANIC_IN_PROGRESS
+        .compare_exchange(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let y0 = FB_HEIGHT - 140;
+    fill_rect(0, y0 - 10, FB_WIDTH, 100, 0xFF8B_0000);
+    for (i, &b) in msg.as_bytes().iter().take(MAX_COLS).enumerate() {
+        let x0 = MARGIN_X + i * CHAR_W;
+        let up = if b.is_ascii_lowercase() && b != b'x' {
+            b - 32
+        } else {
+            b
+        };
+        let rows = glyph_5x7(up);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    fill_rect(x0 + rx * SCALE, y0 + ry * SCALE, SCALE, SCALE, 0xFFFF_FFFF);
+                }
+            }
+        }
+    }
+    kick_mdp();
+}
+
 pub struct FbConsoleUart;
 
 impl FbConsoleUart {

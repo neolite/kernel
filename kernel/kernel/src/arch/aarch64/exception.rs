@@ -271,8 +271,11 @@ extern "C" fn trap_exception(context: &mut Context) -> usize {
 extern "C" fn trap_irq(context: &mut Context) -> usize {
     let sp = context as *const _ as usize;
     let irq = irq::get_interrupt();
-    irq::trigger_irq(irq);
-    irq::end_interrupt(irq);
+    let id = u32::from(irq);
+    if id < 1020 {
+        let _ = irq::trigger_irq(irq);
+        irq::end_interrupt(irq);
+    }
     local_context::assert_irqs_can_enable();
     sp
 }
@@ -280,10 +283,11 @@ extern "C" fn trap_irq(context: &mut Context) -> usize {
 extern "C" fn trap_fiq(context: &mut Context) -> usize {
     let sp = context as *const _ as usize;
     let fiq = irq::get_interrupt();
-    if u32::from(fiq) != 1023 {
-        irq::trigger_irq(fiq);
+    let id = u32::from(fiq);
+    if id < 1020 {
+        let _ = irq::trigger_irq(fiq);
+        irq::end_interrupt(fiq);
     }
-    irq::end_interrupt(fiq);
     local_context::assert_irqs_can_enable();
     sp
 }

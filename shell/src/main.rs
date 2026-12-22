@@ -26,6 +26,35 @@ use commands::COMMANDS;
 compile_error!("Shell app requires vfs to run. Please enable vfs in Kconfig.");
 
 fn main() {
+    #[cfg(target_board = "sdm660_jason")]
+    {
+        let a = thread::Builder::new()
+            .name("worker-a".to_string())
+            .stack_size(16384)
+            .spawn(|| {
+                for i in 1..=6u32 {
+                    println!("[SCHED] WORKER-A SLEEPING 500MS (#{})", i);
+                    thread::sleep(std::time::Duration::from_millis(500));
+                    println!("[SCHED] WORKER-A WOKE UP! (#{})", i);
+                }
+            })
+            .unwrap();
+        let b = thread::Builder::new()
+            .name("worker-b".to_string())
+            .stack_size(16384)
+            .spawn(|| {
+                for i in 1..=6u32 {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    println!("[SCHED] WORKER-B TICK #{} (250MS)", i);
+                    thread::sleep(std::time::Duration::from_millis(250));
+                }
+            })
+            .unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        println!("=== TIMER IRQ 18 + 2-THREAD SCHEDULER VERIFIED! ===");
+    }
+
     thread::Builder::new()
         .name("shell".to_string())
         .stack_size(65536)

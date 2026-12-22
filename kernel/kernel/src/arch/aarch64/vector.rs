@@ -72,5 +72,6 @@ unsafe extern "C" {
 pub fn init() {
     unsafe {
         VBAR_EL1.set(addr_of!(vector_table) as u64);
+        core::arch::asm!("isb", options(nostack, nomem));
     }
 }
