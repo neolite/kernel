@@ -1013,6 +1013,14 @@ static EPOLL_WATCHES: crate::sync::SpinLock<
     alloc::collections::BTreeMap<(u32, i32), alloc::vec::Vec<(i32, u32, u64)>>,
 > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
 
+static EPOLL_CTL_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static EPOLL_IO_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub fn notify_epoll_io() {
+    EPOLL_IO_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
 pub mod sys_epoll_ctl {
     use super::*;
 
@@ -1038,12 +1046,53 @@ pub mod sys_epoll_ctl {
             }
             _ => {}
         }
+        EPOLL_CTL_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
         0
     }
 }
 
 pub mod sys_epoll_pwait {
     use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    enum WatchedKind {
+        Unix(i32),
+        EventFd(alloc::string::String),
+        TimerFd(alloc::string::String),
+        Input,
+        Binder(alloc::string::String),
+        Other,
+    }
+
+    fn resolve_watched(pid: u32, epfd: i32) -> (alloc::vec::Vec<(WatchedKind, u64)>, bool) {
+        let raw = EPOLL_WATCHES
+            .irqsave_lock()
+            .get(&(pid, epfd))
+            .cloned()
+            .unwrap_or_default();
+        let mut out = alloc::vec::Vec::with_capacity(raw.len());
+        let mut has_input = false;
+        for (fd, _ev_mask, data) in raw {
+            let kind = if super::super::sys_unix_sock::is_unix_fd(fd) {
+                WatchedKind::Unix(fd)
+            } else if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
+                if path.starts_with("/dev/.eventfd_") {
+                    WatchedKind::EventFd(path)
+                } else if path.starts_with("/dev/.timerfd_") {
+                    WatchedKind::TimerFd(path)
+                } else if path.starts_with("/dev/input/event") {
+                    has_input = true;
+                    WatchedKind::Input
+                } else {
+                    WatchedKind::Binder(path)
+                }
+            } else {
+                WatchedKind::Other
+            };
+            out.push((kind, data));
+        }
+        (out, has_input)
+    }
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
@@ -1067,32 +1116,35 @@ pub mod sys_epoll_pwait {
         };
         let start_us = time::Tick::now().as_micros() as u64;
         let max_us = max_wait_ms.saturating_mul(1000);
+
+        let mut ctl_gen = EPOLL_CTL_GEN.load(Ordering::Acquire);
+        let (mut watched, mut has_input) = resolve_watched(pid, epfd);
+        let mut last_io_gen = EPOLL_IO_GEN.load(Ordering::Acquire);
+        let mut sleep_ticks: usize = 1;
+
         loop {
-            let watched = EPOLL_WATCHES
-                .irqsave_lock()
-                .get(&(pid, epfd))
-                .cloned()
-                .unwrap_or_default();
+            let cur_ctl = EPOLL_CTL_GEN.load(Ordering::Acquire);
+            if cur_ctl != ctl_gen {
+                ctl_gen = cur_ctl;
+                let (w, hi) = resolve_watched(pid, epfd);
+                watched = w;
+                has_input = hi;
+            }
             let mut ready = 0usize;
             if !events.is_null() && maxevents > 0 {
-                for (fd, _ev_mask, data) in watched {
+                for (kind, data) in &watched {
                     if ready >= maxevents as usize {
                         break;
                     }
-                    let is_ready = if super::super::sys_unix_sock::is_unix_fd(fd) {
-                        super::super::sys_unix_sock::unix_has_data(fd)
-                    } else if let Some(path) = super::super::sys_fs::lookup_fd_path(fd) {
-                        if path.starts_with("/dev/.eventfd_") {
-                            super::sys_eventfd2::is_ready(&path)
-                        } else if path.starts_with("/dev/.timerfd_") {
-                            super::sys_timerfd_create::is_ready(&path)
-                        } else if path.starts_with("/dev/input/event") {
-                            crate::devices::input::has_pending_events()
-                        } else {
-                            crate::devices::binder::has_pending_for_pid_path(pid, &path)
+                    let is_ready = match kind {
+                        WatchedKind::Unix(fd) => super::super::sys_unix_sock::unix_has_data(*fd),
+                        WatchedKind::EventFd(path) => super::sys_eventfd2::is_ready(path),
+                        WatchedKind::TimerFd(path) => super::sys_timerfd_create::is_ready(path),
+                        WatchedKind::Input => crate::devices::input::has_pending_events(),
+                        WatchedKind::Binder(path) => {
+                            crate::devices::binder::has_pending_for_pid_path(pid, path)
                         }
-                    } else {
-                        false
+                        WatchedKind::Other => false,
                     };
                     if is_ready {
                         unsafe {
@@ -1101,7 +1153,7 @@ pub mod sys_epoll_pwait {
                                 LinuxEpollEvent {
                                     events: 1, // EPOLLIN
                                     _pad: 0,
-                                    data,
+                                    data: *data,
                                 },
                             );
                         }
@@ -1112,25 +1164,29 @@ pub mod sys_epoll_pwait {
             if ready > 0 || (time::Tick::now().as_micros() as u64).saturating_sub(start_us) >= max_us {
                 return ready;
             }
-            let coarse = ((5u64 * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000).max(1) as usize;
+            let cur_io = EPOLL_IO_GEN.load(Ordering::Acquire);
+            if has_input || cur_io != last_io_gen {
+                last_io_gen = cur_io;
+                sleep_ticks = 1;
+            } else {
+                sleep_ticks = (sleep_ticks * 2).min(10);
+            }
             let t_before = time::Tick::now().as_micros() as u64;
-            scheduler::suspend_me_for::<()>(time::Tick(coarse), None);
+            scheduler::suspend_me_for::<()>(time::Tick(sleep_ticks), None);
             let dt_us = (time::Tick::now().as_micros() as u64).saturating_sub(t_before);
             {
-                use core::sync::atomic::{AtomicU64, Ordering};
                 static SLEEP_CNT: AtomicU64 = AtomicU64::new(0);
                 static SLEEP_SUM_US: AtomicU64 = AtomicU64::new(0);
                 static SLEEP_MAX_US: AtomicU64 = AtomicU64::new(0);
                 let cnt = SLEEP_CNT.fetch_add(1, Ordering::Relaxed) + 1;
                 let sum = SLEEP_SUM_US.fetch_add(dt_us, Ordering::Relaxed) + dt_us;
                 let _ = SLEEP_MAX_US.fetch_max(dt_us, Ordering::Relaxed);
-                if cnt % 2000 == 0 {
+                if cnt % 10000 == 0 {
                     let mx = SLEEP_MAX_US.swap(0, Ordering::Relaxed);
                     let avg = sum / cnt;
                     log::info!(
-                        "[epoll-prof] tps={} coarse_ticks={} n={} avg_sleep_us={} max_sleep_us={}",
+                        "[epoll-prof] tps={} n={} avg_sleep_us={} max_sleep_us={}",
                         blueos_kconfig::CONFIG_TICKS_PER_SECOND,
-                        coarse,
                         cnt,
                         avg,
                         mx

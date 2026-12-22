@@ -269,24 +269,24 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
     let mut pipe = tx.irqsave_lock();
     if pipe.packet_mode {
-        if len == 304 || len == 24 || len == 32 {
-            if len == 304 {
-                let msg_type = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let seq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::info!(
-                    "[touch-trace] T5_send fd={} type={} seq={} len={} us={}",
-                    fd,
-                    msg_type,
-                    seq,
-                    len,
-                    time::Tick::now().as_micros()
-                );
-            }
+        if len == 304 {
+            let msg_type = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            let seq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            log::info!(
+                "[touch-trace] T5_send fd={} type={} seq={} len={} us={}",
+                fd,
+                msg_type,
+                seq,
+                len,
+                time::Tick::now().as_micros()
+            );
         }
         pipe.packets.push_back(data.to_vec());
     } else {
         pipe.buf.extend(data.iter().copied());
     }
+    drop(pipe);
+    super::sys_android::notify_epoll_io();
     len as isize
 }
 
