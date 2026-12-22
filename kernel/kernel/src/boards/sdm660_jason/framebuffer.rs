@@ -14,10 +14,30 @@ use embedded_io::ErrorKind;
 const FB_BPP: usize = 4;
 const FB_BYTE_LEN: usize = FB_WIDTH * FB_HEIGHT * FB_BPP;
 
+static LAST_MDP_KICK_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub struct JasonFramebuffer;
 
 impl JasonFramebuffer {
     fn kick_mdp() {
+        let (now, frq): (u64, u64);
+        unsafe {
+            core::arch::asm!(
+                "mrs {0}, cntpct_el0",
+                "mrs {1}, cntfrq_el0",
+                out(reg) now,
+                out(reg) frq,
+                options(nomem, nostack),
+            );
+        }
+        // Sharp TD4322 MIPI DSI CMD-mode panel needs >= 33ms (~30Hz) between CTL0_START kicks
+        // so we never overrun the DSI command FIFO during rapid userspace writes.
+        let min_gap = (frq / 30).max(640_000);
+        let prev = LAST_MDP_KICK_CYCLES.load(core::sync::atomic::Ordering::Relaxed);
+        if now.wrapping_sub(prev) < min_gap {
+            return;
+        }
+        LAST_MDP_KICK_CYCLES.store(now, core::sync::atomic::Ordering::Relaxed);
         unsafe {
             core::arch::asm!("dsb sy", options(nostack));
             write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0049);
