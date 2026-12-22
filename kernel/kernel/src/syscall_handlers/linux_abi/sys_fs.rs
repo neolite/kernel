@@ -415,7 +415,7 @@ pub mod sys_openat {
             static ASHMEM_SEQ: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(1);
             let id = ASHMEM_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let name = alloc::format!("/dev/.ashmem_{}", id);
+            let name = alloc::format!("/tmp/.ashmem_{}", id);
             let name_nul = alloc::format!("{}\0", name);
             let fd = vfs_syscalls::open(
                 name_nul.as_ptr() as *const c_char,
@@ -524,7 +524,7 @@ pub mod sys_fstat {
         }
         let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
         if let Some(p) = lookup_fd_path(fd) {
-            if p.starts_with("/dev/.memfd_") {
+            if p.starts_with("/dev/.memfd_") || p.starts_with("/tmp/.memfd_") || p.starts_with("/tmp/.ashmem_") {
                 if let Some(sz) = crate::syscall_handlers::linux_abi::sys_android::sys_memfd_create::get_memfd_size(&p) {
                     linux_stat.st_size = sz as i64;
                 }

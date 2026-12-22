@@ -118,7 +118,7 @@ pub fn do_mmap(
         // Zero-copy cross-process shared memory for memfd / ashmem GraphicBuffers.
         if !is_anon && !is_fixed && is_shared && fd >= 0 {
             if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
-                if p.starts_with("/dev/.memfd_") {
+                if p.starts_with("/dev/.memfd_") || p.starts_with("/tmp/.memfd_") || p.starts_with("/tmp/.ashmem_") {
                     let page_off = (offset as usize) / PAGE_SIZE;
                     let num_pages = aligned_len / PAGE_SIZE;
                     let Some(frames) =

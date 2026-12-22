@@ -1347,9 +1347,9 @@ pub mod sys_ioctl_linux {
                 ASHMEM_GET_PIN_STATUS => 1,
                 ASHMEM_SET_SIZE => {
                     if let Some(p) = path {
-                        ASHMEM_SIZES.irqsave_lock().insert(p, arg);
+                        ASHMEM_SIZES.irqsave_lock().insert(p.clone(), arg);
+                        super::sys_memfd_create::set_memfd_size(&p, arg as u64);
                     }
-                    let _ = crate::syscall_handlers::vfs_syscalls::ftruncate(fd, arg as libc::off_t);
                     0
                 }
                 ASHMEM_GET_SIZE => {
@@ -1460,7 +1460,7 @@ pub mod sys_memfd_create {
     #[inline]
     pub fn handle_context(_ctx: &Context) -> usize {
         let id = MEMFD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = alloc::format!("/dev/.memfd_{}", id);
+        let name = alloc::format!("/tmp/.memfd_{}", id);
         let path = alloc::format!("{}\0", name);
         let fd = crate::syscall_handlers::vfs_syscalls::open(
             path.as_ptr() as *const c_char,
@@ -1554,7 +1554,7 @@ pub mod sys_ftruncate {
         // Avoid allocating a duplicate multi-MB tmpfs Vec<u8> in kernel heap for memfds!
         // Their backing storage lives exclusively in MEMFD_PAGES physical frames.
         if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
-            if p.starts_with("/dev/.memfd_") {
+            if p.starts_with("/dev/.memfd_") || p.starts_with("/tmp/.memfd_") || p.starts_with("/tmp/.ashmem_") {
                 super::sys_memfd_create::set_memfd_size(&p, length as u64);
                 return 0;
             }
