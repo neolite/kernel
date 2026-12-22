@@ -912,7 +912,12 @@ fn execve_impl(
         };
         log::info!("execve: replacing image with {}", path_str);
         #[cfg(syscall_mode = "linux_abi")]
-        linux_abi::sys_android::set_current_exe_path(&path_str);
+        {
+            linux_abi::sys_android::set_current_exe_path(&path_str);
+            linux_abi::sys_basic::unregister_clear_tid(crate::thread::Thread::id(
+                &*crate::scheduler::current_thread_ref(),
+            ));
+        }
 
         let collect = |mut ptrs: *const *const c_char| -> Result<Vec<Vec<u8>>, c_long> {
             if ptrs.is_null() {

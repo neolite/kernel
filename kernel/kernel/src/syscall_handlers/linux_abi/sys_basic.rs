@@ -179,6 +179,10 @@ pub(crate) fn register_clear_tid(thread_id: usize, ctid: usize) {
     }
 }
 
+pub(crate) fn unregister_clear_tid(thread_id: usize) {
+    CLEAR_TID_MAP.irqsave_lock().remove(&thread_id);
+}
+
 pub mod sys_exit {
     use super::*;
 
@@ -189,13 +193,35 @@ pub mod sys_exit {
         let group = ctx.nr == linux_syscalls::LinuxSysno::ExitGroup as usize;
         let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
         if let Some(ctid) = CLEAR_TID_MAP.irqsave_lock().remove(&th_id) {
-            if ctid != 0 && (ctid & 3) == 0 {
-                unsafe { core::ptr::write_volatile(ctid as *mut u32, 0) };
-                #[cfg(enable_process)]
-                let pid_tag = crate::process::current_process().map_or(0, |p| p.pid().0 as usize);
-                #[cfg(not(enable_process))]
-                let pid_tag = 0usize;
-                super::super::sys_android::sys_futex::wake_clear_tid(pid_tag, ctid);
+            let raw_ctid = ctid & 0x00ff_ffff_ffff_ffff;
+            if raw_ctid != 0 && (raw_ctid & 3) == 0 && raw_ctid < 0x0001_0000_0000_0000 {
+                let mut wrote = false;
+                #[cfg(all(paging, enable_process))]
+                if let Some(proc) = crate::process::current_process() {
+                    let aspace = proc.address_space();
+                    if aspace.find_containing(raw_ctid).is_some() {
+                        let zeros = 0u32.to_ne_bytes();
+                        let res = if aspace.is_anonymous_vma(raw_ctid) {
+                            aspace.write_anonymous_bytes(raw_ctid, &zeros)
+                        } else {
+                            aspace.write_image(raw_ctid, &zeros)
+                        };
+                        wrote = res.is_ok();
+                    }
+                }
+                #[cfg(not(all(paging, enable_process)))]
+                {
+                    unsafe { core::ptr::write_volatile(raw_ctid as *mut u32, 0) };
+                    wrote = true;
+                }
+                if wrote {
+                    log::info!("[CLEARTID] pid={} ctid={:#x} -> 0 + wake", pid, ctid);
+                    #[cfg(enable_process)]
+                    let pid_tag = crate::process::current_process().map_or(0, |p| p.pid().0 as usize);
+                    #[cfg(not(enable_process))]
+                    let pid_tag = 0usize;
+                    super::super::sys_android::sys_futex::wake_clear_tid(pid_tag, ctid);
+                }
             }
         }
         CHILDREN.irqsave_lock().exit(pid, status, group);
