@@ -155,7 +155,11 @@ extern "C" fn init() {
     // `boot::init`, so no `loader_test_exec` exclusion is needed here — and
     // that cfg is not set on the `blueos` rlib anyway (cfgs are per-crate), so
     // such a gate would be a no-op.
-    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+    #[cfg(all(
+        user_mode,
+        any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+        not(test)
+    ))]
     crate::process::init::init_user_app();
 
     arch::start_schedule(scheduler::schedule);

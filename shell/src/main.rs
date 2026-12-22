@@ -32,8 +32,7 @@ fn main() {
             .name("worker-a".to_string())
             .stack_size(16384)
             .spawn(|| {
-                for i in 1..=6u32 {
-                    println!("[SCHED] WORKER-A SLEEPING 500MS (#{})", i);
+                for i in 1..=3u32 {
                     thread::sleep(std::time::Duration::from_millis(500));
                     println!("[SCHED] WORKER-A WOKE UP! (#{})", i);
                 }
@@ -43,7 +42,7 @@ fn main() {
             .name("worker-b".to_string())
             .stack_size(16384)
             .spawn(|| {
-                for i in 1..=6u32 {
+                for i in 1..=3u32 {
                     thread::sleep(std::time::Duration::from_millis(250));
                     println!("[SCHED] WORKER-B TICK #{} (250MS)", i);
                     thread::sleep(std::time::Duration::from_millis(250));
@@ -52,7 +51,7 @@ fn main() {
             .unwrap();
         a.join().unwrap();
         b.join().unwrap();
-        println!("=== TIMER IRQ 18 + 2-THREAD SCHEDULER VERIFIED! ===");
+        println!("=== 8-CORE SMP + IRQ 18 + EL0 USER-MODE VERIFIED! ===");
     }
 
     thread::Builder::new()

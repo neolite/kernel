@@ -14,16 +14,28 @@
 
 use super::ProcessManager;
 
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(
+    user_mode,
+    any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+    not(test)
+))]
 use alloc::sync::Arc;
 
 /// Candidate init programs on the rootfs, tried in order before the embedded
 /// launcher.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(
+    user_mode,
+    any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+    not(test)
+))]
 const ROOTFS_INIT_EXEC_PATHS: &[&str] = &["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
 
 /// The first user ELF image, embedded into the kernel image at compile time.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(
+    user_mode,
+    any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+    not(test)
+))]
 static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 
 /// Spawn the first user-mode process end to end.
@@ -42,7 +54,11 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
 /// scheduler-bound kernel threads in [`crate::boot::init_apps`].
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(
+    user_mode,
+    any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+    not(test)
+))]
 #[inline(never)]
 pub fn init_user_app() {
     let root = ProcessManager::get().root_process();
@@ -90,7 +106,11 @@ pub fn init_user_app() {
     // reader issues positional reads over the in-image `.rodata` bytes — no
     // VFS, no virtio, no full-image heap buffer; the bytes flow reader →
     // loader's 512-byte scratch → user pages.
-    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+    #[cfg(all(
+        user_mode,
+        any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+        not(test)
+    ))]
     {
         use crate::loader::adapters::SliceElfReader;
         spawn_user_elf(
@@ -107,7 +127,11 @@ pub fn init_user_app() {
 ///
 /// Returns `true` once the thread is enqueued; `false` after logging a failed
 /// load, with kernel-only TTBR0 restored and the partial image range released.
-#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(
+    user_mode,
+    any(target_board = "qemu_virt64_aarch64", target_board = "sdm660_jason"),
+    not(test)
+))]
 fn spawn_user_elf<R: blueos_loader::ElfReader>(
     proc: &Arc<crate::process::Process>,
     aspace: &Arc<crate::mm::address_space::AddressSpace>,

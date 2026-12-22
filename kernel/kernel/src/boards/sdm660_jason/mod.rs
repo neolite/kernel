@@ -209,8 +209,8 @@ pub struct TimerIrq;
 impl IsrDesc for TimerIrq {
     fn service_isr(&self) {
         let t = TIMER_IRQ_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        if t <= 5 || t % 20 == 0 {
-            crate::kearly_println!("[IRQ 18] TIMER FIRED #{}", t);
+        if t == 1 {
+            crate::kearly_println!("[IRQ 18] FIRST HARDWARE TIMER INTERRUPT FIRED!");
         }
         crate::time::handle_clock_interrupt();
     }
