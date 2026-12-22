@@ -134,7 +134,9 @@ fn open_selinux_class(path: &str) -> Option<i32> {
 fn try_open_synthetic_proc(path: &str) -> Option<i32> {
     #[cfg(target_board = "sdm660_jason")]
     if let Some(class) = path.strip_prefix("/sys/fs/selinux/class/") {
-        return open_selinux_class(class);
+        let res = open_selinux_class(class);
+        log::info!("[SELINUX] open_class({}) -> {:?}", class, res);
+        return res;
     }
     match path {
         "/proc/self/maps" | "/proc/1/maps" => {

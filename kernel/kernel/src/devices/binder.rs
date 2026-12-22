@@ -882,7 +882,7 @@ impl Device for BinderDevice {
                                             .get_mut(&tid)
                                             .and_then(|s| s.pop());
                                         if let Some((caller_pid, caller_tid, _chain)) = caller {
-                                            log::info!(
+                                            log::debug!(
                                                 "binder({}): BC_REPLY pid={} -> pid={} tid={} code={} len={} off={} sg={}",
                                                 self.name,
                                                 pid,
@@ -926,18 +926,31 @@ impl Device for BinderDevice {
                                             } else {
                                                 (0, 0, 0)
                                             };
-                                        log::info!(
-                                            "binder({}): BC_TRANSACTION pid={} -> pid={} h={} ptr={:#x} code={} len={} off={} sg={}",
-                                            self.name,
-                                            pid,
-                                            target_pid,
-                                            tr.target_handle,
-                                            target_ptr,
-                                            tr.code,
-                                            dlen,
-                                            olen,
-                                            sg_buffers.len()
-                                        );
+                                        if tr.target_handle == 0 {
+                                            log::info!(
+                                                "binder({}): BC_TRANSACTION pid={} -> pid={} h=0 code={} len={} off={} sg={}",
+                                                self.name,
+                                                pid,
+                                                target_pid,
+                                                tr.code,
+                                                dlen,
+                                                olen,
+                                                sg_buffers.len()
+                                            );
+                                        } else {
+                                            log::debug!(
+                                                "binder({}): BC_TRANSACTION pid={} -> pid={} h={} ptr={:#x} code={} len={} off={} sg={}",
+                                                self.name,
+                                                pid,
+                                                target_pid,
+                                                tr.target_handle,
+                                                target_ptr,
+                                                tr.code,
+                                                dlen,
+                                                olen,
+                                                sg_buffers.len()
+                                            );
+                                        }
                                         if target_pid == 0 {
                                             if !is_oneway {
                                                 log::warn!(
