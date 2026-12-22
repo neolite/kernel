@@ -206,8 +206,19 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                     text.push(' ');
                 }
             }
-            if !text.trim().is_empty() {
-                log::info!("[logcat] {}", text.trim());
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains("lowmemorykiller")
+                && !trimmed.contains("lmkd")
+                && !trimmed.contains("No such file or directory")
+                && !trimmed.contains("camera service")
+                && !trimmed.contains("ice is unavailable")
+                && !trimmed.contains("Failed to set layer")
+                && trimmed != "ager"
+                && trimmed != "erGlobal"
+                && trimmed != "tethering"
+            {
+                log::info!("[logcat] {}", trimmed);
             }
         }
         return len as isize;
