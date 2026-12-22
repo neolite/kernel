@@ -11,6 +11,8 @@ use alloc::{
 pub const UNIX_FD_BASE: i32 = 2048;
 
 const AF_UNIX: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_SEQPACKET: i32 = 5;
 const LINUX_EAGAIN: isize = -11;
 const LINUX_EBADF: isize = -9;
 const LINUX_EFAULT: isize = -14;
@@ -31,15 +33,23 @@ enum PassedFd {
 }
 
 struct UnixPipe {
+    packet_mode: bool,
     buf: VecDeque<u8>,
+    packets: VecDeque<Vec<u8>>,
     fds: VecDeque<PassedFd>,
     closed: bool,
 }
 
 impl UnixPipe {
     fn new() -> Arc<SpinLock<Self>> {
+        Self::new_with_mode(false)
+    }
+
+    fn new_with_mode(packet_mode: bool) -> Arc<SpinLock<Self>> {
         Arc::new(SpinLock::new(Self {
+            packet_mode,
             buf: VecDeque::new(),
+            packets: VecDeque::new(),
             fds: VecDeque::new(),
             closed: false,
         }))
@@ -51,6 +61,7 @@ struct UnixSocket {
     listening: bool,
     is_logd: bool,
     is_lmkd: bool,
+    packet_mode: bool,
     nonblock: bool,
     accept_queue: VecDeque<i32>,
     rx: Option<Arc<SpinLock<UnixPipe>>>,
@@ -121,7 +132,7 @@ pub fn unix_has_data(fd: i32) -> bool {
         return false;
     };
     let pipe = rx.irqsave_lock();
-    !pipe.buf.is_empty() || !pipe.fds.is_empty() || pipe.closed
+    !pipe.buf.is_empty() || !pipe.packets.is_empty() || !pipe.fds.is_empty() || pipe.closed
 }
 
 pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
@@ -138,6 +149,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             listening: false,
             is_logd: false,
             is_lmkd: false,
+            packet_mode: false,
             nonblock: true,
             accept_queue: VecDeque::new(),
             rx: Some(p.clone()),
@@ -152,6 +164,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             listening: false,
             is_logd: false,
             is_lmkd: false,
+            packet_mode: false,
             nonblock: true,
             accept_queue: VecDeque::new(),
             rx: None,
@@ -205,7 +218,12 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 if let Some(rx_pipe) = rx {
                     let mut reply = [0u8; 8];
                     reply[0..4].copy_from_slice(&cmd.to_be_bytes());
-                    rx_pipe.irqsave_lock().buf.extend(reply);
+                    let mut p = rx_pipe.irqsave_lock();
+                    if p.packet_mode {
+                        p.packets.push_back(reply.to_vec());
+                    } else {
+                        p.buf.extend(reply);
+                    }
                 }
             }
         }
@@ -246,7 +264,11 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
     };
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
     let mut pipe = tx.irqsave_lock();
-    pipe.buf.extend(data.iter().copied());
+    if pipe.packet_mode {
+        pipe.packets.push_back(data.to_vec());
+    } else {
+        pipe.buf.extend(data.iter().copied());
+    }
     len as isize
 }
 
@@ -272,7 +294,14 @@ pub fn unix_read_flags(fd: i32, buf: *mut u8, len: usize, dontwait: bool) -> isi
     for attempt in 0..=max_waits {
         {
             let mut pipe = rx.irqsave_lock();
-            if !pipe.buf.is_empty() {
+            if pipe.packet_mode {
+                if let Some(pkt) = pipe.packets.pop_front() {
+                    let n = len.min(pkt.len());
+                    let out = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+                    out.copy_from_slice(&pkt[..n]);
+                    return n as isize;
+                }
+            } else if !pipe.buf.is_empty() {
                 let n = len.min(pipe.buf.len());
                 let out = unsafe { core::slice::from_raw_parts_mut(buf, n) };
                 for b in out.iter_mut() {
@@ -302,6 +331,7 @@ pub fn unix_dup(fd: i32) -> isize {
         listening: orig.listening,
         is_logd: orig.is_logd,
         is_lmkd: orig.is_lmkd,
+        packet_mode: orig.packet_mode,
         nonblock: orig.nonblock,
         accept_queue: VecDeque::new(),
         rx: orig.rx.clone(),
@@ -328,6 +358,7 @@ pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
         listening: orig.listening,
         is_logd: orig.is_logd,
         is_lmkd: orig.is_lmkd,
+        packet_mode: orig.packet_mode,
         nonblock: orig.nonblock,
         accept_queue: VecDeque::new(),
         rx: orig.rx.clone(),
@@ -369,6 +400,8 @@ pub mod sys_socket {
             return LINUX_EAFNOSUPPORT as usize;
         }
         let nonblock = (sock_type & 0x800) != 0;
+        let base_type = sock_type & 0xff;
+        let packet_mode = base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;
         let mut tbl = UNIX_TABLE.irqsave_lock();
         let Some(fd) = tbl.alloc_fd() else {
             return LINUX_EMFILE as usize;
@@ -380,6 +413,7 @@ pub mod sys_socket {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                packet_mode,
                 nonblock,
                 accept_queue: VecDeque::new(),
                 rx: None,
@@ -404,13 +438,15 @@ pub mod sys_socketpair {
             return LINUX_EFAULT as usize;
         }
         let nonblock = (sock_type & 0x800) != 0;
+        let base_type = sock_type & 0xff;
+        let packet_mode = base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;
         let mut tbl = UNIX_TABLE.irqsave_lock();
         let (Some(fd0), Some(fd1)) = (tbl.alloc_fd(), tbl.alloc_fd()) else {
             return LINUX_EMFILE as usize;
         };
         let cred = current_peer_cred();
-        let p01 = UnixPipe::new();
-        let p10 = UnixPipe::new();
+        let p01 = UnixPipe::new_with_mode(packet_mode);
+        let p10 = UnixPipe::new_with_mode(packet_mode);
         tbl.sockets.insert(
             fd0,
             UnixSocket {
@@ -418,6 +454,7 @@ pub mod sys_socketpair {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                packet_mode,
                 nonblock,
                 accept_queue: VecDeque::new(),
                 rx: Some(p10.clone()),
@@ -432,6 +469,7 @@ pub mod sys_socketpair {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                packet_mode,
                 nonblock,
                 accept_queue: VecDeque::new(),
                 rx: Some(p01),
@@ -503,7 +541,7 @@ pub mod sys_connect {
         if path.as_slice() == b"/dev/socket/lmkd" {
             if let Some(client) = tbl.sockets.get_mut(&fd) {
                 client.is_lmkd = true;
-                client.rx = Some(UnixPipe::new());
+                client.rx = Some(UnixPipe::new_with_mode(client.packet_mode));
                 return 0;
             }
             return LINUX_EBADF as usize;
@@ -514,8 +552,9 @@ pub mod sys_connect {
         let Some(peer_fd) = tbl.alloc_fd() else {
             return LINUX_EMFILE as usize;
         };
-        let c2s = UnixPipe::new();
-        let s2c = UnixPipe::new();
+        let client_packet = tbl.sockets.get(&fd).map_or(false, |s| s.packet_mode);
+        let c2s = UnixPipe::new_with_mode(client_packet);
+        let s2c = UnixPipe::new_with_mode(client_packet);
         if let Some(client) = tbl.sockets.get_mut(&fd) {
             client.tx = Some(c2s.clone());
             client.rx = Some(s2c.clone());
@@ -530,6 +569,7 @@ pub mod sys_connect {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                packet_mode: client_packet,
                 nonblock: false,
                 accept_queue: VecDeque::new(),
                 rx: Some(c2s),
@@ -780,13 +820,39 @@ pub mod sys_sendmsg {
         let mut total: isize = 0;
         if !msg.msg_iov.is_null() && msg.msg_iovlen > 0 {
             let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
-            for iov in iovs {
-                if !iov.iov_base.is_null() && iov.iov_len > 0 {
-                    let r = unix_write(fd, iov.iov_base as *const u8, iov.iov_len);
-                    if r < 0 {
-                        return if total > 0 { total as usize } else { r as usize };
+            let (is_packet, is_special) = {
+                let tbl = UNIX_TABLE.irqsave_lock();
+                match tbl.sockets.get(&fd) {
+                    Some(s) => (s.packet_mode, s.is_logd || s.is_lmkd),
+                    None => return LINUX_EBADF as usize,
+                }
+            };
+            if is_packet && !is_special {
+                let mut combined = Vec::new();
+                for iov in iovs {
+                    if !iov.iov_base.is_null() && iov.iov_len > 0 {
+                        let s = unsafe {
+                            core::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len)
+                        };
+                        combined.extend_from_slice(s);
                     }
-                    total += r;
+                }
+                if !combined.is_empty() {
+                    let r = unix_write(fd, combined.as_ptr(), combined.len());
+                    if r < 0 {
+                        return r as usize;
+                    }
+                    total = r;
+                }
+            } else {
+                for iov in iovs {
+                    if !iov.iov_base.is_null() && iov.iov_len > 0 {
+                        let r = unix_write(fd, iov.iov_base as *const u8, iov.iov_len);
+                        if r < 0 {
+                            return if total > 0 { total as usize } else { r as usize };
+                        }
+                        total += r;
+                    }
                 }
             }
         }
@@ -859,29 +925,80 @@ pub mod sys_recvmsg {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, fd, i32, msg_ptr, *mut LinuxMsgHdr, _flags, i32);
+        map_args!(ctx.args, 0, fd, i32, msg_ptr, *mut LinuxMsgHdr, flags, i32);
         if msg_ptr.is_null() {
             return LINUX_EFAULT as usize;
         }
         if !is_unix_fd(fd) {
             return LINUX_EBADF as usize;
         }
+        let dontwait = (flags & 0x40) != 0;
         let mut msg = unsafe { core::ptr::read_unaligned(msg_ptr) };
         let mut total: isize = 0;
         if !msg.msg_iov.is_null() && msg.msg_iovlen > 0 {
             let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
-            for iov in iovs {
-                if !iov.iov_base.is_null() && iov.iov_len > 0 {
-                    let r = unix_read(fd, iov.iov_base, iov.iov_len);
-                    if r < 0 {
-                        if total > 0 {
+            let (rx_opt, nonblock, is_packet) = {
+                let tbl = UNIX_TABLE.irqsave_lock();
+                match tbl.sockets.get(&fd) {
+                    Some(s) => (s.rx.clone(), s.nonblock, s.packet_mode),
+                    None => return LINUX_EBADF as usize,
+                }
+            };
+            if is_packet {
+                let Some(rx) = rx_opt else {
+                    return LINUX_ENOTCONN as usize;
+                };
+                let max_waits = if nonblock || dontwait { 0 } else { 500 };
+                let mut pkt_opt: Option<Vec<u8>> = None;
+                let mut eof = false;
+                for attempt in 0..=max_waits {
+                    {
+                        let mut pipe = rx.irqsave_lock();
+                        if let Some(pkt) = pipe.packets.pop_front() {
+                            pkt_opt = Some(pkt);
                             break;
                         }
-                        return r as usize;
+                        if pipe.closed {
+                            eof = true;
+                            break;
+                        }
                     }
-                    total += r;
-                    if (r as usize) < iov.iov_len {
+                    if attempt == max_waits {
                         break;
+                    }
+                    scheduler::suspend_me_for::<()>(time::Tick(1), None);
+                }
+                if let Some(pkt) = pkt_opt {
+                    let mut off = 0usize;
+                    for iov in iovs {
+                        if off >= pkt.len() {
+                            break;
+                        }
+                        if !iov.iov_base.is_null() && iov.iov_len > 0 {
+                            let n = iov.iov_len.min(pkt.len() - off);
+                            let out = unsafe { core::slice::from_raw_parts_mut(iov.iov_base, n) };
+                            out.copy_from_slice(&pkt[off..off + n]);
+                            off += n;
+                            total += n as isize;
+                        }
+                    }
+                } else if !eof {
+                    return LINUX_EAGAIN as usize;
+                }
+            } else {
+                for iov in iovs {
+                    if !iov.iov_base.is_null() && iov.iov_len > 0 {
+                        let r = unix_read_flags(fd, iov.iov_base, iov.iov_len, dontwait);
+                        if r < 0 {
+                            if total > 0 {
+                                break;
+                            }
+                            return r as usize;
+                        }
+                        total += r;
+                        if (r as usize) < iov.iov_len {
+                            break;
+                        }
                     }
                 }
             }
