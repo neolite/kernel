@@ -157,15 +157,30 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
         "/sys/fs/selinux/enforce" => {
             write_synthetic_dev_file(b"/dev/.selinux_enforce\0", b"0")
         }
+        "/sys/fs/selinux/status" => {
+            let mut page = [0u8; 4096];
+            page[0..4].copy_from_slice(&1u32.to_le_bytes()); // SELINUX_KERNEL_STATUS_VERSION = 1, enforcing = 0
+            write_synthetic_dev_file(b"/dev/.selinux_status\0", &page)
+        }
+        "/sys/fs/selinux/mls" => write_synthetic_dev_file(b"/dev/.selinux_mls\0", b"1"),
+        "/sys/fs/selinux/deny_unknown" => {
+            write_synthetic_dev_file(b"/dev/.selinux_deny_unk\0", b"0")
+        }
+        "/sys/fs/selinux/policyvers" => {
+            write_synthetic_dev_file(b"/dev/.selinux_policyvers\0", b"33")
+        }
+        "/sys/fs/selinux/checkreqprot" => {
+            write_synthetic_dev_file(b"/dev/.selinux_checkreq\0", b"0")
+        }
         "/proc/self/attr/current" | "/proc/thread-self/attr/current" => {
             write_synthetic_dev_file(b"/dev/.proc_attr_cur\0", b"u:r:zygote:s0\0")
         }
         "/proc/self/mounts" | "/proc/mounts" => {
-            let info = b"/dev/vda / ext4 rw,relatime 0 0\n/dev/vda /data ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n";
+            let info = b"/dev/vda / ext4 rw,relatime 0 0\n/dev/vda /data ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n";
             write_synthetic_dev_file(b"/dev/.proc_mounts\0", info)
         }
         "/proc/filesystems" => {
-            let info = b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\n\text4\n";
+            let info = b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tselinuxfs\n\text4\n";
             write_synthetic_dev_file(b"/dev/.proc_filesystems\0", info)
         }
         "/proc/sys/kernel/random/boot_id" => {
