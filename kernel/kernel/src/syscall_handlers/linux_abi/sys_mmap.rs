@@ -125,12 +125,25 @@ pub fn do_mmap(
                     else {
                         return LINUX_ENOMEM;
                     };
-                    let Some(free_start) = aspace.find_free_range(aligned_len, PAGE_SIZE) else {
+                    // ART maps two writable memfd views without hints, then requests a
+                    // low address for its JIT view. Keep the first views out of that
+                    // window and honor the hint without replacing existing VMAs.
+                    let hint = if addr == 0 && aligned_len >= 16 * 1024 * 1024 {
+                        1usize.checked_shl(32).unwrap_or(0)
+                    } else {
+                        addr
+                    };
+                    let Some(free_start) =
+                        aspace.find_free_range_from(hint, aligned_len, PAGE_SIZE)
+                    else {
                         return LINUX_ENOMEM;
                     };
                     let map_flags = if target_flags.is_empty() { rw_flags } else { target_flags };
                     if aspace.map_shared_pages(free_start, &frames, map_flags).is_err() {
                         return LINUX_ENOMEM;
+                    }
+                    if aligned_len >= 32 * 1024 * 1024 {
+                        log::info!("memfd mmap len={:#x} hint={:#x} mapped={:#x}", aligned_len, addr, free_start);
                     }
                     return free_start as isize;
                 }
@@ -145,6 +158,18 @@ pub fn do_mmap(
                 if let Some(end) = addr.checked_add(aligned_len) {
                     if aspace.reserve_anonymous(addr, end, rw_flags).is_ok() {
                         return addr as isize;
+                    }
+                }
+            }
+            // A large unhinted arena can otherwise consume the last contiguous
+            // low-address hole before ART asks for its compressed-pointer region.
+            #[cfg(target_pointer_width = "64")]
+            if addr == 0 && aligned_len >= 64 * 1024 * 1024 {
+                if let Some(start) =
+                    aspace.find_free_range_from(1usize << 32, aligned_len, PAGE_SIZE)
+                {
+                    if aspace.reserve_anonymous(start, start + aligned_len, rw_flags).is_ok() {
+                        return start as isize;
                     }
                 }
             }

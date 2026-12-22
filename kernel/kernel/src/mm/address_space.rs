@@ -253,9 +253,21 @@ impl AddressSpace {
     /// The range is not reserved by this call; the caller must reserve it.
     #[cfg(paging)]
     pub fn find_free_range(&self, len: usize, align: usize) -> Option<usize> {
-        self.state
-            .irqsave_lock()
-            .find_free_range(self.mmap_min, self.user_end(), len, align)
+        self.find_free_range_from(self.mmap_min, len, align)
+    }
+
+    /// Search above a preferred address, wrapping to the normal allocation
+    /// floor if the upper part of userspace cannot fit the mapping.
+    #[cfg(paging)]
+    pub fn find_free_range_from(&self, hint: usize, len: usize, align: usize) -> Option<usize> {
+        let state = self.state.irqsave_lock();
+        let start = hint.max(self.mmap_min);
+        let hole = state.find_free_range(start, self.user_end(), len, align);
+        if hole.is_none() && start != self.mmap_min {
+            state.find_free_range(self.mmap_min, self.user_end(), len, align)
+        } else {
+            hole
+        }
     }
 
     /// Back an exclusively reserved `[start, start+len)` image range with
@@ -890,6 +902,23 @@ mod tests {
             error::code::ENOMEM,
         );
         assert!(EMPTY.usage().is_none());
+    }
+
+    #[cfg(all(paging, target_pointer_width = "64"))]
+    #[test]
+    fn shared_mapping_hints_keep_low_memory_available() {
+        let space = AddressSpace::new().unwrap();
+        let high = 1usize << 32;
+        let len = 64 * 1024 * 1024;
+        let page = PageEntry::PAGE_SIZE;
+        assert_eq!(space.find_free_range_from(high, len, page), Some(high));
+        space.reserve(high, high + len, MemFlags::READ).unwrap();
+        assert_eq!(space.find_free_range_from(high, len, page), Some(high + len));
+        assert_eq!(space.find_free_range_from(len, len, page), Some(len));
+        assert_eq!(
+            space.find_free_range_from(space.user_end(), len, page),
+            space.find_free_range(len, page)
+        );
     }
 
     #[test]
