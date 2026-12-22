@@ -101,11 +101,11 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                 .unwrap_or_default();
             #[cfg(not(paging))]
             let maps = alloc::string::String::new();
-            write_synthetic_dev_file(b"/dev/.proc_maps\0", maps.as_bytes())
+            write_synthetic_dev_file(b"/tmp/.proc_maps\0", maps.as_bytes())
         }
         "/proc/cpuinfo" => {
             let info = b"processor\t: 0\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 1\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 2\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 3\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 4\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 5\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 6\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\nprocessor\t: 7\nFeatures\t: fp asimd evtstrm crc32\nCPU architecture: 8\n\n";
-            write_synthetic_dev_file(b"/dev/.proc_cpuinfo\0", info)
+            write_synthetic_dev_file(b"/tmp/.proc_cpuinfo\0", info)
         }
         "/proc/meminfo" => {
             #[cfg(paging)]
@@ -148,47 +148,47 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                 "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:           32768 kB\nCached:           131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
                 total_kb, free_kb, free_kb
             );
-            write_synthetic_dev_file(b"/dev/.proc_meminfo\0", text.as_bytes())
+            write_synthetic_dev_file(b"/tmp/.proc_meminfo\0", text.as_bytes())
         }
         "/proc/version" => {
             let info = b"Linux version 6.12.0-blueos (rust@blueos) (Vivo BlueOS Rust Kernel, aarch64) #1 SMP PREEMPT Mon Dec 21 2026\n";
-            write_synthetic_dev_file(b"/dev/.proc_version\0", info)
+            write_synthetic_dev_file(b"/tmp/.proc_version\0", info)
         }
         "/sys/fs/selinux/enforce" => {
-            write_synthetic_dev_file(b"/dev/.selinux_enforce\0", b"0")
+            write_synthetic_dev_file(b"/tmp/.selinux_enforce\0", b"0")
         }
         "/sys/fs/selinux/status" => {
             let mut page = [0u8; 4096];
             page[0..4].copy_from_slice(&1u32.to_le_bytes()); // SELINUX_KERNEL_STATUS_VERSION = 1, enforcing = 0
-            write_synthetic_dev_file(b"/dev/.selinux_status\0", &page)
+            write_synthetic_dev_file(b"/tmp/.selinux_status\0", &page)
         }
-        "/sys/fs/selinux/mls" => write_synthetic_dev_file(b"/dev/.selinux_mls\0", b"1"),
+        "/sys/fs/selinux/mls" => write_synthetic_dev_file(b"/tmp/.selinux_mls\0", b"1"),
         "/sys/fs/selinux/deny_unknown" => {
-            write_synthetic_dev_file(b"/dev/.selinux_deny_unk\0", b"0")
+            write_synthetic_dev_file(b"/tmp/.selinux_deny_unk\0", b"0")
         }
         "/sys/fs/selinux/policyvers" => {
-            write_synthetic_dev_file(b"/dev/.selinux_policyvers\0", b"33")
+            write_synthetic_dev_file(b"/tmp/.selinux_policyvers\0", b"33")
         }
         "/sys/fs/selinux/checkreqprot" => {
-            write_synthetic_dev_file(b"/dev/.selinux_checkreq\0", b"0")
+            write_synthetic_dev_file(b"/tmp/.selinux_checkreq\0", b"0")
         }
         "/proc/self/mounts" | "/proc/mounts" => {
             let info = b"/dev/vda / ext4 rw,relatime 0 0\n/dev/vda /data ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n";
-            write_synthetic_dev_file(b"/dev/.proc_mounts\0", info)
+            write_synthetic_dev_file(b"/tmp/.proc_mounts\0", info)
         }
         "/proc/filesystems" => {
             let info = b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tselinuxfs\n\text4\n";
-            write_synthetic_dev_file(b"/dev/.proc_filesystems\0", info)
+            write_synthetic_dev_file(b"/tmp/.proc_filesystems\0", info)
         }
         "/proc/sys/kernel/random/boot_id" => {
             write_synthetic_dev_file(
-                b"/dev/.proc_boot_id\0",
+                b"/tmp/.proc_boot_id\0",
                 b"00000000-0000-4000-8000-000000000001\n",
             )
         }
         "/proc/self/task" => {
-            let dir = b"/dev/.proc_self_task\0";
-            let tid1 = b"/dev/.proc_self_task/1\0";
+            let dir = b"/tmp/.proc_self_task\0";
+            let tid1 = b"/tmp/.proc_self_task/1\0";
             let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
             let _ = vfs_syscalls::mkdir(tid1.as_ptr() as *const c_char, 0o755);
             let fd = vfs_syscalls::open(dir.as_ptr() as *const c_char, libc::O_RDONLY, 0);
@@ -199,7 +199,7 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
             }
         }
         "/proc/self/fd" => {
-            let dir = b"/dev/.proc_self_fd\0";
+            let dir = b"/tmp/.proc_self_fd\0";
             let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
             let fd = vfs_syscalls::open(dir.as_ptr() as *const c_char, libc::O_RDONLY, 0);
             if fd >= 0 {
@@ -210,10 +210,10 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
         }
         "/proc/self/stat" | "/proc/1/stat" => {
             let info = b"1 (dalvikvm64) R 0 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
-            write_synthetic_dev_file(b"/dev/.proc_stat\0", info)
+            write_synthetic_dev_file(b"/tmp/.proc_stat\0", info)
         }
         "/proc/self/cmdline" | "/proc/1/cmdline" => {
-            write_synthetic_dev_file(b"/dev/.proc_cmdline\0", b"dalvikvm64\0")
+            write_synthetic_dev_file(b"/tmp/.proc_cmdline\0", b"dalvikvm64\0")
         }
         _ => {
             // Dynamic /proc/<pid>/{stat,status,cmdline,oom_score_adj,comm} and /proc/self/*
@@ -238,7 +238,7 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                     match leaf {
                         "attr/current" => {
                             return write_synthetic_dev_file(
-                                b"/dev/.proc_attr_cur\0",
+                                b"/tmp/.proc_attr_cur\0",
                                 b"u:r:zygote:s0\0",
                             );
                         }
@@ -247,7 +247,7 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                                 "{} (android) S 1 {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 1048576 256 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
                                 linux_pid, linux_pid, linux_pid
                             );
-                            let dev_path = alloc::format!("/dev/.proc_stat_{}\0", linux_pid);
+                            let dev_path = alloc::format!("/tmp/.proc_stat_{}\0", linux_pid);
                             return write_synthetic_dev_file(dev_path.as_bytes(), info.as_bytes());
                         }
                         "status" => {
@@ -258,19 +258,19 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                                 c.uid, c.euid, c.suid, c.euid,
                                 c.gid, c.egid, c.sgid, c.egid
                             );
-                            let dev_path = alloc::format!("/dev/.proc_status_{}\0", linux_pid);
+                            let dev_path = alloc::format!("/tmp/.proc_status_{}\0", linux_pid);
                             return write_synthetic_dev_file(dev_path.as_bytes(), info.as_bytes());
                         }
                         "cmdline" => {
-                            let dev_path = alloc::format!("/dev/.proc_cmdline_{}\0", linux_pid);
+                            let dev_path = alloc::format!("/tmp/.proc_cmdline_{}\0", linux_pid);
                             return write_synthetic_dev_file(dev_path.as_bytes(), b"android\0");
                         }
                         "comm" => {
-                            let dev_path = alloc::format!("/dev/.proc_comm_{}\0", linux_pid);
+                            let dev_path = alloc::format!("/tmp/.proc_comm_{}\0", linux_pid);
                             return write_synthetic_dev_file(dev_path.as_bytes(), b"android\n");
                         }
                         "oom_score_adj" => {
-                            let dev_path = alloc::format!("/dev/.proc_oom_{}\0", linux_pid);
+                            let dev_path = alloc::format!("/tmp/.proc_oom_{}\0", linux_pid);
                             return write_synthetic_dev_file(dev_path.as_bytes(), b"0\n");
                         }
                         _ => {}
@@ -616,15 +616,15 @@ pub mod sys_newfstatat {
                 return LINUX_ENOENT as usize;
             }
         } else if path_str == "/proc/self/task" {
-            let dir = b"/dev/.proc_self_task\0";
-            let tid1 = b"/dev/.proc_self_task/1\0";
+            let dir = b"/tmp/.proc_self_task\0";
+            let tid1 = b"/tmp/.proc_self_task/1\0";
             let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
             let _ = vfs_syscalls::mkdir(tid1.as_ptr() as *const c_char, 0o755);
             if vfs_syscalls::stat(dir.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;
             }
         } else if path_str == "/proc/self/fd" {
-            let dir = b"/dev/.proc_self_fd\0";
+            let dir = b"/tmp/.proc_self_fd\0";
             let _ = vfs_syscalls::mkdir(dir.as_ptr() as *const c_char, 0o755);
             if vfs_syscalls::stat(dir.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;

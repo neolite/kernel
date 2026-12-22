@@ -139,6 +139,17 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
                 }
             }
         }
+        // Wire Android 15 bootstrap APEXes (com.android.i18n for libandroidicu.so, etc.)
+        for apex_name in [
+            "com.android.i18n",
+            "com.android.art",
+            "com.android.conscrypt",
+            "com.android.os.statsd",
+            "com.android.tzdata",
+        ] {
+            let target = alloc::format!("/system_ro/bootstrap-apex/{}", apex_name);
+            let _ = apex_dir.new_symlink(apex_name, &target);
+        }
     }
 
     fs.log_root_entries();
