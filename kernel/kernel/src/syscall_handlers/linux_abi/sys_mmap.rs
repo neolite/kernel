@@ -115,15 +115,25 @@ pub fn do_mmap(
         let target_flags = prot_to_mem_flags(prot);
         let rw_flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
 
-        // Zero-copy cross-process shared memory for memfd / ashmem GraphicBuffers.
+        // Zero-copy cross-process shared memory for memfd / ashmem / Android properties.
         if !is_anon && !is_fixed && is_shared && fd >= 0 {
             if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
-                if p.starts_with("/dev/.memfd_") || p.starts_with("/tmp/.memfd_") || p.starts_with("/tmp/.ashmem_") {
+                let is_prop = p == "/tmp/android_properties.bin"
+                    || p == "/dev/__properties__"
+                    || p.starts_with("/dev/__properties__/");
+                let is_memfd = p.starts_with("/dev/.memfd_")
+                    || p.starts_with("/tmp/.memfd_")
+                    || p.starts_with("/tmp/.ashmem_");
+                if is_memfd || is_prop {
+                    let key_path = if is_prop { "/tmp/android_properties.bin" } else { p.as_str() };
                     let page_off = (offset as usize) / PAGE_SIZE;
                     let num_pages = aligned_len / PAGE_SIZE;
-                    let Some(frames) =
-                        super::sys_android::sys_memfd_create::get_or_alloc_pages(&p, page_off, num_pages)
-                    else {
+                    let Some(frames) = super::sys_android::sys_memfd_create::get_or_alloc_pages_backed(
+                        key_path,
+                        page_off,
+                        num_pages,
+                        if is_prop { Some(fd) } else { None },
+                    ) else {
                         return LINUX_ENOMEM;
                     };
                     // ART maps two writable memfd views without hints, then requests a

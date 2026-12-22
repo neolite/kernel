@@ -292,7 +292,22 @@ pub mod sys_futex {
         } else {
             0
         };
-        let key = (key_tag, uaddr as usize);
+        let key_addr = if is_private {
+            uaddr as usize
+        } else {
+            #[cfg(all(paging, enable_process))]
+            {
+                let raw_va = (uaddr as usize) & 0x00ff_ffff_ffff_ffff;
+                crate::process::current_process()
+                    .and_then(|p| p.address_space().translate(raw_va))
+                    .map_or(uaddr as usize, |pa| pa.into_raw())
+            }
+            #[cfg(not(all(paging, enable_process)))]
+            {
+                uaddr as usize
+            }
+        };
+        let key = (key_tag, key_addr);
         maybe_dump_pid22_futex_waiters(key_tag);
         match cmd {
             // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
@@ -1457,6 +1472,16 @@ pub mod sys_memfd_create {
         page_offset: usize,
         num_pages: usize,
     ) -> Option<alloc::vec::Vec<crate::mm::PhysicalAddress>> {
+        get_or_alloc_pages_backed(path, page_offset, num_pages, None)
+    }
+
+    #[cfg(paging)]
+    pub fn get_or_alloc_pages_backed(
+        path: &str,
+        page_offset: usize,
+        num_pages: usize,
+        init_fd: Option<i32>,
+    ) -> Option<alloc::vec::Vec<crate::mm::PhysicalAddress>> {
         let need = page_offset.checked_add(num_pages)?;
         let mut map = MEMFD_PAGES.irqsave_lock();
         let frames = map.entry(alloc::string::String::from(path)).or_default();
@@ -1479,7 +1504,38 @@ pub mod sys_memfd_create {
             }
             frames.push(pa);
         }
-        Some(frames[page_offset..need].to_vec())
+        let result = frames[page_offset..need].to_vec();
+        let should_init = old_len == 0 && init_fd.is_some();
+        drop(map);
+        if should_init {
+            if let Some(fd) = init_fd {
+                let _ = crate::syscall_handlers::vfs_syscalls::lseek(
+                    fd,
+                    (page_offset * 4096) as libc::off_t,
+                    libc::SEEK_SET,
+                );
+                for &pa in &result {
+                    let kva = crate::mm::kernel_phys_to_virt(pa);
+                    let mut filled = 0usize;
+                    while filled < 4096 {
+                        let n = crate::syscall_handlers::vfs_syscalls::read(
+                            fd,
+                            unsafe { (kva.into_raw() as *mut u8).add(filled) },
+                            4096 - filled,
+                        );
+                        if n <= 0 {
+                            break;
+                        }
+                        filled += n as usize;
+                    }
+                    if filled < 4096 {
+                        break;
+                    }
+                }
+                let _ = crate::syscall_handlers::vfs_syscalls::lseek(fd, 0, libc::SEEK_SET);
+            }
+        }
+        Some(result)
     }
 
     #[inline]

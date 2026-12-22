@@ -307,6 +307,11 @@ impl AddressSpace {
     }
 
     /// Map a list of externally-owned shared physical frames at `[start, start + frames.len()*PAGE_SIZE)`.
+    #[cfg(paging)]
+    pub fn translate(&self, va: usize) -> Option<PhysicalAddress> {
+        self.state.irqsave_lock().mapper.translate(va)
+    }
+
     /// Unmapping this VMA clears PTEs without freeing the shared physical frames.
     #[cfg(paging)]
     pub fn map_shared_pages(
