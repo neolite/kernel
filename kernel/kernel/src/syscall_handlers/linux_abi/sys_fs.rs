@@ -529,6 +529,10 @@ pub mod sys_fstat {
                     linux_stat.st_size = sz as i64;
                 }
             }
+            if p.starts_with("/tmp/.ashmem_") {
+                linux_stat.st_mode = 0o020666; // S_IFCHR | 0666 for AOSP ashmem_validate_stat
+                linux_stat.st_rdev = (10 << 8) | 55;
+            }
             if let Some((uid, gid)) = lookup_path_owner(&p) {
                 linux_stat.st_uid = uid;
                 linux_stat.st_gid = gid;
@@ -579,10 +583,28 @@ pub mod sys_newfstatat {
                 Err(_) => return LINUX_EINVAL as usize,
             }
         };
+        if path_str == "/dev/ashmem" {
+            let mut linux_stat = LinuxStat::default();
+            linux_stat.st_mode = 0o020666; // S_IFCHR | 0666
+            linux_stat.st_rdev = (10 << 8) | 55;
+            linux_stat.st_nlink = 1;
+            linux_stat.st_blksize = 4096;
+            unsafe { *statbuf = linux_stat };
+            return 0;
+        }
         if path_str.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
             if vfs_syscalls::fstat(dirfd, &mut bk_stat) < 0 {
                 return LINUX_EBADF as usize;
             }
+            let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+            if let Some(p) = lookup_fd_path(dirfd) {
+                if p.starts_with("/tmp/.ashmem_") {
+                    linux_stat.st_mode = 0o020666;
+                    linux_stat.st_rdev = (10 << 8) | 55;
+                }
+            }
+            unsafe { *statbuf = linux_stat };
+            return 0;
         } else if path_str == "/proc/self/exe" || path_str == "/init" {
             let mut exe = super::super::sys_android::get_current_exe_path();
             exe.push('\0');
