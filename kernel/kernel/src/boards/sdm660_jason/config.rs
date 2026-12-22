@@ -21,6 +21,13 @@ pub(crate) const CPU_AFFINITIES: [usize; blueos_kconfig::CONFIG_NUM_CORES as usi
 pub const GICD: usize = kernel_phys_to_virt(PhysicalAddress::new(0x17a0_0000)).into_raw();
 pub const GICR: usize = kernel_phys_to_virt(PhysicalAddress::new(0x17b0_0000)).into_raw();
 
+// DWC3 high-speed gadget, using LK clock and PHY settings.
+pub const DWC3_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0a80_0000)).into_raw();
+// Reserved within cont_splash_mem, beyond the scanout buffer.
+pub const DWC3_DMA_PHYS: usize = 0x9e40_0000;
+pub const DWC3_DMA_VIRT: usize = kernel_phys_to_virt(PhysicalAddress::new(DWC3_DMA_PHYS)).into_raw();
+pub const DWC3_DMA_SIZE: usize = 0x10000;
+
 // Qualcomm SDM660 MDSS MDP + LK cont_splash_mem (1080x1920 32bpp XRGB8888)
 pub const FB_PHYS_ADDR: usize = 0x9d40_0000;
 pub const FB_VIRT_ADDR: usize = kernel_phys_to_virt(PhysicalAddress::new(FB_PHYS_ADDR)).into_raw();
@@ -78,6 +85,10 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::MMIO((
         PhysicalAddress::new(0x146b_f000),
         PhysicalAddress::new(0x146c_0000),
+    )),
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x0a80_0000),
+        PhysicalAddress::new(0x0a90_0000),
     )),
     // eMMC 5.1 SDHCI
     MemoryBank::MMIO((

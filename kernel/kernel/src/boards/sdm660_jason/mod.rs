@@ -1,10 +1,12 @@
 // Vivo BlueOS Rust Kernel board support for Xiaomi Mi Note 3 (Qualcomm SDM660, jason)
 
+mod adb_proto;
 mod config;
 mod fb_console;
 pub mod framebuffer;
 mod gpt;
 pub mod sdhci;
+pub mod usb_adb;
 pub use config::{GCC_BASE, IMEM_RESTART_REASON_VIRT, SDHCI_VENDOR_BASE};
 
 use crate::{arch, arch::irq, scheduler, support::SmpStagedInit};

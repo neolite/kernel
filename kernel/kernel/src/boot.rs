@@ -139,6 +139,9 @@ extern "C" fn init() {
     logger::logger_init();
     log::info!("BlueOS kernel booted");
     time::timer::init();
+    // The eMMC probe has published its log and thread scheduling is ready.
+    #[cfg(target_board = "sdm660_jason")]
+    crate::boards::usb_adb::start_usb_adb_thread();
     #[cfg(kernel_async)]
     asynk::init();
     #[cfg(enable_net)]

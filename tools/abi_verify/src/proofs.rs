@@ -244,3 +244,45 @@ fn emmc_read_only() {
     }
     assert_eq!(gpt::allowed(cmd), matches!(cmd,0..=3|7|13|16..=17));
 }
+
+#[kani::proof]
+#[kani::unwind(26)]
+fn adb_header_roundtrip_and_bounds() {
+    use adb_proto::*;
+    let b: [u8; 24] = kani::any();
+    let parsed = AdbHeader::parse(&b);
+    let len = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+    let magic_ok = (0..4).all(|i| b[i] == !b[i + 20]);
+    assert_eq!(parsed.is_some(), magic_ok && len <= 4096);
+    if let Some(h) = parsed {
+        assert_eq!(h.encode(), b);
+        assert!(h.data_length as usize <= MAX_PAYLOAD);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(22)]
+fn adb_service_routing_safe() {
+    use adb_proto::{parse_service, AdbService::*};
+    let b: [u8; 20] = kani::any();
+    let n: usize = kani::any();
+    kani::assume(n <= b.len());
+    let s = &b[..n];
+    let mut end = n;
+    while end > 0 && matches!(b[end - 1], 0 | 9 | 10 | 12 | 13 | 32) {
+        end -= 1;
+    }
+    let name = &b[..end];
+    let route = parse_service(s);
+    assert_eq!(
+        route == RebootBootloader,
+        name == b"reboot:bootloader" || name == b"reboot:fastboot"
+    );
+    assert_eq!(
+        route == RebootNormal,
+        name == b"reboot:" || name == b"reboot"
+    );
+    if s.starts_with(b"shell:") {
+        assert!(matches!(route, ShellLog | ShellStatus | Framebuffer));
+    }
+}

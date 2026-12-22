@@ -352,3 +352,53 @@ fn last_gpt_slot() {
     h[72] = 3;
     assert!(gpt::Table::parse(&h).is_none());
 }
+
+#[path = "../../../kernel/kernel/src/boards/sdm660_jason/adb_proto.rs"]
+pub mod adb_proto;
+
+#[cfg(test)]
+mod adb_tests {
+    use super::adb_proto::*;
+    #[test]
+    fn wire_format() {
+        assert_eq!(core::mem::size_of::<AdbHeader>(), 24);
+        let h = AdbHeader::new(A_OPEN, 7, 0, b"ab");
+        let mut bytes = h.encode();
+        assert_eq!(&bytes[..8], b"OPEN\x07\0\0\0");
+        assert_eq!(h.data_check, 195);
+        assert_eq!(AdbHeader::parse(&bytes), Some(h));
+        assert!(h.validate_payload(b"ab"));
+        assert!(!h.validate_payload(b"ac"));
+        assert!(!h.validate_payload(b"ab\0"));
+        bytes[20] ^= 1;
+        assert!(AdbHeader::parse(&bytes).is_none());
+        for n in [0, 4096, 4097] {
+            let data = vec![255; n];
+            let h = AdbHeader::new(A_WRTE, 1, 7, &data);
+            assert_eq!(AdbHeader::parse(&h.encode()).is_some(), n <= 4096);
+            assert_eq!(h.validate_payload(&data), n <= 4096);
+        }
+    }
+    #[test]
+    fn destinations() {
+        use AdbService::*;
+        for (s, service) in [
+            ("reboot:bootloader\0", RebootBootloader),
+            ("reboot:fastboot \n", RebootBootloader),
+            ("reboot:", RebootNormal),
+            ("reboot", RebootNormal),
+            ("shell:status", ShellStatus),
+            ("shell:log", ShellLog),
+            ("shell:emmc", ShellLog),
+            ("shell:dmesg", ShellLog),
+            ("shell:reboot", ShellLog),
+            ("framebuffer:", Framebuffer),
+            ("shell:fb", Framebuffer),
+            ("exec:screencap", Framebuffer),
+            ("reboot:bootloader\0x", ShellHelp),
+            ("", ShellHelp),
+        ] {
+            assert_eq!(parse_service(s.as_bytes()), service);
+        }
+    }
+}

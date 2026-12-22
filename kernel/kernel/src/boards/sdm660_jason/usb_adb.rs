@@ -1,0 +1,750 @@
+//! Polling USB debug gadget for LK handoff. No shell interpreter or authentication.
+//! Only the worker owns the controller and the reserved splash DMA range.
+use super::{adb_proto::*, config::*, sdhci};
+use crate::{arch::aarch64::psci, kearly_println, scheduler, thread, time::Tick};
+use core::{
+    fmt::{self, Write},
+    ptr::{read_volatile, write_volatile},
+};
+
+type Result<T> = core::result::Result<T, &'static str>;
+fn barrier() {
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
+}
+pub fn reboot_to_fastboot() -> ! {
+    unsafe { write_volatile(IMEM_RESTART_REASON_VIRT as *mut u32, 0x7766_5500) }
+    barrier();
+    psci::system_reset(0x8400_0000)
+}
+
+const GCTL: usize = 0xc110;
+const GSNPSID: usize = 0xc120;
+const GEVNTADRLO: usize = 0xc400;
+const GEVNTADRHI: usize = 0xc404;
+const GEVNTSIZ: usize = 0xc408;
+const GEVNTCOUNT: usize = 0xc40c;
+const DCFG: usize = 0xc700;
+const DCTL: usize = 0xc704;
+const DEVTEN: usize = 0xc708;
+const DSTS: usize = 0xc70c;
+const DALEPENA: usize = 0xc720;
+const RUN_STOP: u32 = 1 << 31;
+const CSFTRST: u32 = 1 << 30;
+const DEVCTRLHLT: u32 = 1 << 22;
+const ADDR_MASK: u32 = 127 << 3;
+
+fn reg(offset: usize) -> u32 {
+    let v = unsafe { read_volatile((DWC3_BASE + offset) as *const u32) };
+    barrier();
+    v
+}
+fn write(offset: usize, value: u32) {
+    barrier();
+    unsafe { write_volatile((DWC3_BASE + offset) as *mut u32, value) };
+    barrier()
+}
+fn wait(offset: usize, mask: u32, want: u32) -> Result<u32> {
+    for _ in 0..1_000_000 {
+        let v = reg(offset);
+        if v & mask == want {
+            return Ok(v);
+        }
+        core::hint::spin_loop();
+    }
+    Err("DWC3 register timeout")
+}
+
+// Event ring at offset zero. One aligned TRB per physical endpoint.
+const RING: usize = 4096;
+const SETUP: usize = 0x1100;
+const CONTROL: usize = 0x1200;
+const OUT: usize = 0x2000;
+const INPUT: usize = 0x3000;
+const _: () = assert!(
+    INPUT + MAX_PAYLOAD <= DWC3_DMA_SIZE
+        && DWC3_DMA_PHYS >= FB_PHYS_ADDR + FB_WIDTH * FB_HEIGHT * 4
+);
+fn trb(ep: usize) -> usize {
+    RING + 16 * ep
+}
+fn phys(offset: usize) -> u32 {
+    (DWC3_DMA_PHYS + offset) as u32
+}
+fn dma_write_u32(offset: usize, v: u32) {
+    assert!(offset % 4 == 0 && offset <= DWC3_DMA_SIZE - 4);
+    unsafe { write_volatile((DWC3_DMA_VIRT + offset) as *mut u32, v) };
+    barrier()
+}
+fn dma_read_u32(offset: usize) -> u32 {
+    assert!(offset % 4 == 0 && offset <= DWC3_DMA_SIZE - 4);
+    barrier();
+    let v = unsafe { read_volatile((DWC3_DMA_VIRT + offset) as *const u32) };
+    barrier();
+    v
+}
+fn dma_write_bytes(offset: usize, data: &[u8]) {
+    assert!(offset <= DWC3_DMA_SIZE && data.len() <= DWC3_DMA_SIZE - offset);
+    for (i, &b) in data.iter().enumerate() {
+        unsafe { write_volatile((DWC3_DMA_VIRT + offset + i) as *mut u8, b) }
+    }
+    barrier()
+}
+fn dma_read_bytes(offset: usize, data: &mut [u8]) {
+    assert!(offset <= DWC3_DMA_SIZE && data.len() <= DWC3_DMA_SIZE - offset);
+    barrier();
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = unsafe { read_volatile((DWC3_DMA_VIRT + offset + i) as *const u8) }
+    }
+    barrier()
+}
+
+const DEPCFG: u32 = 1;
+const DEPXFERCFG: u32 = 2;
+const SETSTALL: u32 = 4;
+const CLEARSTALL: u32 = 5;
+const STARTTRANSFER: u32 = 6;
+const ENDTRANSFER: u32 = 8;
+const DEPSTARTCFG: u32 = 9;
+fn command(ep: usize, cmd: u32, p0: u32, p1: u32) -> Result<u32> {
+    let base = 0xc800 + 16 * ep;
+    write(base, 0);
+    write(base + 4, p1);
+    write(base + 8, p0);
+    write(base + 12, cmd | 1 << 10);
+    let result = wait(base + 12, 1 << 10, 0)?;
+    if result & 0xf000 != 0 {
+        kearly_println!("[USB] ep={} cmd={:x} result={:x}", ep, cmd, result);
+        return Err("endpoint command failed");
+    }
+    Ok((result >> 16) & 127)
+}
+fn configure(ep: usize, mps: u32, modify: bool) -> Result<()> {
+    let mut p0 = mps << 3;
+    let mut p1 = (ep as u32) << 25 | 1 << 8;
+    if ep < 2 {
+        p1 |= 1 << 10;
+    } else {
+        p0 |= 2 << 1;
+    }
+    if ep == 3 {
+        p0 |= 1 << 17;
+    }
+    if modify {
+        p0 |= 2 << 30;
+    }
+    command(ep, DEPCFG, p0, p1)?;
+    if !modify {
+        command(ep, DEPXFERCFG, 1, 0)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Setup,
+    Data,
+    WaitStatus(usize),
+    Status,
+}
+struct Gadget {
+    cursor: usize,
+    resource: [u32; 4],
+    stage: Stage,
+    mps: u32,
+    configured: bool,
+    adb: Session,
+}
+impl Gadget {
+    fn init(&mut self) -> Result<()> {
+        let id = reg(GSNPSID);
+        kearly_println!("[USB] DWC3 ID={:08x}", id);
+        if id >> 16 != 0x5533 {
+            return Err("unexpected DWC3 ID");
+        }
+        write(DCTL, reg(DCTL) & !RUN_STOP);
+        wait(DSTS, DEVCTRLHLT, DEVCTRLHLT)?;
+        write(DCTL, reg(DCTL) | CSFTRST);
+        wait(DCTL, CSFTRST, 0)?;
+        write(GCTL, (reg(GCTL) & !(3 << 12)) | (2 << 12));
+        write(DCFG, reg(DCFG) & !(ADDR_MASK | 7));
+        write(GEVNTADRLO, phys(0));
+        write(GEVNTADRHI, 0);
+        write(GEVNTSIZ, RING as u32);
+        write(GEVNTCOUNT, 0);
+        write(DEVTEN, 7);
+        command(0, DEPSTARTCFG, 0, 0)?;
+        configure(0, 64, false)?;
+        configure(1, 64, false)?;
+        write(DALEPENA, 3);
+        self.setup()?;
+        write(DCTL, reg(DCTL) | RUN_STOP);
+        Ok(())
+    }
+    fn start(&mut self, ep: usize, buf: usize, len: usize, kind: u32) -> Result<()> {
+        if self.resource[ep] != 0 {
+            return Err("endpoint busy");
+        }
+        let t = trb(ep);
+        dma_write_u32(t, phys(buf));
+        dma_write_u32(t + 4, 0);
+        dma_write_u32(t + 8, len as u32);
+        // IOC, LST, HWO. Publish ownership last.
+        dma_write_u32(t + 12, 1 << 11 | kind << 4 | 3);
+        self.resource[ep] = command(ep, STARTTRANSFER, 0, phys(t))?;
+        Ok(())
+    }
+    fn stop(&mut self, ep: usize) -> Result<()> {
+        let r = self.resource[ep];
+        if r != 0 {
+            command(ep, ENDTRANSFER | (1 << 11) | (r << 16), 0, 0)?;
+            self.resource[ep] = 0;
+        }
+        Ok(())
+    }
+    fn setup(&mut self) -> Result<()> {
+        self.stage = Stage::Setup;
+        self.start(0, SETUP, 8, 2)
+    }
+    fn disable_bulk(&mut self) -> Result<()> {
+        self.stop(2)?;
+        self.stop(3)?;
+        write(DALEPENA, 3);
+        self.configured = false;
+        self.adb.reset();
+        Ok(())
+    }
+    fn configure_bulk(&mut self) -> Result<()> {
+        self.disable_bulk()?;
+        command(0, DEPSTARTCFG | 2 << 16, 0, 0)?;
+        configure(2, self.mps, false)?;
+        configure(3, self.mps, false)?;
+        write(DALEPENA, 15);
+        self.configured = true;
+        self.start(2, OUT, MAX_PAYLOAD, 1)
+    }
+    fn control(&mut self) -> Result<()> {
+        let mut s = [0; 8];
+        dma_read_bytes(SETUP, &mut s);
+        let value = u16::from_le_bytes([s[2], s[3]]);
+        let len = u16::from_le_bytes([s[6], s[7]]) as usize;
+        let mut reply = [0; 64];
+        let size = match (s[0], s[1]) {
+            (0x80, 6) => descriptor(value, self.mps, &mut reply),
+            (0, 5) if value < 128 && len == 0 => {
+                write(DCFG, (reg(DCFG) & !ADDR_MASK) | ((value as u32) << 3));
+                Some(0)
+            }
+            (0, 9) if value <= 1 && len == 0 => {
+                if value == 1 {
+                    self.configure_bulk()?
+                } else {
+                    self.disable_bulk()?
+                }
+                Some(0)
+            }
+            (0x80..=0x82, 0) => Some(2),
+            (0x80, 8) => {
+                reply[0] = self.configured as u8;
+                Some(1)
+            }
+            (0x81, 10) => Some(1),
+            (1, 11) if value == 0 && len == 0 => Some(0),
+            (2, 1) if value == 0 && len == 0 && self.configured && matches!(s[4], 1 | 0x81) => {
+                command(if s[4] == 1 { 2 } else { 3 }, CLEARSTALL, 0, 0)?;
+                Some(0)
+            }
+            (0, 1) if value == 1 && len == 0 => Some(0),
+            _ => None,
+        };
+        match size {
+            None => {
+                command(0, SETSTALL, 0, 0)?;
+                self.setup()
+            }
+            Some(_) if len == 0 => {
+                self.stage = Stage::WaitStatus(1);
+                Ok(())
+            }
+            Some(n) => {
+                let n = n.min(len);
+                dma_write_bytes(CONTROL, &reply[..n]);
+                self.stage = Stage::Data;
+                self.start(1, CONTROL, n, 5)
+            }
+        }
+    }
+    fn device_event(&mut self, event: u32) -> Result<()> {
+        match (event >> 8) & 15 {
+            0 | 1 => {
+                self.disable_bulk()?;
+                write(DCFG, reg(DCFG) & !ADDR_MASK);
+                // A pending SETUP resource survives bus reset. Never submit it twice.
+                if self.stage != Stage::Setup || self.resource[0] == 0 {
+                    self.stop(0)?;
+                    self.stop(1)?;
+                    self.setup()?;
+                }
+            }
+            2 => {
+                self.mps = if reg(DSTS) & 7 == 0 { 512 } else { 64 };
+                configure(0, 64, true)?;
+                configure(1, 64, true)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn poll_once(&mut self) -> Result<bool> {
+        let count = reg(GEVNTCOUNT) & 0xfffc;
+        if count == 0 {
+            return Ok(false);
+        }
+        if count > RING as u32 {
+            return Err("event overflow");
+        }
+        let event = dma_read_u32(self.cursor);
+        self.cursor = (self.cursor + 4) % RING;
+        write(GEVNTCOUNT, 4);
+        if event & 1 != 0 {
+            if event & 0xff == 1 {
+                self.device_event(event)?;
+            }
+            return Ok(true);
+        }
+        let ep = ((event >> 1) & 31) as usize;
+        let kind = (event >> 6) & 15;
+        if kind == 3 && self.stage == Stage::WaitStatus(ep) && (event >> 12) & 3 == 2 {
+            self.stage = Stage::Status;
+            self.start(ep, CONTROL, 0, if ep == 1 { 3 } else { 4 })?;
+        }
+        if ep >= 4 || kind != 1 || self.resource[ep] == 0 {
+            return Ok(true);
+        }
+        self.resource[ep] = 0;
+        if event & (1 << 12) != 0 {
+            return Err("USB transfer bus error");
+        }
+        match ep {
+            0 | 1 => match self.stage {
+                Stage::Setup => self.control()?,
+                Stage::Data => self.stage = Stage::WaitStatus(0),
+                Stage::Status => self.setup()?,
+                Stage::WaitStatus(_) => {}
+            },
+            2 => {
+                let remaining = (dma_read_u32(trb(2) + 8) & 0xffffff) as usize;
+                self.adb.received = Some(
+                    MAX_PAYLOAD
+                        .checked_sub(remaining)
+                        .ok_or("bad OUT residual")?,
+                );
+            }
+            _ => self.adb.sent()?,
+        }
+        if self.configured {
+            self.pump()?;
+        }
+        Ok(true)
+    }
+    fn pump(&mut self) -> Result<()> {
+        // Delay consuming an OUT completion until the IN buffer is free.
+        if self.resource[3] != 0 {
+            return Ok(());
+        }
+        let a = &mut self.adb;
+        if a.tx == Tx::Idle {
+            if let Some(n) = a.received.take() {
+                a.receive(n)?;
+                self.start(2, OUT, MAX_PAYLOAD, 1)?;
+            }
+        }
+        let a = &self.adb;
+        match a.tx {
+            Tx::Idle => Ok(()),
+            Tx::Header => {
+                dma_write_bytes(INPUT, &a.header.encode());
+                self.start(3, INPUT, 24, 1)
+            }
+            Tx::Payload => {
+                let n = a.header.data_length as usize;
+                dma_write_bytes(INPUT, &a.data[..n]);
+                self.start(3, INPUT, n, 1)
+            }
+        }
+    }
+}
+
+fn descriptor(value: u16, mps: u32, out: &mut [u8; 64]) -> Option<usize> {
+    let bytes: &[u8] = match value {
+        0x100 => &[
+            18, 1, 0, 2, 0, 0, 0, 64, 0xd1, 0x18, 0xe7, 0x4e, 0, 1, 1, 2, 3, 1,
+        ],
+        0x200 | 0x700 => {
+            let packet = if value == 0x200 { mps } else { 576 - mps };
+            let [l, h] = (packet as u16).to_le_bytes();
+            let cfg = [
+                9,
+                (value >> 8) as u8,
+                32,
+                0,
+                1,
+                1,
+                0,
+                0x80,
+                250,
+                9,
+                4,
+                0,
+                0,
+                2,
+                0xff,
+                0x42,
+                1,
+                0,
+                7,
+                5,
+                1,
+                2,
+                l,
+                h,
+                0,
+                7,
+                5,
+                0x81,
+                2,
+                l,
+                h,
+                0,
+            ];
+            out[..32].copy_from_slice(&cfg);
+            return Some(32);
+        }
+        0x300 => &[4, 3, 9, 4],
+        0x301..=0x303 => {
+            let name = ["Vivo BlueOS", "Mi Note 3 ADB", "7279068"][(value - 0x301) as usize];
+            out[0] = (2 + 2 * name.len()) as u8;
+            out[1] = 3;
+            for (i, b) in name.bytes().enumerate() {
+                out[2 + i * 2] = b;
+                out[3 + i * 2] = 0;
+            }
+            return Some(out[0] as usize);
+        }
+        0x600 => &[10, 6, 0, 2, 0, 0, 0, 64, 1, 0],
+        _ => return None,
+    };
+    out[..bytes.len()].copy_from_slice(bytes);
+    Some(bytes.len())
+}
+
+const BANNER: &[u8] =
+    b"device::ro.product.name=jason;ro.product.model=Mi Note 3;ro.product.device=jason;\0";
+const HELP: &[u8] =
+    b"shell: log emmc dmesg status fb\nexec:screencap framebuffer: reboot:bootloader reboot:\n";
+const FRAME_BYTES: usize = FB_WIDTH * FB_HEIGHT * 4;
+#[derive(Clone, Copy, PartialEq)]
+enum Tx {
+    Idle,
+    Header,
+    Payload,
+}
+
+// One logical stream. A second OPEN is refused without replacing the first.
+struct Session {
+    rx: [u8; 24 + MAX_PAYLOAD],
+    used: usize,
+    received: Option<usize>,
+    tx: Tx,
+    header: AdbHeader,
+    data: [u8; MAX_PAYLOAD],
+    status: [u8; 256],
+    status_len: usize,
+    connected: bool,
+    local: u32,
+    remote: u32,
+    service: AdbService,
+    offset: usize,
+    limit: usize,
+}
+impl Session {
+    fn new() -> Self {
+        Self {
+            rx: [0; 24 + MAX_PAYLOAD],
+            used: 0,
+            received: None,
+            tx: Tx::Idle,
+            header: AdbHeader::new(0, 0, 0, &[]),
+            data: [0; MAX_PAYLOAD],
+            status: [0; 256],
+            status_len: 0,
+            connected: false,
+            local: 0,
+            remote: 0,
+            service: AdbService::ShellHelp,
+            offset: 0,
+            limit: MAX_PAYLOAD,
+        }
+    }
+    fn reset(&mut self) {
+        self.used = 0;
+        self.received = None;
+        self.tx = Tx::Idle;
+        self.connected = false;
+        self.remote = 0;
+    }
+    fn send(&mut self, cmd: u32, a: u32, b: u32, len: usize) {
+        self.header = AdbHeader::new(cmd, a, b, &self.data[..len]);
+        self.tx = Tx::Header;
+    }
+    fn receive(&mut self, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        } // optional OUT ZLP
+        let end = self.used + n;
+        if end > self.rx.len() {
+            return Err("oversized ADB packet");
+        }
+        dma_read_bytes(OUT, &mut self.rx[self.used..end]);
+        self.used = end;
+        if end < 24 {
+            return Ok(());
+        }
+        let mut raw = [0; 24];
+        raw.copy_from_slice(&self.rx[..24]);
+        let h = AdbHeader::parse(&raw).ok_or("invalid ADB header")?;
+        let total = 24 + h.data_length as usize;
+        if end < total {
+            return Ok(());
+        }
+        self.used = 0;
+        if end != total {
+            return Err("invalid ADB length");
+        }
+        let data = &self.rx[24..end];
+        // New hosts can omit only the initial checksum before version negotiation.
+        if !(h.command == A_CNXN && h.arg0 >= 0x0100_0001 && h.data_check == 0)
+            && !h.validate_payload(data)
+        {
+            return Err("bad ADB checksum");
+        }
+        match h.command {
+            A_CNXN if h.arg1 >= BANNER.len() as u32 => {
+                self.connected = true;
+                self.remote = 0;
+                self.limit = MAX_PAYLOAD.min(h.arg1 as usize);
+                self.data[..BANNER.len()].copy_from_slice(BANNER);
+                self.send(A_CNXN, ADB_VERSION, MAX_PAYLOAD as u32, BANNER.len())
+            }
+            A_OPEN if self.connected && h.arg0 != 0 && h.arg1 == 0 => {
+                if self.remote != 0 {
+                    self.send(A_CLSE, 0, h.arg0, 0)
+                } else {
+                    self.service = parse_service(data);
+                    self.offset = 0;
+                    if matches!(self.service, AdbService::ShellLog | AdbService::ShellStatus) {
+                        self.status_len = snapshot(&mut self.status);
+                    }
+                    self.local = self.local.wrapping_add(1).max(1);
+                    self.remote = h.arg0;
+                    self.send(A_OKAY, self.local, self.remote, 0)
+                }
+            }
+            A_OKAY if self.remote != 0 && h.arg0 == self.remote && h.arg1 == self.local => {
+                self.next_chunk()
+            }
+            A_CLSE
+                if self.remote != 0
+                    && h.arg1 == self.local
+                    && (h.arg0 == self.remote || h.arg0 == 0) =>
+            {
+                self.service = AdbService::ShellHelp;
+                self.send(A_CLSE, self.local, self.remote, 0)
+            }
+            A_WRTE if self.remote != 0 && h.arg0 == self.remote && h.arg1 == self.local => {
+                // Read-only services ignore stdin. This ACK must not advance output.
+                self.send(A_OKAY, self.local, self.remote, 0)
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn sent(&mut self) -> Result<()> {
+        if self.tx == Tx::Header && self.header.data_length != 0 {
+            self.tx = Tx::Payload;
+            return Ok(());
+        }
+        self.tx = Tx::Idle;
+        match self.header.command {
+            A_OKAY if self.offset == 0 => self.next_chunk(),
+            A_CLSE if self.header.arg0 != 0 => {
+                self.remote = 0;
+                if matches!(
+                    self.service,
+                    AdbService::RebootBootloader | AdbService::RebootNormal
+                ) {
+                    let ticks = (blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize + 19) / 20;
+                    scheduler::suspend_me_for::<()>(Tick(ticks + 1), None);
+                    if self.service == AdbService::RebootBootloader {
+                        reboot_to_fastboot()
+                    }
+                    unsafe { write_volatile(IMEM_RESTART_REASON_VIRT as *mut u32, 0) }
+                    barrier();
+                    psci::system_reset(0x8400_0000)
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn next_chunk(&mut self) {
+        use AdbService::*;
+        let n = match self.service {
+            Framebuffer if self.offset == 0 => {
+                let fields = [
+                    1u32,
+                    32,
+                    FRAME_BYTES as u32,
+                    FB_WIDTH as u32,
+                    FB_HEIGHT as u32,
+                    16,
+                    8,
+                    0,
+                    8,
+                    8,
+                    8,
+                    24,
+                    8,
+                ];
+                for (word, value) in self.data.chunks_exact_mut(4).zip(fields.iter()) {
+                    word.copy_from_slice(&value.to_le_bytes());
+                }
+                52
+            }
+            Framebuffer => {
+                let pos = self.offset - 52;
+                let n = (FRAME_BYTES - pos).min(self.limit & !3);
+                barrier();
+                for (i, word) in self.data[..n].chunks_exact_mut(4).enumerate() {
+                    let pixel =
+                        unsafe { read_volatile((FB_VIRT_ADDR + pos + 4 * i) as *const u32) };
+                    word.copy_from_slice(&pixel.to_le_bytes());
+                }
+                barrier();
+                n
+            }
+            ShellLog | ShellStatus | ShellHelp => {
+                let log = sdhci::saved_log_bytes();
+                let (source, pos) = match self.service {
+                    ShellHelp => (HELP, self.offset),
+                    ShellLog if self.offset < log.len() => (log, self.offset),
+                    ShellLog => (&self.status[..self.status_len], self.offset - log.len()),
+                    _ => (&self.status[..self.status_len], self.offset),
+                };
+                let n = self.limit.min(source.len() - pos);
+                self.data[..n].copy_from_slice(&source[pos..pos + n]);
+                n
+            }
+            _ => 0,
+        };
+        self.offset += n;
+        self.send(
+            if n == 0 { A_CLSE } else { A_WRTE },
+            self.local,
+            self.remote,
+            n,
+        );
+    }
+}
+fn snapshot(data: &mut [u8]) -> usize {
+    let mem = crate::allocator::memory_info();
+    let mut buf = Status { data, len: 0 };
+    let _ = writeln!(buf, "[kernel] BlueOS sdm660_jason Mi Note 3");
+    let _ = writeln!(
+        buf,
+        "CPU {} / {} cores SMP",
+        crate::arch::current_cpu_id(),
+        CPU_AFFINITIES.len()
+    );
+    let _ = writeln!(buf, "RAM heap {} / {} bytes used", mem.used, mem.total);
+    let _ = writeln!(
+        buf,
+        "[USB] DWC3 ID={:08x} DSTS={:08x}",
+        reg(GSNPSID),
+        reg(DSTS)
+    );
+    let _ = writeln!(buf, "[eMMC] log {} bytes", sdhci::saved_log_bytes().len());
+    buf.len
+}
+
+struct Status<'a> {
+    data: &'a mut [u8],
+    len: usize,
+}
+impl Write for Status<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = self.len + s.len();
+        self.data
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+extern "C" fn worker() {
+    let mut g = Gadget {
+        cursor: 0,
+        resource: [0; 4],
+        stage: Stage::Setup,
+        mps: 512,
+        configured: false,
+        adb: Session::new(),
+    };
+    loop {
+        g.cursor = 0;
+        g.resource = [0; 4];
+        g.adb.reset();
+        g.configured = false;
+        if let Err(reason) = g.init() {
+            kearly_println!("[USB] init: {}", reason);
+            return;
+        }
+        let mut idle = 0;
+        let mut burst = 0;
+        loop {
+            match g.poll_once() {
+                Ok(true) => {
+                    idle = 0;
+                    burst += 1;
+                    if burst == 32 {
+                        burst = 0;
+                        scheduler::yield_me();
+                    }
+                }
+                Ok(false) if idle < 64 => {
+                    idle += 1;
+                    scheduler::yield_me();
+                }
+                Ok(false) => {
+                    scheduler::suspend_me_for::<()>(Tick(1), None);
+                }
+                Err(reason) => {
+                    kearly_println!("[USB] reinitializing: {}", reason);
+                    write(DCTL, reg(DCTL) & !RUN_STOP);
+                    scheduler::suspend_me_for::<()>(Tick(2), None);
+                    break;
+                }
+            }
+        }
+    }
+}
+pub fn start_usb_adb_thread() {
+    let stack = thread::Stack::from_size(64 * 1024).expect("USB worker stack");
+    let node = thread::Builder::new(thread::Entry::C(worker))
+        .set_stack(stack)
+        .build();
+    if scheduler::queue_ready_thread(thread::IDLE, node).is_err() {
+        kearly_println!("[USB] failed to queue worker");
+    }
+}

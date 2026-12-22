@@ -36,15 +36,17 @@ macro_rules! emmc_log {
     }};
 }
 
+/// The sole boot writer publishes an immutable prefix after each append.
+pub fn saved_log_bytes() -> &'static [u8] {
+    let len = LOG_LEN.load(Ordering::Acquire).min(LOG_CAP);
+    unsafe { &LOG_BUF[..len] }
+}
+
 pub fn dump_saved_log() {
     if LOG_SHOWN.swap(true, Ordering::AcqRel) {
         return;
     }
-    let len = LOG_LEN.load(Ordering::Acquire).min(LOG_CAP);
-    if len == 0 {
-        return;
-    }
-    let slice = unsafe { &LOG_BUF[..len] };
+    let slice = saved_log_bytes();
     if let Ok(text) = core::str::from_utf8(slice) {
         for line in text.lines() {
             kearly_println!("{}", line);
