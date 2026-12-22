@@ -7,9 +7,8 @@ use crate::sync::SpinLock;
 use blueos_driver::uart::{InterruptType, UartConfig, UartCtrlStatus};
 use blueos_hal::{
     err::{HalError, Result},
-    plat::PlatPeri,
     uart::Uart,
-    Configuration, Has8bitDataReg, HasFifo, HasInterruptReg, HasLineStatusReg,
+    Configuration, Has8bitDataReg, HasFifo, HasInterruptReg, HasLineStatusReg, PlatPeri,
 };
 use core::ptr::write_volatile;
 
