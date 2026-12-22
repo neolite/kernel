@@ -86,6 +86,7 @@ impl FramebufferOps for JasonFramebuffer {
     }
 
     fn write_bytes(&mut self, offset: u64, buf: &[u8]) -> Result<usize, ErrorKind> {
+        super::fb_console::freeze_console();
         let off = offset as usize;
         if off >= FB_BYTE_LEN {
             return Ok(0);

@@ -110,9 +110,19 @@ fn fill_rect(x0: usize, y0: usize, w: usize, h: usize, color: u32) {
 
 static LAST_CONSOLE_KICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MDP_KICK_LOCK: SpinLock<()> = SpinLock::new(());
+static FB_CONSOLE_FROZEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Hand scanout ownership to `/dev/fb0` so kernel/console output cannot race with user frames.
+pub fn freeze_console() {
+    FB_CONSOLE_FROZEN.store(true, core::sync::atomic::Ordering::Release);
+}
 
 /// Non-blocking rate-limited MDP kickoff for console output (NEVER spins inside irqsave_lock!).
 pub fn kick_mdp() {
+    if FB_CONSOLE_FROZEN.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let _guard = MDP_KICK_LOCK.irqsave_lock();
     let (now, frq): (u64, u64);
     unsafe {
@@ -152,7 +162,7 @@ pub fn kick_mdp_sync() {
             options(nomem, nostack),
         );
     }
-    let min_gap = (frq / 20).max(960_000); // 50ms
+    let min_gap = (frq / 10).max(1_920_000); // 100ms quiet window so Sharp TD4322 is 100% idle
     let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Acquire);
     if prev != 0 {
         while now.wrapping_sub(prev) < min_gap {
@@ -266,6 +276,9 @@ impl Has8bitDataReg for FbConsoleUart {
     }
 
     fn write_data8(&self, data: u8) {
+        if FB_CONSOLE_FROZEN.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let mut st = FB_STATE.irqsave_lock();
         if !st.initialized {
             st.initialized = true;
