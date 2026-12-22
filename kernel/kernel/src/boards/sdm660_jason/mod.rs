@@ -6,6 +6,7 @@ mod fb_console;
 pub mod framebuffer;
 mod gpt;
 pub mod sdhci;
+pub mod touch;
 pub mod usb_adb;
 pub use config::{GCC_BASE, IMEM_RESTART_REASON_VIRT, SDHCI_VENDOR_BASE};
 

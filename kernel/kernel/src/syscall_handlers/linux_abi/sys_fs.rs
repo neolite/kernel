@@ -355,6 +355,30 @@ fn translate_linux_open_flags(linux_flags: i32) -> c_int {
     out
 }
 
+// Bionic probes the property area with stat before opening it. Keep access,
+// stat and open consistent even when the Android partitions are read-only.
+#[cfg(target_board = "sdm660_jason")]
+fn android_backing_file(path: &str) -> Option<&'static CStr> {
+    match path {
+        "/vendor/lib64/hw/hwcomposer.blueos.so"
+        | "/system/lib64/hw/hwcomposer.blueos.so"
+        | "/odm/lib64/hw/hwcomposer.blueos.so" => Some(c"/tmp/hwcomposer.blueos.so"),
+        "/dev/__properties__" | "/dev/__properties__/properties_serial" => {
+            Some(c"/tmp/android_properties.bin")
+        }
+        _ if path.strip_prefix("/dev/__properties__/u:object_r:")
+            .is_some_and(|name| !name.is_empty() && !name.contains('/')) => {
+            Some(c"/tmp/android_properties.bin")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_board = "sdm660_jason"))]
+fn android_backing_file(path: &str) -> Option<&'static CStr> {
+    (path == "/dev/__properties__").then_some(c"/system/etc/android_properties.bin")
+}
+
 pub mod sys_openat {
     use super::*;
 
@@ -396,13 +420,12 @@ pub mod sys_openat {
             record_fd_path(fd, &name);
             return fd as usize;
         }
-        if path_str == "/dev/__properties__" {
-            let real = b"/system/etc/android_properties.bin\0";
+        if let Some(real) = android_backing_file(path_str) {
             let fd = vfs_syscalls::open(real.as_ptr() as *const c_char, libc::O_RDONLY, 0);
             if fd < 0 {
                 return fd as usize;
             }
-            record_fd_path(fd, "/system/etc/android_properties.bin");
+            record_fd_path(fd, real.to_str().unwrap());
             return fd as usize;
         }
         if let Some(fd) = try_open_synthetic_proc(path_str) {
@@ -459,8 +482,7 @@ pub mod sys_faccessat {
         if path_str == "/proc/self/exe" || path_str == "/init" || path_str == "/dev/ashmem" {
             return 0;
         }
-        if path_str == "/dev/__properties__" {
-            let real = b"/system/etc/android_properties.bin\0";
+        if let Some(real) = android_backing_file(path_str) {
             let mut bk_stat = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
             if vfs_syscalls::stat(real.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;
@@ -559,8 +581,7 @@ pub mod sys_newfstatat {
             if vfs_syscalls::stat(exe.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;
             }
-        } else if path_str == "/dev/__properties__" {
-            let real = b"/system/etc/android_properties.bin\0";
+        } else if let Some(real) = android_backing_file(path_str) {
             if vfs_syscalls::stat(real.as_ptr() as *const c_char, &mut bk_stat) < 0 {
                 return LINUX_ENOENT as usize;
             }

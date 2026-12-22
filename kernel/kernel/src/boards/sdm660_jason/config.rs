@@ -54,6 +54,7 @@ const _: () = assert!(
 pub const SDHCI_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_4000)).into_raw();
 
 pub const SDHCI_VENDOR_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_5000)).into_raw();
+pub const QUP_I2C4_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c17_8000)).into_raw();
 pub const GCC_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0010_0000)).into_raw();
 pub const IMEM_RESTART_REASON_VIRT: usize =
     kernel_phys_to_virt(PhysicalAddress::new(0x146b_f65c)).into_raw();
@@ -115,6 +116,11 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::MMIO((
         PhysicalAddress::new(0x0c0c_4000),
         PhysicalAddress::new(0x0c0c_6000),
+    )),
+    // BLSP1 QUP4 (touchscreen)
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x0c17_8000),
+        PhysicalAddress::new(0x0c17_9000),
     )),
     // MDSS MDP display controller
     MemoryBank::MMIO((

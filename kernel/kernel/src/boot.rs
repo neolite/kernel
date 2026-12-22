@@ -130,6 +130,7 @@ extern "C" fn init() {
         if let Err(reason) = crate::boards::sdhci::probe_and_dump_gpt() {
             crate::kearly_println!("[eMMC] skipped: {}", reason);
         }
+        crate::boards::touch::probe();
     }
 
     #[cfg(enable_vfs)]

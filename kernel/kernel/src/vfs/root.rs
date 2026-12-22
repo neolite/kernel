@@ -40,7 +40,16 @@ pub fn init() -> Result<(), Error> {
             let root_inode = rootfs.root_inode();
             let sbin = root_inode.create("sbin", InodeFileType::Directory, InodeMode::from(0o755))?;
             let bin = root_inode.create("bin", InodeFileType::Directory, InodeMode::from(0o755))?;
-            let _ = root_inode.create("tmp", InodeFileType::Directory, InodeMode::from(0o777));
+            let tmp = root_inode.create("tmp", InodeFileType::Directory, InodeMode::from(0o777))?;
+            static PROPERTIES: &[u8; 128 * 1024] = include_bytes!("/tmp/android_properties.bin");
+            static COMPOSER: &[u8] = include_bytes!("/tmp/hwcomposer.blueos.so");
+            for (name, mode, data) in [
+                ("android_properties.bin", 0o444, &PROPERTIES[..]),
+                ("hwcomposer.blueos.so", 0o755, COMPOSER),
+            ] {
+                let file = tmp.create(name, InodeFileType::Regular, InodeMode::from(mode))?;
+                file.write_at(0, data, false)?;
+            }
             let init_file = sbin.create("init", InodeFileType::Regular, InodeMode::from(0o755))?;
             init_file.write_at(0, JASON_INIT_ELF, false)?;
             let bb_file = bin.create("busybox", InodeFileType::Regular, InodeMode::from(0o755))?;
