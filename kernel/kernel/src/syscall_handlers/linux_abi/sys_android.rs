@@ -1511,7 +1511,7 @@ pub mod sys_memfd_create {
             if let Some(fd) = init_fd {
                 let _ = crate::syscall_handlers::vfs_syscalls::lseek(
                     fd,
-                    (page_offset * 4096) as libc::off_t,
+                    (page_offset * 4096) as i64,
                     libc::SEEK_SET,
                 );
                 for &pa in &result {
