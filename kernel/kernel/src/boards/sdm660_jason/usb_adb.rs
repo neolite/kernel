@@ -78,6 +78,9 @@ struct Status {
     clamp: u32,
     usb2: u32,
     events: u32,
+    recent: [u32; 6],
+    setup_lo: u32,
+    setup_hi: u32,
     error: Option<&'static str>,
 }
 static SAVED: SpinLock<Result<Status>> = SpinLock::new(Err("worker pending"));
@@ -101,8 +104,21 @@ impl Status {
             self.usb2,
             self.events
         );
-        kearly_println!("QPHY_PD={:02x} CLAMP={:08x}", self.pd, self.clamp);
-        kearly_println!("QGEN={:08x} DCFG={:08x}", self.general, self.dcfg);
+        kearly_println!(
+            "EV={:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            self.recent[0],
+            self.recent[1],
+            self.recent[2],
+            self.recent[3],
+            self.recent[4],
+            self.recent[5]
+        );
+        kearly_println!(
+            "SETUP={:08x} {:08x} DCFG={:08x}",
+            self.setup_lo,
+            self.setup_hi,
+            self.dcfg
+        );
     }
 }
 
@@ -118,7 +134,7 @@ pub fn dump_saved_log() {
     }
 }
 
-fn save_status(events: u32, error: Option<&'static str>) -> Status {
+fn save_status(events: u32, recent: [u32; 6], error: Option<&'static str>) -> Status {
     let status = Status {
         id: reg(GSNPSID),
         dsts: reg(DSTS),
@@ -130,6 +146,9 @@ fn save_status(events: u32, error: Option<&'static str>) -> Status {
         clamp: clamp_state(),
         usb2: reg(GUSB2PHYCFG),
         events,
+        recent,
+        setup_lo: dma_read_u32(SETUP),
+        setup_hi: dma_read_u32(SETUP + 4),
         error,
     };
     *SAVED.irqsave_lock() = Ok(status);
@@ -459,10 +478,10 @@ impl Gadget {
         }
         Ok(())
     }
-    fn poll_once(&mut self) -> Result<bool> {
+    fn poll_once(&mut self) -> Result<Option<u32>> {
         let count = reg(GEVNTCOUNT) & 0xfffc;
         if count == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         if count > RING as u32 {
             return Err("event overflow");
@@ -474,7 +493,7 @@ impl Gadget {
             if event & 0xff == 1 {
                 self.device_event(event)?;
             }
-            return Ok(true);
+            return Ok(Some(event));
         }
         let ep = ((event >> 1) & 31) as usize;
         let kind = (event >> 6) & 15;
@@ -483,7 +502,7 @@ impl Gadget {
             self.start(ep, CONTROL, 0, if ep == 1 { 3 } else { 4 })?;
         }
         if ep >= 4 || kind != 1 || self.resource[ep] == 0 {
-            return Ok(true);
+            return Ok(Some(event));
         }
         self.resource[ep] = 0;
         if event & (1 << 12) != 0 {
@@ -509,7 +528,7 @@ impl Gadget {
         if self.configured {
             self.pump()?;
         }
-        Ok(true)
+        Ok(Some(event))
     }
     fn pump(&mut self) -> Result<()> {
         // Delay consuming an OUT completion until the IN buffer is free.
@@ -873,38 +892,45 @@ extern "C" fn worker() {
         g.adb.reset();
         g.configured = false;
         if let Err(reason) = g.init() {
-            save_status(0, Some(reason)).print();
+            save_status(0, [0; 6], Some(reason)).print();
             return;
         }
         let mut events = 0u32;
-        save_status(events, None).print();
+        let mut recent = [0u32; 6];
+        save_status(events, recent, None).print();
         let mut idle = 0;
         let mut burst = 0;
         loop {
             match g.poll_once() {
-                Ok(true) => {
+                Ok(Some(ev)) => {
+                    if (events as usize) < recent.len() {
+                        recent[events as usize] = ev;
+                    } else {
+                        recent.rotate_left(1);
+                        recent[5] = ev;
+                    }
                     events = events.saturating_add(1);
                     idle = 0;
                     burst += 1;
                     if burst == 32 {
-                        save_status(events, None);
+                        save_status(events, recent, None);
                         burst = 0;
                         scheduler::yield_me();
                     }
                 }
-                Ok(false) if idle < 64 => {
+                Ok(None) if idle < 64 => {
                     if idle == 0 {
-                        save_status(events, None);
+                        save_status(events, recent, None);
                         burst = 0;
                     }
                     idle += 1;
                     scheduler::yield_me();
                 }
-                Ok(false) => {
+                Ok(None) => {
                     scheduler::suspend_me_for::<()>(Tick(1), None);
                 }
                 Err(reason) => {
-                    save_status(events, Some(reason)).print();
+                    save_status(events, recent, Some(reason)).print();
                     write(DCTL, reg(DCTL) & !RUN_STOP);
                     scheduler::suspend_me_for::<()>(Tick(2), None);
                     break;
