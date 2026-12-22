@@ -43,9 +43,11 @@ pub fn init() -> Result<(), Error> {
             let tmp = root_inode.create("tmp", InodeFileType::Directory, InodeMode::from(0o777))?;
             static PROPERTIES: &[u8; 128 * 1024] = include_bytes!("/tmp/android_properties.bin");
             static COMPOSER: &[u8] = include_bytes!("/tmp/hwcomposer.blueos.so");
+            static VULKAN_PASTEL: &[u8] = include_bytes!("/tmp/vulkan.pastel.so");
             for (name, mode, data) in [
                 ("android_properties.bin", 0o644, &PROPERTIES[..]),
                 ("hwcomposer.blueos.so", 0o755, COMPOSER),
+                ("vulkan.pastel.so", 0o755, VULKAN_PASTEL),
             ] {
                 let file = tmp.create(name, InodeFileType::Regular, InodeMode::from(mode))?;
                 file.write_at(0, data, false)?;

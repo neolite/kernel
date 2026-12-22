@@ -369,6 +369,8 @@ fn android_backing_file(path: &str) -> Option<&'static CStr> {
         | "/vendor/lib64/hw/hwcomposer.default.so"
         | "/system/lib64/hw/hwcomposer.default.so"
         | "/vendor/lib64/hw/hwcomposer.pastel.so" => Some(c"/tmp/hwcomposer.blueos.so"),
+        "/vendor/lib64/hw/vulkan.pastel.so"
+        | "/system/lib64/hw/vulkan.pastel.so" => Some(c"/tmp/vulkan.pastel.so"),
         "/dev/__properties__" | "/dev/__properties__/properties_serial" => {
             Some(c"/tmp/android_properties.bin")
         }
