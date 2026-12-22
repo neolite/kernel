@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod sys_android;
+pub(crate) mod sys_android;
 pub(crate) mod sys_basic;
 pub(super) mod sys_brk;
 pub(crate) mod sys_fs;
