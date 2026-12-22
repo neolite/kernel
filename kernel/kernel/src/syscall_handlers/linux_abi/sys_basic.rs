@@ -170,6 +170,15 @@ pub(crate) fn register_child_thread() {
     CHILDREN.irqsave_lock().add_thread(pid);
 }
 
+static CLEAR_TID_MAP: crate::sync::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+pub(crate) fn register_clear_tid(thread_id: usize, ctid: usize) {
+    if ctid != 0 {
+        CLEAR_TID_MAP.irqsave_lock().insert(thread_id, ctid);
+    }
+}
+
 pub mod sys_exit {
     use super::*;
 
@@ -178,6 +187,17 @@ pub mod sys_exit {
         map_args!(ctx.args, 0, status, i32);
         let pid = current_pid() as i32;
         let group = ctx.nr == linux_syscalls::LinuxSysno::ExitGroup as usize;
+        let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
+        if let Some(ctid) = CLEAR_TID_MAP.irqsave_lock().remove(&th_id) {
+            if ctid != 0 && (ctid & 3) == 0 {
+                unsafe { core::ptr::write_volatile(ctid as *mut u32, 0) };
+                #[cfg(enable_process)]
+                let pid_tag = crate::process::current_process().map_or(0, |p| p.pid().0 as usize);
+                #[cfg(not(enable_process))]
+                let pid_tag = 0usize;
+                super::sys_android::sys_futex::wake_clear_tid(pid_tag, ctid);
+            }
+        }
         CHILDREN.irqsave_lock().exit(pid, status, group);
         log::info!("[linux_abi] pid={} exited with status {}", pid, status);
         scheduler::retire_me();
@@ -719,8 +739,11 @@ pub mod sys_set_tid_address {
     use super::*;
 
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
-        current_pid()
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, tidptr, usize);
+        let th_id = crate::thread::Thread::id(&*scheduler::current_thread_ref());
+        register_clear_tid(th_id, tidptr);
+        current_linux_tid()
     }
 }
 

@@ -221,6 +221,13 @@ pub mod sys_futex {
         }
     }
 
+    pub fn wake_clear_tid(pid_tag: usize, addr: usize) {
+        let _ = futex_wake_key((pid_tag, addr), 1, FUTEX_BITSET_MATCH_ANY);
+        if pid_tag != 0 {
+            let _ = futex_wake_key((0, addr), 1, FUTEX_BITSET_MATCH_ANY);
+        }
+    }
+
     fn futex_wake_key(key: (usize, usize), max_wake: usize, bitset: u32) -> usize {
         if max_wake == 0 {
             return 0;

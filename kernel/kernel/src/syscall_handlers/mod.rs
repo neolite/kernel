@@ -795,6 +795,7 @@ pub(crate) fn clone_thread(
     use core::ffi::c_long;
     const CLONE_SETTLS: usize = 0x0008_0000;
     const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
     const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
     #[cfg(not(all(user_mode, enable_vfs)))]
@@ -851,7 +852,11 @@ pub(crate) fn clone_thread(
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         #[cfg(syscall_mode = "linux_abi")]
         {
-            linux_abi::sys_basic::register_thread_tid(thread::Thread::id(&*child_thread), tid);
+            let child_th_id = thread::Thread::id(&*child_thread);
+            linux_abi::sys_basic::register_thread_tid(child_th_id, tid);
+            if (flags & CLONE_CHILD_CLEARTID) != 0 && child_tidptr != 0 {
+                linux_abi::sys_basic::register_clear_tid(child_th_id, child_tidptr);
+            }
             linux_abi::sys_basic::register_child_thread();
         }
         log::info!(
