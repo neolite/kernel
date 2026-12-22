@@ -30,6 +30,7 @@ const MAP_ANONYMOUS: usize = 0x20;
 const LINUX_EINVAL: isize = -22;
 const LINUX_ENOMEM: isize = -12;
 const LINUX_EBADF: isize = -9;
+const LINUX_EFAULT: isize = -14;
 
 /// Anonymous reservations >= 64 KiB (pthread stacks, ART arenas, Scudo, CFI shadow)
 /// use demand-zero paging instead of eagerly allocating physical RAM.

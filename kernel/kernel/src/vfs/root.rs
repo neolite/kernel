@@ -34,7 +34,7 @@ pub fn init() -> Result<(), Error> {
             syscall_mode = "linux_abi"
         ))]
         {
-            use crate::vfs::inode::{InodeFileType, InodeMode};
+            use crate::vfs::inode_mode::{InodeFileType, InodeMode};
             static JASON_INIT_ELF: &[u8] = include_bytes!("/tmp/jason_init.elf");
             static BUSYBOX_ELF: &[u8] = include_bytes!("/tmp/busybox_aarch64");
             let root_inode = rootfs.root_inode();
