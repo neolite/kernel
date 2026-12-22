@@ -1112,7 +1112,7 @@ pub mod sys_epoll_pwait {
             if ready > 0 || (time::Tick::now().as_micros() as u64).saturating_sub(start_us) >= max_us {
                 return ready;
             }
-            let coarse = ((20u64 * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000).max(1) as usize;
+            let coarse = ((5u64 * (blueos_kconfig::CONFIG_TICKS_PER_SECOND as u64)) / 1000).max(1) as usize;
             scheduler::suspend_me_for::<()>(time::Tick(coarse), None);
         }
     }

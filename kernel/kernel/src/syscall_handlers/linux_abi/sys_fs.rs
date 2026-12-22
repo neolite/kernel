@@ -108,8 +108,12 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
             write_synthetic_dev_file(b"/dev/.proc_cpuinfo\0", info)
         }
         "/proc/meminfo" => {
-            let info = b"MemTotal:        2097152 kB\nMemFree:         1600000 kB\nMemAvailable:    1600000 kB\nBuffers:           32768 kB\nCached:           131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n";
+            let info = b"MemTotal:       10485760 kB\nMemFree:         8388608 kB\nMemAvailable:    8388608 kB\nBuffers:           32768 kB\nCached:           131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n";
             write_synthetic_dev_file(b"/dev/.proc_meminfo\0", info)
+        }
+        "/proc/version" => {
+            let info = b"Linux version 6.12.0-blueos (rust@blueos) (Vivo BlueOS Rust Kernel, aarch64) #1 SMP PREEMPT Mon Dec 21 2026\n";
+            write_synthetic_dev_file(b"/dev/.proc_version\0", info)
         }
         "/sys/fs/selinux/enforce" => {
             write_synthetic_dev_file(b"/dev/.selinux_enforce\0", b"0")
