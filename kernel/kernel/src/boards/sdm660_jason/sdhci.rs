@@ -4,6 +4,53 @@ use super::{
     gpt::{self, Sector, Table},
 };
 use crate::kearly_println;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const LOG_CAP: usize = 2048;
+static mut LOG_BUF: [u8; LOG_CAP] = [0; LOG_CAP];
+static LOG_LEN: AtomicUsize = AtomicUsize::new(0);
+static LOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
+struct LogBuf;
+impl core::fmt::Write for LogBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let len = LOG_LEN.load(Ordering::Relaxed);
+        let avail = LOG_CAP.saturating_sub(len);
+        let n = bytes.len().min(avail);
+        if n > 0 {
+            unsafe {
+                LOG_BUF[len..len + n].copy_from_slice(&bytes[..n]);
+            }
+            LOG_LEN.store(len + n, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+macro_rules! emmc_log {
+    ($($arg:tt)*) => {{
+        kearly_println!($($arg)*);
+        let _ = writeln!(LogBuf, $($arg)*);
+    }};
+}
+
+pub fn dump_saved_log() {
+    if LOG_SHOWN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let len = LOG_LEN.load(Ordering::Acquire).min(LOG_CAP);
+    if len == 0 {
+        return;
+    }
+    let slice = unsafe { &LOG_BUF[..len] };
+    if let Ok(text) = core::str::from_utf8(slice) {
+        for line in text.lines() {
+            kearly_println!("{}", line);
+        }
+    }
+}
 
 type Result<T> = core::result::Result<T, &'static str>;
 const STATE: usize = 0x24;
@@ -39,19 +86,19 @@ registers!(half, write16, u16);
 registers!(reg, write, u32);
 
 fn failure(reason: &'static str) -> &'static str {
-    kearly_println!(
+    emmc_log!(
         "[eMMC] CMD{} STATE={:08x} IRQ/ERR={:08x}",
         half(0xe) >> 8,
         reg(STATE),
         reg(IRQ)
     );
-    kearly_println!(
+    emmc_log!(
         "RESP={:08x} PWRSTS={:08x} ACK={:08x}",
         reg(0x10),
         reg(PWR_STATUS),
         reg(PWR_ACK)
     );
-    kearly_println!(
+    emmc_log!(
         "CLK={:04x} PWR={:02x} AUTOERR={:04x}",
         half(CLOCK),
         byte(POWER),
@@ -255,7 +302,7 @@ fn dump() -> Result<()> {
     }
     block(1, &mut sector)?;
     let table = Table::parse(&sector).ok_or("invalid GPT header")?;
-    kearly_println!("[GPT] {} slots   start LBA   size", table.count());
+    emmc_log!("[GPT] {} slots   start LBA   size", table.count());
     let mut cached = None;
     for i in 0..table.count() {
         let (lba, _) = table.location(i).ok_or("invalid GPT slot")?;
@@ -294,7 +341,7 @@ fn dump() -> Result<()> {
                     | "misc"
                     | "cust"
             ) {
-                kearly_println!("{:<12} {:>10}  {} MiB", label, first, blocks / 2048);
+                emmc_log!("{:<12} {:>10}  {} MiB", label, first, blocks / 2048);
             }
         }
     }
@@ -303,8 +350,8 @@ fn dump() -> Result<()> {
 
 pub fn probe_and_dump_gpt() -> Result<()> {
     let power = byte(POWER);
-    kearly_println!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
-    kearly_println!(
+    emmc_log!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
+    emmc_log!(
         "STATE={:08x} CLK={:04x} PWR={:02x}",
         reg(STATE),
         half(CLOCK),
@@ -316,6 +363,9 @@ pub fn probe_and_dump_gpt() -> Result<()> {
     write(ENABLE, enable | EVENTS);
     write(IRQ, EVENTS);
     let result = prepare(power & 1 == 0).and_then(|_| dump());
+    if let Err(reason) = result {
+        emmc_log!("[eMMC] skipped: {}", reason);
+    }
     write(IRQ, EVENTS);
     write(ENABLE, enable);
     write(SIGNAL, signal);
