@@ -1,6 +1,5 @@
-//! Host-side models of selected BlueOS Linux ABI code paths at a3322d6.
+//! Host-side models of selected BlueOS Linux ABI code paths at 895d907.
 
-use std::collections::VecDeque;
 use std::ops::Range;
 
 pub mod properties;
@@ -8,54 +7,170 @@ pub mod properties;
 #[cfg(kani)]
 mod proofs;
 
-/// Ordinary AF_UNIX packet receive. Each read consumes one whole record,
-/// including any tail that does not fit in the destination.
-#[derive(Default)]
-struct Packets(VecDeque<Vec<u8>>);
+/// Fixed-capacity stack FIFO modeling AF_UNIX SOCK_SEQPACKET receive.
+/// Each read consumes one whole record, including any tail that does not fit.
+struct Packets<const N: usize, const MAX: usize> {
+    slots: [[u8; MAX]; N],
+    lens: [usize; N],
+    head: usize,
+    count: usize,
+}
 
-impl Packets {
+impl<const N: usize, const MAX: usize> Packets<N, MAX> {
+    fn new() -> Self {
+        Self {
+            slots: [[0; MAX]; N],
+            lens: [0; N],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
     fn send(&mut self, packet: &[u8]) {
-        self.0.push_back(packet.to_vec());
+        assert!(self.count < N);
+        assert!(packet.len() <= MAX);
+        let tail = (self.head + self.count) % N;
+        self.slots[tail][..packet.len()].copy_from_slice(packet);
+        self.lens[tail] = packet.len();
+        self.count += 1;
     }
 
     fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
-        let packet = self.0.pop_front()?;
-        let copied = out.len().min(packet.len());
-        out[..copied].copy_from_slice(&packet[..copied]);
+        if self.count == 0 {
+            return None;
+        }
+        let idx = self.head;
+        let pkt_len = self.lens[idx];
+        let copied = out.len().min(pkt_len);
+        out[..copied].copy_from_slice(&self.slots[idx][..copied]);
+        self.head = (self.head + 1) % N;
+        self.count -= 1;
         Some(copied)
     }
 }
 
-/// The kernel stores one owner per PID, and removes the socket when the
-/// last owner closes. This models an established socket in the table.
-struct Owners(Option<Vec<u32>>);
+/// Fixed-capacity stack set modeling per-PID AF_UNIX socket ownership.
+/// The live set is `pids[..len]`, and `len == 0` means the socket is removed.
+struct Owners<const N: usize> {
+    pids: [u32; N],
+    len: usize,
+}
 
-impl Owners {
+impl<const N: usize> Owners<N> {
     fn new(pid: u32) -> Self {
-        Self(Some(vec![pid]))
+        assert!(N >= 1);
+        let mut pids = [0; N];
+        pids[0] = pid;
+        Self { pids, len: 1 }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        &self.pids[..self.len]
+    }
+
+    fn is_live(&self) -> bool {
+        self.len > 0
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        self.pids[..self.len].contains(&pid)
     }
 
     fn fork(&mut self, parent: u32, child: u32) {
-        if let Some(owners) = &mut self.0 {
-            if owners.contains(&parent) && !owners.contains(&child) {
-                owners.push(child);
-            }
+        if self.len > 0 && self.contains(parent) && !self.contains(child) {
+            assert!(self.len < N);
+            self.pids[self.len] = child;
+            self.len += 1;
         }
     }
 
     /// Returns whether the socket existed when close was called.
     fn close(&mut self, pid: u32) -> bool {
-        let Some(owners) = &mut self.0 else {
+        if self.len == 0 {
             return false;
-        };
-        if let Some(index) = owners.iter().position(|&owner| owner == pid) {
-            owners.remove(index);
         }
-        if owners.is_empty() {
-            self.0 = None;
+        if let Some(index) = self.pids[..self.len].iter().position(|&owner| owner == pid) {
+            self.len -= 1;
+            self.pids[index] = self.pids[self.len];
         }
         true
     }
+}
+
+// ---------------------------------------------------------------------------
+// Production arithmetic models for ext4 block cache, Jason /dev/fb0, Binder FDA
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+const EXT4_BLOCK_CACHE_SIZE: u64 = 4096;
+#[allow(dead_code)]
+const EXT4_BLOCK_CACHE_SLOTS: usize = 8192; // 32 MiB direct-mapped cache
+
+/// Checked geometry of `rsext4` cached 4 KiB block read (`vfs/ext4.rs:144-169`).
+#[allow(dead_code)]
+fn ext4_cached_block_window(
+    sector: u64,
+    count: u64,
+    block_idx: u64,
+) -> Option<(usize, Range<u64>, Range<u64>)> {
+    if count == 0 || (sector & 7) != 0 || (count & 7) != 0 {
+        return None;
+    }
+    let num_blocks = count >> 3;
+    if block_idx >= num_blocks {
+        return None;
+    }
+    let base_blk = sector >> 3;
+    let blk = base_blk.checked_add(block_idx)?;
+    let dev_off = blk.checked_mul(EXT4_BLOCK_CACHE_SIZE)?;
+    let dev_end = dev_off.checked_add(EXT4_BLOCK_CACHE_SIZE)?;
+    let buf_off = block_idx.checked_mul(EXT4_BLOCK_CACHE_SIZE)?;
+    let buf_end = buf_off.checked_add(EXT4_BLOCK_CACHE_SIZE)?;
+    let slot = (blk as usize) & (EXT4_BLOCK_CACHE_SLOTS - 1);
+    Some((slot, dev_off..dev_end, buf_off..buf_end))
+}
+
+#[allow(dead_code)]
+const JASON_FB_WIDTH: usize = 1080;
+#[allow(dead_code)]
+const JASON_FB_HEIGHT: usize = 1920;
+#[allow(dead_code)]
+const JASON_FB_BPP: usize = 4;
+#[allow(dead_code)]
+const JASON_FB_BYTE_LEN: usize = JASON_FB_WIDTH * JASON_FB_HEIGHT * JASON_FB_BPP;
+
+/// Checked write span of `JasonFramebuffer::write_bytes` (`sdm660_jason/framebuffer.rs:88-113`).
+/// Returns `(dest_offset, byte_len, word_aligned_fast_path)`.
+#[allow(dead_code)]
+fn jason_fb_write_span(offset: u64, input_len: usize) -> (usize, usize, bool) {
+    if offset >= JASON_FB_BYTE_LEN as u64 {
+        return (JASON_FB_BYTE_LEN, 0, false);
+    }
+    let off = offset as usize;
+    let n = input_len.min(JASON_FB_BYTE_LEN - off);
+    let fast_word_path = (off & 3) == 0 && (n & 3) == 0;
+    (off, n, fast_word_path)
+}
+
+/// Checked 4-byte fd slot window inside a Binder SG buffer (`devices/binder.rs:833-845`).
+#[allow(dead_code)]
+fn binder_fda_slot_window(
+    parent_offset: u64,
+    num_fds: u64,
+    k: u64,
+    parent_len: u64,
+) -> Option<Range<u64>> {
+    let nfds = num_fds.min(64);
+    if k >= nfds {
+        return None;
+    }
+    let byte_off = parent_offset.checked_add(k.checked_mul(4)?)?;
+    let end = byte_off.checked_add(4)?;
+    (end <= parent_len).then_some(byte_off..end)
 }
 
 // Binder command parsing caps each copied buffer and processes whole offset

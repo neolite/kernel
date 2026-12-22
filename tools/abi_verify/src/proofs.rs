@@ -1,13 +1,13 @@
 use super::*;
 
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(4)]
 fn seqpacket_truncation_preserves_next_record() {
     let first: [u8; 2] = kani::any();
     let second: [u8; 2] = kani::any();
     let capacity: usize = kani::any();
     kani::assume(capacity <= 2);
-    let mut packets = Packets::default();
+    let mut packets = Packets::<2, 2>::new();
     packets.send(&first);
     packets.send(&second);
     let mut out = [0; 2];
@@ -19,24 +19,24 @@ fn seqpacket_truncation_preserves_next_record() {
 }
 
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(10)]
 fn fork_adds_one_owner_and_last_close_removes_socket() {
     let parent: u32 = kani::any();
     let child: u32 = kani::any();
     kani::assume(parent != child);
-    let mut owners = Owners::new(parent);
+    let mut owners = Owners::<2>::new(parent);
     owners.fork(parent, child);
     owners.fork(parent, child);
-    assert_eq!(owners.0.as_deref(), Some(&[parent, child][..]));
+    assert_eq!(owners.as_slice(), &[parent, child]);
     let (first, second) = if kani::any() {
         (parent, child)
     } else {
         (child, parent)
     };
     assert!(owners.close(first));
-    assert_eq!(owners.0.as_deref(), Some(&[second][..]));
+    assert_eq!(owners.as_slice(), &[second]);
     assert!(owners.close(second));
-    assert!(owners.0.is_none());
+    assert!(!owners.is_live());
     assert!(!owners.close(second));
 }
 
@@ -137,5 +137,76 @@ fn epoll_backoff_stays_bounded_and_resets() {
         assert_eq!(backoff.last_io_generation, now);
     } else {
         assert_eq!(backoff.ticks, if ticks >= 5 { 10 } else { ticks * 2 });
+    }
+}
+
+#[kani::proof]
+fn ext4_cached_io_geometry_never_overflows() {
+    let sector: u64 = kani::any();
+    let count: u64 = kani::any();
+    let block_idx: u64 = kani::any();
+    let res = ext4_cached_block_window(sector, count, block_idx);
+    let aligned = count > 0 && (sector & 7) == 0 && (count & 7) == 0;
+    let num_blocks = count >> 3;
+    let base_blk = u128::from(sector >> 3);
+    let blk = base_blk + u128::from(block_idx);
+    let dev_off = blk * u128::from(EXT4_BLOCK_CACHE_SIZE);
+    let dev_end = dev_off + u128::from(EXT4_BLOCK_CACHE_SIZE);
+    let buf_end = (u128::from(block_idx) + 1) * u128::from(EXT4_BLOCK_CACHE_SIZE);
+    let valid = aligned
+        && block_idx < num_blocks
+        && dev_end <= u128::from(u64::MAX)
+        && buf_end <= u128::from(u64::MAX);
+    assert_eq!(res.is_some(), valid);
+    if let Some((slot, dev_range, buf_range)) = res {
+        assert!(slot < EXT4_BLOCK_CACHE_SLOTS);
+        assert_eq!(u128::from(dev_range.start), dev_off);
+        assert_eq!(u128::from(dev_range.end), dev_end);
+        assert_eq!(dev_range.end - dev_range.start, EXT4_BLOCK_CACHE_SIZE);
+        assert_eq!(buf_range.end - buf_range.start, EXT4_BLOCK_CACHE_SIZE);
+    }
+}
+
+#[kani::proof]
+fn jason_framebuffer_write_bounds_and_word_alignment() {
+    let offset: u64 = kani::any();
+    let input_len: usize = kani::any();
+    let (off, n, fast_word) = jason_fb_write_span(offset, input_len);
+    if offset >= JASON_FB_BYTE_LEN as u64 {
+        assert_eq!(n, 0);
+        assert!(!fast_word);
+    } else {
+        assert_eq!(off, offset as usize);
+        assert_eq!(n, input_len.min(JASON_FB_BYTE_LEN - off));
+        assert!(off + n <= JASON_FB_BYTE_LEN);
+        if fast_word {
+            assert_eq!(off % 4, 0);
+            assert_eq!(n % 4, 0);
+            let w: usize = kani::any();
+            kani::assume(w < n / 4);
+            assert!(off + w * 4 + 4 <= JASON_FB_BYTE_LEN);
+        } else if n > 0 {
+            let i: usize = kani::any();
+            kani::assume(i < n);
+            assert!(off + i < JASON_FB_BYTE_LEN);
+        }
+    }
+}
+
+#[kani::proof]
+fn binder_fda_four_byte_window_matches_widened_arithmetic() {
+    let parent_offset: u64 = kani::any();
+    let num_fds: u64 = kani::any();
+    let k: u64 = kani::any();
+    let parent_len: u64 = kani::any();
+    let nfds = num_fds.min(64);
+    let start = u128::from(parent_offset) + u128::from(k) * 4;
+    let end = start + 4;
+    let res = binder_fda_slot_window(parent_offset, num_fds, k, parent_len);
+    assert_eq!(res.is_some(), k < nfds && end <= u128::from(parent_len));
+    if let Some(range) = res {
+        assert_eq!(u128::from(range.start), start);
+        assert_eq!(u128::from(range.end), end);
+        assert_eq!(range.end - range.start, 4);
     }
 }

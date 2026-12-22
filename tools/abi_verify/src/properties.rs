@@ -38,9 +38,9 @@ impl Input<'_> {
 
 fn unix(input: &mut Input<'_>) {
     let mut records = Vec::new();
-    let mut packets = Packets::default();
+    let mut packets = Packets::<32, 16>::new();
     let mut next = 0;
-    let mut owners = Owners::new(0);
+    let mut owners = Owners::<4>::new(0);
     let mut expected_owners = BTreeSet::from([0]);
     for _ in 0..32 {
         let op = input.byte() % 4;
@@ -78,8 +78,9 @@ fn unix(input: &mut Input<'_>) {
                 expected_owners.remove(&pid);
             }
         }
-        assert_eq!(packets.0.len(), records.len() - next);
-        if let Some(actual) = &owners.0 {
+        assert_eq!(packets.len(), records.len() - next);
+        if owners.is_live() {
+            let actual = owners.as_slice();
             assert_eq!(actual.len(), expected_owners.len());
             assert_eq!(
                 actual.iter().copied().collect::<BTreeSet<_>>(),
