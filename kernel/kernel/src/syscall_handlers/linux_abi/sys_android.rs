@@ -1260,7 +1260,34 @@ pub mod sys_ioctl_linux {
                 _ => 0,
             };
         }
-        crate::syscall_handlers::ioctl::handle_context(ctx) as usize
+        const FIONREAD: usize = 0x541B;
+        if req == FIONREAD {
+            if arg == 0 {
+                return (-14isize) as usize; // EFAULT
+            }
+            if !super::super::sys_unix_sock::is_unix_fd(fd) {
+                let mut st = unsafe {
+                    core::mem::zeroed::<crate::syscall_handlers::vfs_syscalls::Stat>()
+                };
+                if crate::syscall_handlers::vfs_syscalls::fstat(fd, &mut st) == 0 {
+                    let pos = crate::syscall_handlers::vfs_syscalls::lseek(fd, 0, libc::SEEK_CUR);
+                    if pos >= 0 {
+                        let avail = (st.st_size as i64 - pos as i64).clamp(0, i32::MAX as i64) as i32;
+                        unsafe { core::ptr::write_unaligned(arg as *mut i32, avail) };
+                        return 0;
+                    }
+                }
+            }
+            return (-25isize) as usize; // ENOTTY
+        }
+        let ret = crate::syscall_handlers::ioctl::handle_context(ctx);
+        // BlueOS VFS unimplemented ioctl returns -code::EINVAL (-20), which collides with Linux ENOTDIR
+        // and breaks Java FileInputStream.available0() / BufferedInputStream.read().
+        if ret == (-20isize) as usize {
+            (-25isize) as usize // ENOTTY
+        } else {
+            ret
+        }
     }
 }
 
