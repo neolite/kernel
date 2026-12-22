@@ -105,7 +105,6 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
     for (name, target) in [
         ("system", "/system_ro/system"),
         ("etc", "/system_ro/system/etc"),
-        ("apex", "/system_ro/apex"),
         ("bootstrap-apex", "/system_ro/bootstrap-apex"),
         ("product", "/system_ro/system/product"),
         ("system_ext", "/system_ro/system/system_ext"),
@@ -117,9 +116,28 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
             }
         }
     }
-    for (name, mode) in [("data", 0o777), ("tmp", 0o777), ("linkerconfig", 0o755)] {
+    for (name, mode) in [
+        ("data", 0o777),
+        ("tmp", 0o777),
+        ("linkerconfig", 0o755),
+        ("apex", 0o755),
+    ] {
         if let Err(err) = ensure_directory(root, name, InodeMode::from(mode)) {
             append_log(format_args!("[root] mkdir /{} failed: {:?}", name, err));
+        }
+    }
+    // Wire Android 10+ bootstrap runtime APEX symlinks so /system/bin/linker64 and
+    // /system/lib64/libc.so resolve directly to /system/bin/bootstrap & /system/lib64/bootstrap.
+    if let Ok(apex_dir) = root.lookup("apex") {
+        if ensure_directory(&apex_dir, "com.android.runtime", InodeMode::from(0o755)).is_ok() {
+            if let Ok(rt_dir) = apex_dir.lookup("com.android.runtime") {
+                let _ = rt_dir.new_symlink("bin", "/system_ro/system/bin/bootstrap");
+                if ensure_directory(&rt_dir, "lib64", InodeMode::from(0o755)).is_ok() {
+                    if let Ok(lib64_dir) = rt_dir.lookup("lib64") {
+                        let _ = lib64_dir.new_symlink("bionic", "/system_ro/system/lib64/bootstrap");
+                    }
+                }
+            }
         }
     }
 
