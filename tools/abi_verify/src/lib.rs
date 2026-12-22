@@ -428,3 +428,41 @@ mod adb_tests {
         }
     }
 }
+
+#[cfg(any(test, kani))]
+#[path = "../../../kernel/kernel/src/syscall_handlers/linux_abi/wait4.rs"]
+mod wait4;
+
+#[cfg(any(test, kani))]
+fn check_wait4(first: i32, sibling: i32) {
+    use wait4::{Child, Wait4Table};
+    let mut table = Wait4Table([None; 2]);
+    assert!(table.insert(Child::new(1, 2)));
+    assert!(table.insert(Child::new(1, 3)));
+    table.add_thread(2);
+    table.exit(2, 42, false);
+    assert_eq!(table.wait(1, 2, true), Some((0, 0)));
+    assert_eq!(table.wait(1, -1, false), None);
+    table.exit(2, first, false);
+    assert_eq!(table.wait(9, 2, true), Some((-10, 0)));
+    assert_eq!(table.wait(1, 3, true), Some((0, 0)));
+    assert_eq!(
+        table.wait(1, 2, true),
+        Some((2, i32::from(first as u8) * 256))
+    );
+    assert_eq!(table.wait(1, 2, true), Some((-10, 0)));
+    assert_eq!(table.wait(1, 0, true), Some((0, 0)));
+    table.add_thread(3);
+    table.exit(3, sibling, true);
+    table.exit(3, 0, false);
+    assert_eq!(
+        table.wait(1, -1, false),
+        Some((3, i32::from(sibling as u8) * 256))
+    );
+    assert_eq!(table.wait(1, -1, true), Some((-10, 0)));
+}
+
+#[test]
+fn wait4_status_and_siblings() {
+    check_wait4(-1, 0x1234);
+}

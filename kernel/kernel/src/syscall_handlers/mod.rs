@@ -772,7 +772,11 @@ pub(crate) fn fork_with_stack(
         }
 
         #[cfg(syscall_mode = "linux_abi")]
-        linux_abi::sys_unix_sock::unix_on_fork(parent.pid().0 as u32, child_pid as u32);
+        {
+            linux_abi::sys_unix_sock::unix_on_fork(parent.pid().0 as u32, child_pid as u32);
+            // Publish before another CPU can run the child to completion.
+            linux_abi::sys_basic::register_child(linux_child_pid);
+        }
         let queued = scheduler::queue_ready_thread(thread::IDLE, child_thread);
         debug_assert_eq!(queued, Ok(()));
 
@@ -846,7 +850,10 @@ pub(crate) fn clone_thread(
 
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         #[cfg(syscall_mode = "linux_abi")]
-        linux_abi::sys_basic::register_thread_tid(thread::Thread::id(&*child_thread), tid);
+        {
+            linux_abi::sys_basic::register_thread_tid(thread::Thread::id(&*child_thread), tid);
+            linux_abi::sys_basic::register_child_thread();
+        }
         log::info!(
             "linux_abi: clone_thread tid={} pc={:#x} sp={:#x} tls={:#x}",
             tid,

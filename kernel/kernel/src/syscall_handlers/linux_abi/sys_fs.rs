@@ -172,9 +172,6 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
         "/sys/fs/selinux/checkreqprot" => {
             write_synthetic_dev_file(b"/dev/.selinux_checkreq\0", b"0")
         }
-        "/proc/self/attr/current" | "/proc/thread-self/attr/current" => {
-            write_synthetic_dev_file(b"/dev/.proc_attr_cur\0", b"u:r:zygote:s0\0")
-        }
         "/proc/self/mounts" | "/proc/mounts" => {
             let info = b"/dev/vda / ext4 rw,relatime 0 0\n/dev/vda /data ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n";
             write_synthetic_dev_file(b"/dev/.proc_mounts\0", info)
@@ -239,6 +236,12 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                         return None;
                     };
                     match leaf {
+                        "attr/current" => {
+                            return write_synthetic_dev_file(
+                                b"/dev/.proc_attr_cur\0",
+                                b"u:r:zygote:s0\0",
+                            );
+                        }
                         "stat" => {
                             let info = alloc::format!(
                                 "{} (android) S 1 {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 1048576 256 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",

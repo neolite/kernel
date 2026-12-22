@@ -329,3 +329,9 @@ fn emmc_read_only_policy() {
         assert!(matches!(cmd, 0 | 1 | 2 | 3 | 7 | 13 | 16 | 17));
     }
 }
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn wait4_reaps_once_and_preserves_status() {
+    check_wait4(kani::any(), kani::any());
+}

@@ -19,6 +19,7 @@ pub(crate) mod sys_fs;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
 pub(crate) mod sys_unix_sock;
+mod wait4;
 
 pub(super) use sys_android::{
     sys_capget, sys_clock_getres, sys_clock_gettime, sys_dup, sys_dup3, sys_enodata,

@@ -6,7 +6,8 @@ use crate::{
     time,
 };
 
-const LINUX_ECHILD: isize = -10;
+use super::wait4::{Child, Wait4Table};
+
 const LINUX_EAGAIN: isize = -11;
 const LINUX_EFAULT: isize = -14;
 const LINUX_EINVAL: isize = -22;
@@ -153,17 +154,32 @@ pub mod sys_writev {
     }
 }
 
+static CHILDREN: crate::sync::SpinLock<Wait4Table<alloc::vec::Vec<Option<Child>>>> =
+    crate::sync::SpinLock::new(Wait4Table(alloc::vec::Vec::new()));
+
+pub(crate) fn register_child(pid: i32) {
+    let child = Child::new(current_pid() as i32, pid);
+    let mut table = CHILDREN.irqsave_lock();
+    if !table.insert(child) {
+        table.0.push(Some(child));
+    }
+}
+
+pub(crate) fn register_child_thread() {
+    let pid = current_pid() as i32;
+    CHILDREN.irqsave_lock().add_thread(pid);
+}
+
 pub mod sys_exit {
     use super::*;
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, status, i32);
-        log::info!(
-            "linux_abi: pid={} exited with status {}",
-            current_pid(),
-            status
-        );
+        let pid = current_pid() as i32;
+        let group = ctx.nr == linux_syscalls::LinuxSysno::ExitGroup as usize;
+        CHILDREN.irqsave_lock().exit(pid, status, group);
+        log::info!("[linux_abi] pid={} exited with status {}", pid, status);
         scheduler::retire_me();
         0
     }
@@ -219,13 +235,20 @@ pub mod sys_wait4 {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, _pid, isize, _wstatus, *mut i32, options, i32);
+        map_args!(ctx.args, 0, pid, i32, wstatus, *mut i32, options, i32);
         const WNOHANG: i32 = 1;
-        if (options & WNOHANG) != 0 {
-            return 0;
+        let parent = current_pid() as i32;
+        loop {
+            // Claim a zombie atomically, then release the lock before user access or sleep.
+            let result = CHILDREN.irqsave_lock().wait(parent, pid, options & WNOHANG != 0);
+            if let Some((ret, status)) = result {
+                if ret > 0 && !wstatus.is_null() {
+                    unsafe { core::ptr::write_unaligned(wstatus, status) };
+                }
+                return ret as usize;
+            }
+            scheduler::suspend_me_for::<()>(time::Tick(1), None);
         }
-        scheduler::suspend_me_for::<()>(time::Tick(10), None);
-        LINUX_ECHILD as usize
     }
 }
 

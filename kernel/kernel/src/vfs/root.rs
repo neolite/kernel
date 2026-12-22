@@ -44,7 +44,7 @@ pub fn init() -> Result<(), Error> {
             static PROPERTIES: &[u8; 128 * 1024] = include_bytes!("/tmp/android_properties.bin");
             static COMPOSER: &[u8] = include_bytes!("/tmp/hwcomposer.blueos.so");
             for (name, mode, data) in [
-                ("android_properties.bin", 0o444, &PROPERTIES[..]),
+                ("android_properties.bin", 0o644, &PROPERTIES[..]),
                 ("hwcomposer.blueos.so", 0o755, COMPOSER),
             ] {
                 let file = tmp.create(name, InodeFileType::Regular, InodeMode::from(mode))?;
