@@ -12,6 +12,17 @@ use blueos_hal::{
 };
 use core::ptr::write_volatile;
 
+#[path = "dmesg.rs"]
+mod dmesg;
+pub(super) use self::dmesg::CAPACITY as DMESG_CAPACITY;
+
+static DMESG: SpinLock<dmesg::ConsoleRing> = SpinLock::new(dmesg::ConsoleRing::new());
+
+/// Copy the retained console bytes oldest first, without consuming them.
+pub fn copy_dmesg(out: &mut [u8]) -> usize {
+    DMESG.irqsave_lock().copy_into(out)
+}
+
 const SCALE: usize = 3;
 const CHAR_W: usize = 6 * SCALE; // 18 px
 const CHAR_H: usize = 9 * SCALE; // 27 px
@@ -276,6 +287,7 @@ impl Has8bitDataReg for FbConsoleUart {
     }
 
     fn write_data8(&self, data: u8) {
+        DMESG.irqsave_lock().push(data);
         if FB_CONSOLE_FROZEN.load(core::sync::atomic::Ordering::Acquire) {
             return;
         }

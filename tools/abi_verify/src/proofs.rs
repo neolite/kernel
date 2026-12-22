@@ -282,8 +282,15 @@ fn adb_service_routing_safe() {
         route == RebootNormal,
         name == b"reboot:" || name == b"reboot"
     );
+    assert_eq!(route == ShellDmesg, name == b"shell:dmesg");
+    if name == b"shell:log" || name == b"shell:emmc" {
+        assert_eq!(route, ShellLog);
+    }
     if s.starts_with(b"shell:") {
-        assert!(matches!(route, ShellLog | ShellStatus | Framebuffer));
+        assert!(matches!(
+            route,
+            ShellLog | ShellDmesg | ShellStatus | Framebuffer
+        ));
     }
 }
 

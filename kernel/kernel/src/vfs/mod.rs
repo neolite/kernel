@@ -60,16 +60,19 @@ fn should_skip_fatfs_mount(policy: crate::boards::BlockStoragePolicy, error: Err
 }
 
 fn ensure_mount_directory(parent: &alloc::sync::Arc<Dcache>, name: &str) -> Result<(), Error> {
+    ensure_directory(parent, name, InodeMode::from(0o555))
+}
+
+fn ensure_directory(
+    parent: &alloc::sync::Arc<Dcache>,
+    name: &str,
+    mode: InodeMode,
+) -> Result<(), Error> {
     match parent.lookup(name) {
         Ok(entry) if entry.type_() == InodeFileType::Directory => Ok(()),
         Ok(_) => Err(crate::error::code::ENOTDIR),
         Err(error) if error == crate::error::code::ENOENT => {
-            parent.new_child(
-                name,
-                InodeFileType::Directory,
-                InodeMode::from(0o555),
-                || None,
-            )?;
+            parent.new_child(name, InodeFileType::Directory, mode, || None)?;
             Ok(())
         }
         Err(error) => Err(error),
@@ -77,21 +80,48 @@ fn ensure_mount_directory(parent: &alloc::sync::Arc<Dcache>, name: &str) -> Resu
 }
 
 #[cfg(target_board = "sdm660_jason")]
-pub(crate) fn mount_system_ro() -> Result<(), Error> {
+pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
     use crate::boards::sdhci::append_log;
 
-    let fs = ext4::Ext4FileSystem::new_read_only("emmc-system")?;
     let root = root::get_root_dir();
-    ensure_mount_directory(root, "system_ro")?;
-    let point = Dcache::new(
-        fs.root_inode(),
-        String::from("system_ro"),
-        root.get_weak_ref(),
-    );
-    point.mount(fs.clone())?;
-    append_log(format_args!(
-        "[system_ro] mounted emmc-system read-only at /system_ro"
-    ));
+    let mount = |device: &str, name: &str| -> Result<_, Error> {
+        let fs = ext4::Ext4FileSystem::new_read_only(device)?;
+        ensure_mount_directory(root, name)?;
+        let point = Dcache::new(fs.root_inode(), String::from(name), root.get_weak_ref());
+        point.mount(fs.clone())?;
+        append_log(format_args!(
+            "[{}] mounted {} read-only at /{}",
+            name, device, name
+        ));
+        Ok(fs)
+    };
+    let fs = mount("emmc-system", "system_ro")?;
+    if vendor_registered {
+        if let Err(err) = mount("emmc-vendor", "vendor") {
+            append_log(format_args!("[vendor] mount failed: {:?}", err));
+        }
+    }
+
+    for (name, target) in [
+        ("system", "/system_ro/system"),
+        ("etc", "/system_ro/system/etc"),
+        ("apex", "/system_ro/apex"),
+        ("bootstrap-apex", "/system_ro/bootstrap-apex"),
+        ("product", "/system_ro/system/product"),
+        ("system_ext", "/system_ro/system/system_ext"),
+        ("lib64", "/system_ro/system/lib64"),
+    ] {
+        if let Err(err) = root.new_symlink(name, target) {
+            if err != crate::error::code::EEXIST {
+                append_log(format_args!("[root] symlink /{} failed: {:?}", name, err));
+            }
+        }
+    }
+    for (name, mode) in [("data", 0o777), ("tmp", 0o777), ("linkerconfig", 0o755)] {
+        if let Err(err) = ensure_directory(root, name, InodeMode::from(mode)) {
+            append_log(format_args!("[root] mkdir /{} failed: {:?}", name, err));
+        }
+    }
 
     fs.log_root_entries();
 

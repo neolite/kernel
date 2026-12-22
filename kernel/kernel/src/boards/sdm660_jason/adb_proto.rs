@@ -71,6 +71,7 @@ pub enum AdbService {
     RebootBootloader,
     RebootNormal,
     ShellLog,
+    ShellDmesg,
     ShellStatus,
     Framebuffer,
     ShellHelp,
@@ -86,6 +87,7 @@ pub fn parse_service(mut dest: &[u8]) -> AdbService {
     match dest {
         b"reboot:bootloader" | b"reboot:fastboot" => RebootBootloader,
         b"reboot:" | b"reboot" => RebootNormal,
+        b"shell:dmesg" => ShellDmesg,
         b"shell:status" => ShellStatus,
         b"framebuffer:" | b"shell:fb" | b"exec:screencap" => Framebuffer,
         s if s.starts_with(b"shell:") => ShellLog,

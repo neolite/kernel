@@ -1,6 +1,6 @@
 //! Polling USB debug gadget for LK handoff. No shell interpreter or authentication.
 //! Only the worker owns the controller and the reserved splash DMA range.
-use super::{adb_proto::*, config::*, sdhci};
+use super::{adb_proto::*, config::*, fb_console, sdhci};
 use crate::{arch::aarch64::psci, kearly_println, scheduler, sync::SpinLock, thread, time::Tick};
 use core::{
     fmt::{self, Write},
@@ -631,6 +631,10 @@ enum Tx {
     Payload,
 }
 
+// One active stream on the USB worker. Keep the snapshot off its stack.
+static DMESG_SNAPSHOT: SpinLock<[u8; fb_console::DMESG_CAPACITY]> =
+    SpinLock::new([0; fb_console::DMESG_CAPACITY]);
+
 // One logical stream. A second OPEN is refused without replacing the first.
 struct Session {
     rx: [u8; 24 + MAX_PAYLOAD],
@@ -641,6 +645,7 @@ struct Session {
     data: [u8; MAX_PAYLOAD],
     status: [u8; 256],
     status_len: usize,
+    dmesg_len: usize,
     connected: bool,
     local: u32,
     remote: u32,
@@ -659,6 +664,7 @@ impl Session {
             data: [0; MAX_PAYLOAD],
             status: [0; 256],
             status_len: 0,
+            dmesg_len: 0,
             connected: false,
             local: 0,
             remote: 0,
@@ -725,6 +731,8 @@ impl Session {
                     self.offset = 0;
                     if matches!(self.service, AdbService::ShellLog | AdbService::ShellStatus) {
                         self.status_len = snapshot(&mut self.status);
+                    } else if self.service == AdbService::ShellDmesg {
+                        self.dmesg_len = fb_console::copy_dmesg(&mut DMESG_SNAPSHOT.lock()[..]);
                     }
                     self.local = self.local.wrapping_add(1).max(1);
                     self.remote = h.arg0;
@@ -812,6 +820,12 @@ impl Session {
                     word.copy_from_slice(&pixel.to_le_bytes());
                 }
                 barrier();
+                n
+            }
+            ShellDmesg => {
+                let n = self.limit.min(self.dmesg_len - self.offset);
+                self.data[..n]
+                    .copy_from_slice(&DMESG_SNAPSHOT.lock()[self.offset..self.offset + n]);
                 n
             }
             ShellLog | ShellStatus | ShellHelp => {

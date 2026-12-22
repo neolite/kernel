@@ -1,4 +1,4 @@
-//! Serialized GPT probe and read-only system partition. Single-sector ADMA2 reads only.
+//! Serialized GPT probe and read-only system and vendor partitions. Single-sector ADMA2 reads only.
 use super::{
     config::{SDHCI_BASE, SDHCI_DMA_PHYS, SDHCI_DMA_SIZE, SDHCI_DMA_VIRT},
     gpt::{self, PartitionSlice, Sector, Table},
@@ -16,6 +16,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static CONTROLLER: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
+static VENDOR_SLICE: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
 static LOG_LOCK: SpinLock<()> = SpinLock::new(());
 
 const LOG_CAP: usize = 8192;
@@ -393,7 +394,9 @@ fn block(lba: u32, data: &mut Sector) -> Result<()> {
     Ok(())
 }
 
-fn dump() -> Result<Option<PartitionSlice>> {
+fn dump() -> Result<(Option<PartitionSlice>, Option<PartitionSlice>)> {
+    let mut cust = None;
+    let mut vendor = None;
     let mut system = None;
     let mut sector = [0; 512];
     block(0, &mut sector)?;
@@ -434,6 +437,18 @@ fn dump() -> Result<Option<PartitionSlice>> {
                     blocks,
                 });
             }
+            if matches!(label, "cust" | "vendor") {
+                if let Ok(start) = u32::try_from(first) {
+                    let slot = if label == "cust" {
+                        &mut cust
+                    } else {
+                        &mut vendor
+                    };
+                    *slot = Some(PartitionSlice { start, blocks });
+                } else {
+                    emmc_log!("[GPT] skipping {}: LBA overflow", label);
+                }
+            }
             let base = label
                 .strip_suffix("_a")
                 .or_else(|| label.strip_suffix("_b"))
@@ -458,12 +473,14 @@ fn dump() -> Result<Option<PartitionSlice>> {
             }
         }
     }
-    Ok(system)
+    // Jason repurposes cust for vendor. Prefer an explicit vendor if both exist.
+    Ok((system, vendor.or(cust)))
 }
 
 pub fn probe_and_dump_gpt() -> Result<()> {
     let mut system = CONTROLLER.lock();
     *system = None;
+    *VENDOR_SLICE.lock() = None;
     let power = byte(POWER);
     emmc_log!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
     emmc_log!(
@@ -481,7 +498,9 @@ pub fn probe_and_dump_gpt() -> Result<()> {
     }
     let result = with_events(|| {
         prepare(power & 1 == 0)?;
-        *system = dump()?;
+        let (system_slice, vendor_slice) = dump()?;
+        *system = system_slice;
+        *VENDOR_SLICE.lock() = vendor_slice;
         Ok(())
     });
     if let Err(reason) = result {
@@ -531,6 +550,7 @@ impl embedded_io::Error for EmmcBlockError {
 }
 
 struct EmmcReadOnlyBlock {
+    minor: usize,
     slice: PartitionSlice,
 }
 
@@ -540,7 +560,7 @@ impl ErrorType for EmmcReadOnlyBlock {
 
 impl BlockDriverOps for EmmcReadOnlyBlock {
     fn device_id(&self) -> DeviceId {
-        DeviceId::new(179, 1)
+        DeviceId::new(179, self.minor)
     }
 
     fn is_read_only(&self) -> bool {
@@ -592,17 +612,26 @@ impl BlockDriverOps for EmmcReadOnlyBlock {
 }
 
 pub fn register_system_block() -> bool {
-    const NAME: &str = "emmc-system";
-    let Some(slice) = *CONTROLLER.lock() else {
-        emmc_log!("[eMMC] no system partition");
+    let slice = *CONTROLLER.lock();
+    register_partition("emmc-system", 1, slice)
+}
+
+pub fn register_vendor_block() -> bool {
+    let slice = *VENDOR_SLICE.lock();
+    register_partition("emmc-vendor", 2, slice)
+}
+
+fn register_partition(name: &'static str, minor: usize, slice: Option<PartitionSlice>) -> bool {
+    let Some(slice) = slice else {
+        emmc_log!("[eMMC] no partition for {}", name);
         return false;
     };
-    let driver = Arc::new(SpinLock::new(EmmcReadOnlyBlock { slice }));
-    let result = Block::<EmmcBlockError, 512>::new(NAME, driver).and_then(|block| {
-        DeviceManager::get().register_device(String::from(NAME), Arc::new(block))
+    let driver = Arc::new(SpinLock::new(EmmcReadOnlyBlock { slice, minor }));
+    let result = Block::<EmmcBlockError, 512>::new(name, driver).and_then(|block| {
+        DeviceManager::get().register_device(String::from(name), Arc::new(block))
     });
     if let Err(err) = result {
-        emmc_log!("[eMMC] register emmc-system failed: {:?}", err);
+        emmc_log!("[eMMC] register {} failed: {:?}", name, err);
         return false;
     }
     true

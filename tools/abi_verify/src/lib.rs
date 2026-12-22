@@ -357,6 +357,30 @@ fn last_gpt_slot() {
 pub mod adb_proto;
 
 #[cfg(test)]
+#[path = "../../../kernel/kernel/src/boards/sdm660_jason/dmesg.rs"]
+mod dmesg;
+
+#[test]
+fn console_ring_retains_chronological_bytes() {
+    use dmesg::{ConsoleRing, CAPACITY};
+    let mut ring = ConsoleRing::new();
+    let mut out = [0; CAPACITY];
+    let input: Vec<_> = (0..CAPACITY * 2 + 37).map(|i| (i % 251) as u8).collect();
+    let mut written = 0;
+    for end in [0, 7, CAPACITY, CAPACITY + 1, input.len()] {
+        for &byte in &input[written..end] {
+            ring.push(byte);
+        }
+        written = end;
+        let expected = &input[end.saturating_sub(CAPACITY)..end];
+        for size in [0, 23, CAPACITY] {
+            let n = ring.copy_into(&mut out[..size]);
+            assert_eq!(&out[..n], &expected[..size.min(expected.len())]);
+        }
+    }
+}
+
+#[cfg(test)]
 mod adb_tests {
     use super::adb_proto::*;
     #[test]
@@ -390,7 +414,9 @@ mod adb_tests {
             ("shell:status", ShellStatus),
             ("shell:log", ShellLog),
             ("shell:emmc", ShellLog),
-            ("shell:dmesg", ShellLog),
+            ("shell:dmesg", ShellDmesg),
+            ("shell:dmesg \n\0", ShellDmesg),
+            ("shell:dmesg -w", ShellLog),
             ("shell:reboot", ShellLog),
             ("framebuffer:", Framebuffer),
             ("shell:fb", Framebuffer),
