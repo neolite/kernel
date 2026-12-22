@@ -319,7 +319,7 @@ enum Stage {
 }
 struct Gadget {
     cursor: usize,
-    resource: [u32; 4],
+    resource: [Option<u32>; 4],
     stage: Stage,
     mps: u32,
     configured: bool,
@@ -365,7 +365,7 @@ impl Gadget {
         Ok(())
     }
     fn start(&mut self, ep: usize, buf: usize, len: usize, kind: u32) -> Result<()> {
-        if self.resource[ep] != 0 {
+        if self.resource[ep].is_some() {
             return Err("endpoint busy");
         }
         let t = trb(ep);
@@ -374,14 +374,12 @@ impl Gadget {
         dma_write_u32(t + 8, len as u32);
         // IOC, LST, HWO. Publish ownership last.
         dma_write_u32(t + 12, 1 << 11 | kind << 4 | 3);
-        self.resource[ep] = command(ep, STARTTRANSFER, 0, phys(t))?;
+        self.resource[ep] = Some(command(ep, STARTTRANSFER, 0, phys(t))?);
         Ok(())
     }
     fn stop(&mut self, ep: usize) -> Result<()> {
-        let r = self.resource[ep];
-        if r != 0 {
+        if let Some(r) = self.resource[ep].take() {
             command(ep, ENDTRANSFER | (1 << 11) | (r << 16), 0, 0)?;
-            self.resource[ep] = 0;
         }
         Ok(())
     }
@@ -463,7 +461,7 @@ impl Gadget {
                 self.disable_bulk()?;
                 write(DCFG, reg(DCFG) & !ADDR_MASK);
                 // A pending SETUP resource survives bus reset. Never submit it twice.
-                if self.stage != Stage::Setup || self.resource[0] == 0 {
+                if self.stage != Stage::Setup || self.resource[0].is_none() {
                     self.stop(0)?;
                     self.stop(1)?;
                     self.setup()?;
@@ -501,10 +499,10 @@ impl Gadget {
             self.stage = Stage::Status;
             self.start(ep, CONTROL, 0, if ep == 1 { 3 } else { 4 })?;
         }
-        if ep >= 4 || kind != 1 || self.resource[ep] == 0 {
+        if ep >= 4 || kind != 1 || self.resource[ep].is_none() {
             return Ok(Some(event));
         }
-        self.resource[ep] = 0;
+        self.resource[ep] = None;
         if event & (1 << 12) != 0 {
             return Err("USB transfer bus error");
         }
@@ -532,7 +530,7 @@ impl Gadget {
     }
     fn pump(&mut self) -> Result<()> {
         // Delay consuming an OUT completion until the IN buffer is free.
-        if self.resource[3] != 0 {
+        if self.resource[3].is_some() {
             return Ok(());
         }
         let a = &mut self.adb;
@@ -880,7 +878,7 @@ extern "C" fn worker() {
     *SAVED.irqsave_lock() = Err("initializing");
     let mut g = Gadget {
         cursor: 0,
-        resource: [0; 4],
+        resource: [None; 4],
         stage: Stage::Setup,
         mps: 512,
         configured: false,
@@ -888,7 +886,7 @@ extern "C" fn worker() {
     };
     loop {
         g.cursor = 0;
-        g.resource = [0; 4];
+        g.resource = [None; 4];
         g.adb.reset();
         g.configured = false;
         if let Err(reason) = g.init() {
