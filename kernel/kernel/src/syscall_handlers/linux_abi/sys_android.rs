@@ -810,11 +810,29 @@ pub mod sys_sysinfo {
         if info.is_null() {
             return LINUX_EFAULT as usize;
         }
+        #[cfg(paging)]
+        let (totalram, freeram) = {
+            if let Some(st) =
+                crate::mm::paging::first_fit::FirstFitFrameAllocator::instance().frame_stats()
+            {
+                ((st.total as u64) * 4096, (st.free as u64) * 4096)
+            } else {
+                (
+                    crate::boards::PHYS_DRAM_SIZE as u64,
+                    (crate::boards::PHYS_DRAM_SIZE as u64) / 2,
+                )
+            }
+        };
+        #[cfg(not(paging))]
+        let (totalram, freeram) = (
+            crate::boards::PHYS_DRAM_SIZE as u64,
+            (crate::boards::PHYS_DRAM_SIZE as u64) / 2,
+        );
         let val = LinuxSysInfo {
-            uptime: 10,
+            uptime: (time::Tick::now().as_micros() / 1_000_000) as i64,
             loads: [0; 3],
-            totalram: 2048 * 1024 * 1024,
-            freeram: 1536 * 1024 * 1024,
+            totalram,
+            freeram,
             sharedram: 0,
             bufferram: 0,
             totalswap: 0,

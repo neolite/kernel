@@ -108,8 +108,47 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
             write_synthetic_dev_file(b"/dev/.proc_cpuinfo\0", info)
         }
         "/proc/meminfo" => {
-            let info = b"MemTotal:       10485760 kB\nMemFree:         8388608 kB\nMemAvailable:    8388608 kB\nBuffers:           32768 kB\nCached:           131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n";
-            write_synthetic_dev_file(b"/dev/.proc_meminfo\0", info)
+            #[cfg(paging)]
+            let (total_kb, free_kb, peak_mb) = {
+                if let Some(st) =
+                    crate::mm::paging::first_fit::FirstFitFrameAllocator::instance().frame_stats()
+                {
+                    (
+                        (st.total as u64) * 4,
+                        (st.free as u64) * 4,
+                        (st.peak_allocated as u64) * 4 / 1024,
+                    )
+                } else {
+                    (
+                        (crate::boards::PHYS_DRAM_SIZE as u64) / 1024,
+                        (crate::boards::PHYS_DRAM_SIZE as u64) / 2048,
+                        0,
+                    )
+                }
+            };
+            #[cfg(not(paging))]
+            let (total_kb, free_kb, peak_mb) = (
+                (crate::boards::PHYS_DRAM_SIZE as u64) / 1024,
+                (crate::boards::PHYS_DRAM_SIZE as u64) / 2048,
+                0u64,
+            );
+            static MEMINFO_LOG_COUNT: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            let n = MEMINFO_LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 5 || n % 25 == 0 {
+                log::info!(
+                    "[mem-prof] /proc/meminfo #{}: total={} MiB free={} MiB peak_used={} MiB",
+                    n,
+                    total_kb / 1024,
+                    free_kb / 1024,
+                    peak_mb
+                );
+            }
+            let text = alloc::format!(
+                "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:           32768 kB\nCached:           131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+                total_kb, free_kb, free_kb
+            );
+            write_synthetic_dev_file(b"/dev/.proc_meminfo\0", text.as_bytes())
         }
         "/proc/version" => {
             let info = b"Linux version 6.12.0-blueos (rust@blueos) (Vivo BlueOS Rust Kernel, aarch64) #1 SMP PREEMPT Mon Dec 21 2026\n";
