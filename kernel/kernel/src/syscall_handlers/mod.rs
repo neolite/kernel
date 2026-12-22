@@ -771,6 +771,8 @@ pub(crate) fn fork_with_stack(
             return -(libc::EAGAIN as c_long);
         }
 
+        #[cfg(syscall_mode = "linux_abi")]
+        linux_abi::sys_unix_sock::unix_on_fork(parent.pid().0 as u32, child_pid as u32);
         let queued = scheduler::queue_ready_thread(thread::IDLE, child_thread);
         debug_assert_eq!(queued, Ok(()));
 

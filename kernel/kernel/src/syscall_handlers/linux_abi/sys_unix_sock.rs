@@ -69,6 +69,29 @@ struct UnixSocket {
     rx: Option<Arc<SpinLock<UnixPipe>>>,
     tx: Option<Arc<SpinLock<UnixPipe>>>,
     peer_cred: (i32, u32, u32),
+    owners: Vec<u32>,
+}
+
+fn current_blueos_pid() -> u32 {
+    #[cfg(enable_process)]
+    {
+        crate::process::current_process()
+            .map(|p| p.pid().0 as u32)
+            .unwrap_or(1)
+    }
+    #[cfg(not(enable_process))]
+    {
+        1
+    }
+}
+
+pub fn unix_on_fork(parent_pid: u32, child_pid: u32) {
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    for sock in tbl.sockets.values_mut() {
+        if sock.owners.contains(&parent_pid) && !sock.owners.contains(&child_pid) {
+            sock.owners.push(child_pid);
+        }
+    }
 }
 
 fn current_peer_cred() -> (i32, u32, u32) {
@@ -159,6 +182,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             rx: Some(p.clone()),
             tx: None,
             peer_cred: cred,
+            owners: alloc::vec![current_blueos_pid()],
         },
     );
     tbl.sockets.insert(
@@ -174,6 +198,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             rx: None,
             tx: Some(p),
             peer_cred: cred,
+            owners: alloc::vec![current_blueos_pid()],
         },
     );
     Ok((rfd, wfd))
@@ -374,6 +399,7 @@ pub fn unix_dup_from(fd: i32, min: i32) -> isize {
         rx: orig.rx.clone(),
         tx: orig.tx.clone(),
         peer_cred: orig.peer_cred,
+        owners: alloc::vec![current_blueos_pid()],
     };
     let Some(new_fd) = tbl.alloc_fd_from(min) else {
         return LINUX_EMFILE;
@@ -401,13 +427,27 @@ pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
         rx: orig.rx.clone(),
         tx: orig.tx.clone(),
         peer_cred: orig.peer_cred,
+        owners: alloc::vec![current_blueos_pid()],
     };
     tbl.sockets.insert(newfd, cloned);
     newfd as isize
 }
 
 pub fn unix_close(fd: i32) -> isize {
+    let cur_pid = current_blueos_pid();
     let mut tbl = UNIX_TABLE.irqsave_lock();
+    let should_remove = match tbl.sockets.get_mut(&fd) {
+        Some(sock) => {
+            if let Some(pos) = sock.owners.iter().position(|&p| p == cur_pid) {
+                sock.owners.remove(pos);
+            }
+            sock.owners.is_empty()
+        }
+        None => return LINUX_EBADF,
+    };
+    if !should_remove {
+        return 0;
+    }
     if let Some(sock) = tbl.sockets.remove(&fd) {
         if let Some(path) = sock.bound_path {
             if tbl.listeners.get(&path) == Some(&fd) {
@@ -456,6 +496,7 @@ pub mod sys_socket {
                 rx: None,
                 tx: None,
                 peer_cred: current_peer_cred(),
+                owners: alloc::vec![current_blueos_pid()],
             },
         );
         fd as usize
@@ -497,6 +538,7 @@ pub mod sys_socketpair {
                 rx: Some(p10.clone()),
                 tx: Some(p01.clone()),
                 peer_cred: cred,
+                owners: alloc::vec![current_blueos_pid()],
             },
         );
         tbl.sockets.insert(
@@ -512,6 +554,7 @@ pub mod sys_socketpair {
                 rx: Some(p01),
                 tx: Some(p10),
                 peer_cred: cred,
+                owners: alloc::vec![current_blueos_pid()],
             },
         );
         unsafe {
@@ -612,6 +655,7 @@ pub mod sys_connect {
                 rx: Some(c2s),
                 tx: Some(s2c),
                 peer_cred: caller_cred,
+                owners: Vec::new(),
             },
         );
         if let Some(srv) = tbl.sockets.get_mut(&server_fd) {
@@ -638,6 +682,11 @@ pub mod sys_accept4 {
                 }
             };
             if let Some(peer_fd) = popped {
+                let mut tbl = UNIX_TABLE.irqsave_lock();
+                if let Some(ps) = tbl.sockets.get_mut(&peer_fd) {
+                    ps.owners.clear();
+                    ps.owners.push(current_blueos_pid());
+                }
                 return peer_fd as usize;
             }
             if nonblock {
@@ -1057,7 +1106,14 @@ pub mod sys_recvmsg {
                             break;
                         };
                         match pfd {
-                            PassedFd::Unix(ufd) => received.push(ufd),
+                            PassedFd::Unix(ufd) => {
+                                let mut tbl = UNIX_TABLE.irqsave_lock();
+                                if let Some(us) = tbl.sockets.get_mut(&ufd) {
+                                    us.owners.clear();
+                                    us.owners.push(current_blueos_pid());
+                                }
+                                received.push(ufd);
+                            }
                             #[cfg(enable_vfs)]
                             PassedFd::Vfs { file, path } => {
                                 #[cfg(enable_process)]
