@@ -109,8 +109,39 @@ fn fill_rect(x0: usize, y0: usize, w: usize, h: usize, color: u32) {
 }
 
 static LAST_CONSOLE_KICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MDP_KICK_LOCK: SpinLock<()> = SpinLock::new(());
 
+/// Non-blocking rate-limited MDP kickoff for console output (NEVER spins inside irqsave_lock!).
 pub fn kick_mdp() {
+    let _guard = MDP_KICK_LOCK.irqsave_lock();
+    let (now, frq): (u64, u64);
+    unsafe {
+        core::arch::asm!(
+            "mrs {0}, cntpct_el0",
+            "mrs {1}, cntfrq_el0",
+            out(reg) now,
+            out(reg) frq,
+            options(nomem, nostack),
+        );
+    }
+    let min_gap = (frq / 25).max(768_000); // max 25 Hz (~40ms) — non-blocking skip if too soon
+    let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Relaxed);
+    if prev != 0 && now.wrapping_sub(prev) < min_gap {
+        return;
+    }
+    LAST_CONSOLE_KICK.store(now, core::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack));
+        write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0049);
+        core::arch::asm!("dsb sy", options(nostack));
+        write_volatile(MDP_CTL0_START_VIRT as *mut u32, 1);
+        core::arch::asm!("dsb sy", options(nostack));
+    }
+}
+
+/// Guaranteed final frame kickoff for `/dev/fb0` (called in normal syscall context with IRQs enabled).
+pub fn kick_mdp_sync() {
+    // Wait outside any irqsave_lock until >= 50ms since previous kick so Sharp TD4322 is idle.
     let (mut now, frq): (u64, u64);
     unsafe {
         core::arch::asm!(
@@ -121,15 +152,18 @@ pub fn kick_mdp() {
             options(nomem, nostack),
         );
     }
-    let min_gap = (frq / 15).max(1_280_000); // >= 66ms pacing so Sharp TD4322 DSI CMD-mode never tears
-    let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Relaxed);
-    while now.wrapping_sub(prev) < min_gap {
-        core::hint::spin_loop();
-        unsafe {
-            core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));
+    let min_gap = (frq / 20).max(960_000); // 50ms
+    let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Acquire);
+    if prev != 0 {
+        while now.wrapping_sub(prev) < min_gap {
+            core::hint::spin_loop();
+            unsafe {
+                core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));
+            }
         }
     }
-    LAST_CONSOLE_KICK.store(now, core::sync::atomic::Ordering::Relaxed);
+    let _guard = MDP_KICK_LOCK.irqsave_lock();
+    LAST_CONSOLE_KICK.store(now, core::sync::atomic::Ordering::Release);
     unsafe {
         core::arch::asm!("dsb sy", options(nostack));
         write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0049);

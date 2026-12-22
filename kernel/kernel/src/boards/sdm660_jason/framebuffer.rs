@@ -18,7 +18,7 @@ pub struct JasonFramebuffer;
 
 impl JasonFramebuffer {
     fn kick_mdp() {
-        super::fb_console::kick_mdp();
+        super::fb_console::kick_mdp_sync();
     }
 }
 
