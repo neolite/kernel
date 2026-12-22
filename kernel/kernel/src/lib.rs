@@ -256,7 +256,15 @@ mod tests {
     #[panic_handler]
     fn oops(info: &PanicInfo) -> ! {
         let _guard = DisableInterruptGuard::new();
-        #[cfg(not(use_defmt))]
+        #[cfg(target_board = "sdm660_jason")]
+        {
+            crate::kearly_println!("!!! KERNEL PANIC !!!");
+            crate::kearly_println!("{}", info);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        #[cfg(all(not(use_defmt), not(target_board = "sdm660_jason")))]
         {
             semihosting::println!("{}", info);
             semihosting::println!("Oops: {}", info.message());

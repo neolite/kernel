@@ -105,12 +105,13 @@ pub fn init_el1_enable_mmu() {
 
     // Clear tlb.
     flush_tlb_all();
-    // Enable the MMU.
+    // Enable the MMU (explicitly clear WXN so writable bootstrap RAM remains executable).
     SCTLR_EL1.modify(
         SCTLR_EL1::M::Enable
             + SCTLR_EL1::C::Cacheable
             + SCTLR_EL1::I::Cacheable
-            + SCTLR_EL1::SA::Enable,
+            + SCTLR_EL1::SA::Enable
+            + SCTLR_EL1::WXN::Disable,
     );
     isb(SY);
 }
