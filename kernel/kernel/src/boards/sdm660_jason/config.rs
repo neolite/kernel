@@ -9,10 +9,13 @@ use crate::{
 // Verified from live /soc/timer in jason.dtb: Non-Secure Physical Timer is PPI 2 -> INTID 18 (Level).
 pub const GENERIC_TIMER_IRQNUM: IrqNumber = IrqNumber::new(18);
 pub const HEAP_SIZE: u64 = 64 * 1024 * 1024;
-pub const PSCI_BASE: u32 = 0x84000000;
+// ARM64 PSCI 1.0 SMC64 base (CPU_ON = 0xC400_0003) on Qualcomm SDM660 TrustZone.
+pub const PSCI_BASE: u32 = 0xC400_0000;
 
-// SDM660 MPIDR affinities (boot core first).
-pub(crate) const CPU_AFFINITIES: [usize; blueos_kconfig::CONFIG_NUM_CORES as usize] = [0x000];
+// SDM660 8-core Kryo 260 MPIDR affinities from live jason.dtb (/cpus/cpu@* reg).
+pub(crate) const CPU_AFFINITIES: [usize; blueos_kconfig::CONFIG_NUM_CORES as usize] = [
+    0x000, 0x001, 0x002, 0x003, 0x100, 0x101, 0x102, 0x103,
+];
 
 // Qualcomm SDM660 ARM GICv3 (/soc/interrupt-controller@17a00000)
 pub const GICD: usize = kernel_phys_to_virt(PhysicalAddress::new(0x17a0_0000)).into_raw();

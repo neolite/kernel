@@ -170,7 +170,10 @@ unsafe extern "C" fn psci_call(
 ) -> usize {
     unsafe {
         let ret: usize;
-        if super::BOOTED_AT_EL1.load(core::sync::atomic::Ordering::Relaxed) == 1 {
+        // Qualcomm SDM660 uses PSCI via SMC to EL3 TrustZone even when entered at EL1.
+        let use_hvc = cfg!(not(target_board = "sdm660_jason"))
+            && super::BOOTED_AT_EL1.load(core::sync::atomic::Ordering::Relaxed) == 1;
+        if use_hvc {
             core::arch::asm!(
                 "hvc #0",
                 inlateout("x0") func_id as usize => ret,
