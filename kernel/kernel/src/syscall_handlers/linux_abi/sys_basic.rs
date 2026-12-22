@@ -195,7 +195,7 @@ pub mod sys_exit {
                 let pid_tag = crate::process::current_process().map_or(0, |p| p.pid().0 as usize);
                 #[cfg(not(enable_process))]
                 let pid_tag = 0usize;
-                super::sys_android::sys_futex::wake_clear_tid(pid_tag, ctid);
+                super::super::sys_android::sys_futex::wake_clear_tid(pid_tag, ctid);
             }
         }
         CHILDREN.irqsave_lock().exit(pid, status, group);
