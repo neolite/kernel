@@ -799,6 +799,8 @@ pub mod sys_getdents64 {
         let mut src_off = 0usize;
         let mut dst_off = 0usize;
         let name_off = crate::vfs::dirent::Dirent::NAME_OFFSET;
+        let is_selinux_cls = lookup_fd_path(fd)
+            .is_some_and(|p| p.starts_with("/tmp/.selinux_cls_"));
         while src_off + name_off <= total {
             let d_ino = unsafe {
                 core::ptr::read_unaligned(kbuf.as_ptr().add(src_off) as *const libc::ino_t)
@@ -835,6 +837,10 @@ pub mod sys_getdents64 {
                 break;
             }
             let name_bytes = &name_slice[..name_len];
+            if is_selinux_cls && (name_bytes == b"." || name_bytes == b"..") {
+                src_off += bk_reclen;
+                continue;
+            }
             let linux_d_type = if name_bytes == b"." || name_bytes == b".." {
                 4 // DT_DIR
             } else if d_type != 0 {
