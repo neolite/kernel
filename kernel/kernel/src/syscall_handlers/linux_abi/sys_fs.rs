@@ -134,9 +134,7 @@ fn open_selinux_class(path: &str) -> Option<i32> {
 fn try_open_synthetic_proc(path: &str) -> Option<i32> {
     #[cfg(target_board = "sdm660_jason")]
     if let Some(class) = path.strip_prefix("/sys/fs/selinux/class/") {
-        let res = open_selinux_class(class);
-        log::info!("[SELINUX] open_class({}) -> {:?}", class, res);
-        return res;
+        return open_selinux_class(class);
     }
     match path {
         "/proc/self/maps" | "/proc/1/maps" => {
@@ -217,6 +215,16 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
         }
         "/sys/fs/selinux/checkreqprot" => {
             write_synthetic_dev_file(b"/tmp/.selinux_checkreq\0", b"0")
+        }
+        "/sys/fs/selinux/access" => {
+            let fd = write_synthetic_dev_file(b"/tmp/.selinux_access\0", b"")?;
+            record_fd_path(fd, "/sys/fs/selinux/access");
+            Some(fd)
+        }
+        "/sys/fs/selinux/context" => {
+            let fd = write_synthetic_dev_file(b"/tmp/.selinux_context\0", b"")?;
+            record_fd_path(fd, "/sys/fs/selinux/context");
+            Some(fd)
         }
         "/proc/self/mounts" | "/proc/mounts" => {
             let info = b"/dev/vda / ext4 rw,relatime 0 0\n/dev/vda /data ext4 rw,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n";

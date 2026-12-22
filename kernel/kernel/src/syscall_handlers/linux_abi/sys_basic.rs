@@ -93,6 +93,14 @@ pub mod sys_read_linux {
         if let Some(r) = super::super::sys_android::sys_timerfd_create::try_read(fd, buf, count) {
             return r as usize;
         }
+        if super::sys_fs::lookup_fd_path(fd).as_deref() == Some("/sys/fs/selinux/access") {
+            let resp = b"ffffffff ffffffff 0 0 1 1\n";
+            let n = resp.len().min(count);
+            if !buf.is_null() && n > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(resp.as_ptr(), buf, n) };
+            }
+            return n;
+        }
         vfs_syscalls::read(fd, buf, count) as usize
     }
 }
@@ -103,6 +111,7 @@ pub mod sys_close_linux {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32);
+        super::sys_fs::remove_fd_path(fd);
         if super::super::sys_unix_sock::is_unix_fd(fd) {
             return super::super::sys_unix_sock::unix_close(fd) as usize;
         }
@@ -118,6 +127,12 @@ pub mod sys_write {
         map_args!(ctx.args, 0, fd, i32, buf, *const u8, len, usize);
         if let Some(r) = super::super::sys_android::sys_eventfd2::try_write(fd, buf, len) {
             return r as usize;
+        }
+        if matches!(
+            super::sys_fs::lookup_fd_path(fd).as_deref(),
+            Some("/sys/fs/selinux/access" | "/sys/fs/selinux/context")
+        ) {
+            return len;
         }
         write_fd(fd, buf, len) as usize
     }
