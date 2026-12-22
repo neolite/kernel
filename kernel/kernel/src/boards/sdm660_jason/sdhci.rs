@@ -1,6 +1,6 @@
-//! Single-user early boot probe. No DMA, data-out mode or card writes.
+//! Single-user early boot probe. Single-sector ADMA2 reads only.
 use super::{
-    config::SDHCI_BASE,
+    config::{SDHCI_BASE, SDHCI_DMA_PHYS, SDHCI_DMA_SIZE, SDHCI_DMA_VIRT},
     gpt::{self, Sector, Table},
 };
 use crate::kearly_println;
@@ -58,7 +58,7 @@ type Result<T> = core::result::Result<T, &'static str>;
 const BLOCK: usize = 0x04;
 const ONE_SECTOR: u32 = (1 << 16) | 512;
 const MODE_CMD: usize = 0x0c;
-const READ_COUNTED: u32 = (1 << 4) | (1 << 1); // READ | BLK_CNT_EN, DMA off
+const READ_COUNTED: u32 = (1 << 4) | (1 << 1) | 1; // READ | BLK_CNT_EN | DMA_EN
 const HOST_CTRL: usize = 0x28;
 const DMA_SEL: u8 = 0x18;
 const STATE: usize = 0x24;
@@ -73,9 +73,14 @@ const PWR_CLEAR: usize = 0x248;
 const PWR_ACK: usize = 0x24c;
 const DONE: u32 = 1;
 const TRANSFER: u32 = 2;
-const READY: u32 = 1 << 5;
+const ADMA_ERR: usize = 0x54;
+const ADMA_LO: usize = 0x58;
+const ADMA_HI: usize = 0x5c;
+const ADMA64: u8 = 0x18;
+const DATA_OFFSET: usize = 0x100;
+const _: () = assert!(DATA_OFFSET + 512 <= SDHCI_DMA_SIZE);
 const ERRORS: u32 = 0x07ff_8000;
-const EVENTS: u32 = ERRORS | DONE | TRANSFER | READY;
+const EVENTS: u32 = ERRORS | DONE | TRANSFER;
 const SW_RESET: usize = 0x2f;
 const LK_RCAS: [u32; 2] = [2 << 16, 1 << 16];
 
@@ -197,17 +202,29 @@ fn command(cmd: u8, arg: u32) -> Result<u32> {
     wait(STATE, 3, 0, "inhibit timeout")?;
     write(IRQ, EVENTS);
     let mode = if cmd == 17 {
-        // Normalize LK's DMA selection without changing bus width or timing.
-        write8(HOST_CTRL, byte(HOST_CTRL) & !DMA_SEL);
+        // SDHCI v3 ADMA64: 12-byte little-endian descriptor, then padding.
+        // VALID | END | TRAN, with a byte length in the upper halfword.
+        let addr = SDHCI_DMA_PHYS + DATA_OFFSET;
+        let desc = [0x0200_0023, addr as u32, (addr >> 32) as u32, 0];
+        for (i, word) in desc.into_iter().enumerate() {
+            unsafe { core::ptr::write_volatile((SDHCI_DMA_VIRT + 4 * i) as *mut u32, word) };
+        }
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        write8(HOST_CTRL, (byte(HOST_CTRL) & !DMA_SEL) | ADMA64);
+        write(ADMA_LO, SDHCI_DMA_PHYS as u32);
+        write(ADMA_HI, (SDHCI_DMA_PHYS >> 32) as u32);
         write(BLOCK, ONE_SECTOR);
         let blk = reg(BLOCK);
         let host = byte(HOST_CTRL);
-        let invalid = blk != ONE_SECTOR || host & DMA_SEL != 0;
+        let invalid = blk != ONE_SECTOR
+            || host & DMA_SEL != ADMA64
+            || reg(ADMA_LO) != SDHCI_DMA_PHYS as u32
+            || reg(ADMA_HI) != (SDHCI_DMA_PHYS >> 32) as u32;
         if arg == 0 || invalid {
-            emmc_log!("[eMMC] PIO BLK={:08x} H1={:02x}", blk, host);
+            emmc_log!("[eMMC] ADMA64 BLK={:08x} H1={:02x}", blk, host);
         }
         if invalid {
-            return Err("PIO setup readback");
+            return Err("ADMA64 setup readback");
         }
         READ_COUNTED
     } else {
@@ -340,23 +357,19 @@ fn prepare(cold: bool) -> Result<()> {
 }
 
 fn block(lba: u32, data: &mut Sector) -> Result<()> {
-    command(17, lba)?;
-    wait(IRQ, READY, READY, "read ready timeout")?;
-    wait(STATE, 1 << 11, 1 << 11, "FIFO timeout")?;
-    write(IRQ, READY);
-    for chunk in data.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&reg(0x20).to_le_bytes());
-    }
-    if let Err(reason) = wait(IRQ, TRANSFER, TRANSFER, "transfer timeout") {
-        emmc_log!(
-            "LBA={} HEAD={:08x}{:08x} END={:02x}{:02x}",
-            lba,
-            u32::from_be_bytes(data[..4].try_into().unwrap()),
-            u32::from_be_bytes(data[4..8].try_into().unwrap()),
-            data[510],
-            data[511]
-        );
+    let transfer = command(17, lba).and_then(|_| wait(IRQ, TRANSFER, TRANSFER, "transfer timeout"));
+    if let Err(reason) = transfer {
+        emmc_log!("LBA={} ADMA_ERR={:02x}", lba, byte(ADMA_ERR));
+        // Stop any outstanding DMA before restoring the interrupt enables.
+        reset_lines();
         return Err(reason);
+    }
+    // Only consume the uncached buffer once the controller has released it.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
+        let addr = SDHCI_DMA_VIRT + DATA_OFFSET + 4 * i;
+        let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
+        chunk.copy_from_slice(&word.to_le_bytes());
     }
     write(IRQ, TRANSFER);
     Ok(())
@@ -431,6 +444,10 @@ pub fn probe_and_dump_gpt() -> Result<()> {
         byte(0x28),
         half(0x3e)
     );
+    const REQUIRED: u32 = (1 << 19) | (1 << 28); // ADMA2 and v3 64-bit addressing
+    if reg(0x40) & REQUIRED != REQUIRED {
+        return Err("ADMA64 unsupported");
+    }
     let enable = reg(ENABLE);
     let signal = reg(SIGNAL);
     write(SIGNAL, 0u32);

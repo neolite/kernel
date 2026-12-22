@@ -21,7 +21,10 @@ pub(crate) const CPU_AFFINITIES: [usize; blueos_kconfig::CONFIG_NUM_CORES as usi
 pub const GICD: usize = kernel_phys_to_virt(PhysicalAddress::new(0x17a0_0000)).into_raw();
 pub const GICR: usize = kernel_phys_to_virt(PhysicalAddress::new(0x17b0_0000)).into_raw();
 
-// DWC3 high-speed gadget, using LK clock and PHY settings.
+// DWC3 high-speed gadget, using LK clocks and Jason PHY tuning.
+pub const QUSB2_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c01_2000)).into_raw();
+pub const TCSR_USB2_CLAMP_VIRT: usize =
+    kernel_phys_to_virt(PhysicalAddress::new(0x01fc_b24c)).into_raw();
 pub const DWC3_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0a80_0000)).into_raw();
 // Reserved within cont_splash_mem, beyond the scanout buffer.
 pub const DWC3_DMA_PHYS: usize = 0x9e40_0000;
@@ -39,6 +42,15 @@ pub const MDP_CTL0_START_VIRT: usize =
     kernel_phys_to_virt(PhysicalAddress::new(0x0c90_301c)).into_raw();
 
 // Qualcomm SDM660 eMMC 5.1 SDHCI (/soc/sdhci@c0c4000)
+// Dedicated uncached page in cont_splash_mem, beyond framebuffer and USB.
+pub const SDHCI_DMA_PHYS: usize = 0x9e42_0000;
+pub const SDHCI_DMA_VIRT: usize =
+    kernel_phys_to_virt(PhysicalAddress::new(SDHCI_DMA_PHYS)).into_raw();
+pub const SDHCI_DMA_SIZE: usize = 4096;
+const _: () = assert!(
+    SDHCI_DMA_PHYS >= DWC3_DMA_PHYS + DWC3_DMA_SIZE
+        && SDHCI_DMA_PHYS + SDHCI_DMA_SIZE <= 0x9f80_0000
+);
 pub const SDHCI_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_4000)).into_raw();
 
 pub const SDHCI_VENDOR_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_5000)).into_raw();
@@ -89,6 +101,15 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::MMIO((
         PhysicalAddress::new(0x0a80_0000),
         PhysicalAddress::new(0x0a90_0000),
+    )),
+    // TCSR USB2 clamp and QUSB2 PHY
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x01fc_b000),
+        PhysicalAddress::new(0x01fc_c000),
+    )),
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x0c01_2000),
+        PhysicalAddress::new(0x0c01_3000),
     )),
     // eMMC 5.1 SDHCI
     MemoryBank::MMIO((

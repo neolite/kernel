@@ -22,6 +22,8 @@ const DSBLCLKGTNG: u32 = 1;
 const GUSB2PHYCFG: usize = 0xc200;
 const SUSPHY: u32 = 1 << 6;
 const ENBLSLPM: u32 = 1 << 8;
+const PHYSOFTRST: u32 = 1 << 31;
+const QGENERAL: usize = 0xf8808;
 const QHS: usize = 0xf8810;
 const QSS: usize = 0xf8830;
 const UTMI_OTG_VBUS_VALID: u32 = 1 << 20;
@@ -70,6 +72,10 @@ struct Status {
     dsts: u32,
     dctl: u32,
     qhs: u32,
+    general: u32,
+    dcfg: u32,
+    pd: u32,
+    clamp: u32,
     usb2: u32,
     events: u32,
     error: Option<&'static str>,
@@ -95,6 +101,8 @@ impl Status {
             self.usb2,
             self.events
         );
+        kearly_println!("QPHY_PD={:02x} CLAMP={:08x}", self.pd, self.clamp);
+        kearly_println!("QGEN={:08x} DCFG={:08x}", self.general, self.dcfg);
     }
 }
 
@@ -116,12 +124,81 @@ fn save_status(events: u32, error: Option<&'static str>) -> Status {
         dsts: reg(DSTS),
         dctl: reg(DCTL),
         qhs: reg(QHS),
+        general: reg(QGENERAL),
+        dcfg: reg(DCFG),
+        pd: phy_power(),
+        clamp: clamp_state(),
         usb2: reg(GUSB2PHYCFG),
         events,
         error,
     };
     *SAVED.irqsave_lock() = Ok(status);
     status
+}
+
+// QUSB2 v1, qusb@c012000. Keep the LK clock and regulator votes.
+const PHY_POWERDOWN: usize = QUSB2_BASE + 0xb4;
+const CLAMP_N_EN: u32 = 1 << 5;
+const FREEZIO_N: u32 = 1 << 1;
+const POWER_DOWN: u32 = 1;
+const JASON_PHY_INIT: [(u32, usize); 10] = [
+    (0xf8, 0x80),
+    (0x2f, 0x84),
+    (0x83, 0x88),
+    (0xc0, 0x8c),
+    (0x30, 0x08),
+    (0x79, 0x0c),
+    (0x21, 0x10),
+    (0x14, 0x9c),
+    (0x9f, 0x1c),
+    (0x00, 0x18),
+];
+
+fn phy_power() -> u32 {
+    unsafe { read_volatile(PHY_POWERDOWN as *const u32) }
+}
+fn clamp_state() -> u32 {
+    unsafe { read_volatile(TCSR_USB2_CLAMP_VIRT as *const u32) }
+}
+fn phy_delay() {
+    let until = crate::time::now() + core::time::Duration::from_millis(1);
+    while crate::time::now() < until {
+        core::hint::spin_loop();
+    }
+}
+
+fn init_qusb2() -> Result<()> {
+    let clamp = clamp_state();
+    let pd = phy_power();
+    kearly_println!("[USB] PRE QPHY_PD={:02x} CLAMP={:08x}", pd, clamp);
+    // Active-low external clamp. Leave unrelated TCSR bits intact.
+    if clamp & 1 == 0 {
+        unsafe { write_volatile(TCSR_USB2_CLAMP_VIRT as *mut u32, clamp | 1) };
+        barrier();
+        if clamp_state() & 1 == 0 {
+            return Err("PHY clamp stuck");
+        }
+    }
+    let down = pd | CLAMP_N_EN | FREEZIO_N | POWER_DOWN;
+    // All offsets are aligned within the dedicated PHY MMIO page.
+    unsafe {
+        write_volatile(PHY_POWERDOWN as *mut u32, down);
+        barrier();
+        for (value, offset) in JASON_PHY_INIT {
+            write_volatile((QUSB2_BASE + offset) as *mut u32, value);
+        }
+        barrier();
+        write_volatile(PHY_POWERDOWN as *mut u32, down & !POWER_DOWN);
+    }
+    barrier();
+    phy_delay();
+    if phy_power() & POWER_DOWN != 0 {
+        return Err("PHY power down");
+    }
+    write(GUSB2PHYCFG, reg(GUSB2PHYCFG) | PHYSOFTRST);
+    phy_delay();
+    write(GUSB2PHYCFG, reg(GUSB2PHYCFG) & !PHYSOFTRST);
+    Ok(())
 }
 
 fn wake_phy() {
@@ -239,6 +316,7 @@ impl Gadget {
         write(DCTL, reg(DCTL) & !RUN_STOP);
         wait(DSTS, DEVCTRLHLT, DEVCTRLHLT).map_err(|_| "halt timeout")?;
         wake_phy();
+        init_qusb2()?;
         write(DCTL, reg(DCTL) | CSFTRST);
         wait(DCTL, CSFTRST, 0).map_err(|_| "reset timeout")?;
         wake_phy();
@@ -257,8 +335,14 @@ impl Gadget {
         configure(1, 64, false)?;
         write(DALEPENA, 3);
         self.setup()?;
+        if reg(DCFG) & 7 != 0 {
+            return Err("HS speed readback");
+        }
         write(DCTL, reg(DCTL) | RUN_STOP);
         wait(DSTS, DEVCTRLHLT, 0).map_err(|_| "run timeout")?;
+        if reg(DCTL) & RUN_STOP == 0 {
+            return Err("RUN_STOP clear");
+        }
         Ok(())
     }
     fn start(&mut self, ep: usize, buf: usize, len: usize, kind: u32) -> Result<()> {
