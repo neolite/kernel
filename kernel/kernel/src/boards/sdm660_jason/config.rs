@@ -38,10 +38,19 @@ pub const PHYS_DRAM_SIZE: usize = 0x0560_0000;
 pub const TEXT_OFFSET: usize =
     blueos_kconfig::CONFIG_KERNEL_PHYS_BASE as usize % (2 * 1024 * 1024);
 
-// Keep MMIO last so device attributes take precedence in shared bootstrap blocks.
-// Note: cont_splash_mem (0x9d40_0000..0x9f80_0000) is mapped as MMIO so the buddy allocator
-// never overwrites our active display framebuffer and pixel writes bypass D-cache staleness.
+// IMPORTANT: `init_boot_pgtable` maps each MemoryBank at 1 GiB L1 block granularity.
+// `cont_splash_mem` (0x9d40_0000..0x9f80_0000) shares the 0x8000_0000..0xc000_0000 1 GiB
+// block with the kernel image (0x8008_0000), so it MUST appear BEFORE the RAM banks in
+// `MEMORY_BANKS` (otherwise the 1 GiB bootstrap block would be overwritten as Device/PXN=1
+// and fault on the very first instruction after SCTLR_EL1.M=1!).
+// Once `init_kernel_space` builds fine-grained 2 MiB / 4 KiB tables, all regions are disjoint,
+// so `cont_splash_mem` gets exact Device attributes and is never handed to the buddy allocator.
 pub const MEMORY_BANKS: &[MemoryBank] = &[
+    // LK cont_splash_mem framebuffer (36 MiB, 1080x1920 32bpp XRGB8888) — MUST precede 0x8000_0000 RAM!
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x9d40_0000),
+        PhysicalAddress::new(0x9f80_0000),
+    )),
     // Kernel RAM (86 MiB, contains kernel Image at 0x8008_0000)
     MemoryBank::RAM((
         PhysicalAddress::new(0x8000_0000),
@@ -52,6 +61,7 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
         PhysicalAddress::new(0xb040_0000),
         PhysicalAddress::new(0xd040_0000),
     )),
+    // Low MMIO peripherals (0x0000_0000..0x4000_0000 1 GiB block — disjoint from RAM)
     // eMMC 5.1 SDHCI
     MemoryBank::MMIO((
         PhysicalAddress::new(0x0c0c_4000),
@@ -70,10 +80,5 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
     MemoryBank::MMIO((
         PhysicalAddress::new(0x17b0_0000),
         PhysicalAddress::new(0x17c0_0000),
-    )),
-    // LK cont_splash_mem framebuffer (36 MiB, 1080x1920 32bpp XRGB8888)
-    MemoryBank::MMIO((
-        PhysicalAddress::new(0x9d40_0000),
-        PhysicalAddress::new(0x9f80_0000),
     )),
 ];
