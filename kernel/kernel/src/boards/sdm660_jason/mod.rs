@@ -89,9 +89,47 @@ pub(crate) fn init() {
             irq::Priority::Normal,
         );
     });
-    // Isolated CPU0 timer self-test (IRQs still masked): prove CNTP expiry sets GICR_ISPENDR0 bit 18.
+    // Ensure GICv3 Non-Secure Group 1 delivery is explicitly enabled for CPU0 under Qualcomm TZ.
     {
+        let gicr_waker_ptr = (config::GICR + 0x0014) as *mut u32;
         let gicr_sgi_base = config::GICR + 0x1_0000;
+        let gicd_ctlr_ptr = config::GICD as *mut u32;
+        unsafe {
+            // Wake redistributor: clear ProcessorSleep (bit 1), wait for ChildrenAsleep (bit 2) == 0
+            let mut waker = core::ptr::read_volatile(gicr_waker_ptr);
+            waker &= !(1 << 1);
+            core::ptr::write_volatile(gicr_waker_ptr, waker);
+            for _ in 0..100_000u32 {
+                if (core::ptr::read_volatile(gicr_waker_ptr) & (1 << 2)) == 0 {
+                    break;
+                }
+            }
+            // Route all SGI/PPIs (0..31) to Non-Secure Group 1 (IGROUPR0=1, IGRPMODR0=0)
+            core::ptr::write_volatile((gicr_sgi_base + 0x0080) as *mut u32, 0xFFFF_FFFF);
+            core::ptr::write_volatile((gicr_sgi_base + 0x0D00) as *mut u32, 0x0000_0000);
+            // Set PPI 18 priority = 0x80 (higher priority than PMR=0xFF)
+            core::ptr::write_volatile((gicr_sgi_base + 0x0400 + 18) as *mut u8, 0x80);
+            // Enable GICD Group 1 NS + ARE_NS if writable at NS-EL1
+            let ctlr = core::ptr::read_volatile(gicd_ctlr_ptr);
+            core::ptr::write_volatile(gicd_ctlr_ptr, ctlr | (1 << 4) | (1 << 1));
+            // Configure CPU interface for Group 1 NS (SRE=1, PMR=0xFF, BPR1=0, EOImode=0, IGRPEN1=1)
+            core::arch::asm!(
+                "mrs x9, S3_0_C12_C12_5",  // ICC_SRE_EL1
+                "orr x9, x9, #1",
+                "msr S3_0_C12_C12_5, x9",
+                "isb",
+                "mov x9, #0xff",
+                "msr S3_0_C4_C6_0, x9",    // ICC_PMR_EL1
+                "msr S3_0_C12_C12_3, xzr", // ICC_BPR1_EL1 = 0
+                "msr S3_0_C12_C12_4, xzr", // ICC_CTLR_EL1 = 0 (EOImode=0)
+                "mov x9, #1",
+                "msr S3_0_C12_C12_7, x9",  // ICC_IGRPEN1_EL1 = 1
+                "isb",
+                out("x9") _,
+                options(nomem, nostack),
+            );
+        }
+
         let ispend_before =
             unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0200) as *const u32) };
         let (cntfrq, cnt0): (u64, u64);
@@ -127,7 +165,22 @@ pub(crate) fn init() {
             unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0200) as *const u32) };
         let isenabler =
             unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0100) as *const u32) };
+        let igroupr0 =
+            unsafe { core::ptr::read_volatile((gicr_sgi_base + 0x0080) as *const u32) };
+        let waker_val = unsafe { core::ptr::read_volatile(gicr_waker_ptr) };
+        let (hppir1, grpen1, pmr, icc_ctlr): (u64, u64, u64, u64);
         unsafe {
+            core::arch::asm!(
+                "mrs {0}, S3_0_C12_C12_2", // ICC_HPPIR1_EL1
+                "mrs {1}, S3_0_C12_C12_7", // ICC_IGRPEN1_EL1
+                "mrs {2}, S3_0_C4_C6_0",   // ICC_PMR_EL1
+                "mrs {3}, S3_0_C12_C12_4", // ICC_CTLR_EL1
+                out(reg) hppir1,
+                out(reg) grpen1,
+                out(reg) pmr,
+                out(reg) icc_ctlr,
+                options(nomem, nostack),
+            );
             // Disarm test timer cleanly before scheduler takes over.
             core::arch::asm!("msr cntp_ctl_el0, xzr", "isb", options(nomem, nostack));
         }
@@ -145,6 +198,18 @@ pub(crate) fn init() {
             "      ISPENDR0: 0x{:08x} -> 0x{:08x}",
             ispend_before,
             ispend_after
+        );
+        crate::kearly_println!(
+            "      IGRP0=0x{:08x} WAKER=0x{:x} HPPIR1={}",
+            igroupr0,
+            waker_val,
+            hppir1
+        );
+        crate::kearly_println!(
+            "      GRPEN1=0x{:x} PMR=0x{:x} ICC_CTLR=0x{:x}",
+            grpen1,
+            pmr,
+            icc_ctlr
         );
     }
     #[cfg(smp)]
