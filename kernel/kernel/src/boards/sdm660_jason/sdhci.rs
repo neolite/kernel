@@ -68,7 +68,8 @@ const TRANSFER: u32 = 2;
 const READY: u32 = 1 << 5;
 const ERRORS: u32 = 0x07ff_8000;
 const EVENTS: u32 = ERRORS | DONE | TRANSFER | READY;
-const RCA: u32 = 1 << 16;
+const SW_RESET: usize = 0x2f;
+const LK_RCAS: [u32; 2] = [2 << 16, 1 << 16];
 
 // All callers use naturally aligned offsets in the mapped HC page.
 macro_rules! registers {
@@ -200,7 +201,19 @@ fn command(cmd: u8, arg: u32) -> Result<u32> {
     Ok(response)
 }
 
-fn identify() -> Result<()> {
+fn reset_lines() {
+    write8(SW_RESET, 0x06); // SW_RESET_CMD | SW_RESET_DAT
+    let start = ticks();
+    for _ in 0..100_000 {
+        if byte(SW_RESET) & 0x06 == 0 || elapsed(start, 20) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    write(IRQ, EVENTS);
+}
+
+fn identify(rca: u32) -> Result<()> {
     // Only restart in legacy, one-bit identification mode. Require a
     // conservative divider for a source clock up to 400 MHz.
     let clk = half(CLOCK);
@@ -228,7 +241,7 @@ fn identify() -> Result<()> {
                 return Err("byte-addressed eMMC");
             }
             command(2, 0)?;
-            command(3, RCA)?;
+            command(3, rca)?;
             return Ok(());
         }
         if elapsed(start, 1200) {
@@ -256,24 +269,48 @@ fn prepare(cold: bool) -> Result<()> {
         write16(CLOCK, clk | 4);
     }
     if cold {
-        identify()?;
+        identify(LK_RCAS[0])?;
     }
-    let state = (command(13, RCA)? >> 9) & 15;
+    let mut active_rca = None;
+    let mut last_err = "CMD13 failed";
+    for &rca in &LK_RCAS {
+        match command(13, rca) {
+            Ok(resp) => {
+                active_rca = Some((rca, (resp >> 9) & 15));
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                reset_lines();
+            }
+        }
+    }
+    let (rca, state) = match active_rca {
+        Some(v) => v,
+        None => return Err(last_err),
+    };
+    emmc_log!("[eMMC] RCA={} STATE={}", rca >> 16, state);
     match state {
         4 => {}
         3 => {
-            command(7, RCA)?;
+            command(7, rca)?;
         }
         0..=2 if !cold => {
-            identify()?;
-            command(7, RCA)?;
+            identify(rca)?;
+            command(7, rca)?;
         }
         _ => return Err(failure("unsupported card state")),
     }
-    if command(13, RCA)? & 0x1f00 != 0x900 {
+    if command(13, rca)? & 0x1f00 != 0x900 {
         return Err(failure("card not ready"));
     }
-    command(16, 512)?;
+    // High-capacity eMMC 5.1 uses fixed 512-byte blocks; CMD16 is illegal in DDR/HS400.
+    let host2 = half(0x3e) & 7;
+    if host2 != 4 && host2 != 5 {
+        if command(16, 512).is_err() {
+            reset_lines();
+        }
+    }
     Ok(())
 }
 
@@ -352,10 +389,12 @@ pub fn probe_and_dump_gpt() -> Result<()> {
     let power = byte(POWER);
     emmc_log!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
     emmc_log!(
-        "STATE={:08x} CLK={:04x} PWR={:02x}",
+        "STATE={:08x} CLK={:04x} PWR={:02x} H1={:02x} H2={:04x}",
         reg(STATE),
         half(CLOCK),
-        power
+        power,
+        byte(0x28),
+        half(0x3e)
     );
     let enable = reg(ENABLE);
     let signal = reg(SIGNAL);
