@@ -57,8 +57,31 @@ pub fn init() -> Result<(), Error> {
             let bb_file = bin.create("busybox", InodeFileType::Regular, InodeMode::from(0o755))?;
             bb_file.write_at(0, BUSYBOX_ELF, false)?;
             let _ = bin.create_symlink("sh", "/bin/busybox", InodeMode::from(0o777));
+            // Writable RAM-only /data and Android runtime directories (eMMC userdata is never touched).
+            let data = root_inode.create("data", InodeFileType::Directory, InodeMode::from(0o771))?;
+            for sub in ["system", "app", "data", "misc", "anr", "tombstones"] {
+                let _ = data.create(sub, InodeFileType::Directory, InodeMode::from(0o775));
+            }
+            if let Ok(dc) = data.create("dalvik-cache", InodeFileType::Directory, InodeMode::from(0o771)) {
+                let _ = dc.create("arm64", InodeFileType::Directory, InodeMode::from(0o771));
+            }
+            if let Ok(u) = data.create("user", InodeFileType::Directory, InodeMode::from(0o771)) {
+                let _ = u.create("0", InodeFileType::Directory, InodeMode::from(0o771));
+            }
+            if let Ok(ud) = data.create("user_de", InodeFileType::Directory, InodeMode::from(0o771)) {
+                let _ = ud.create("0", InodeFileType::Directory, InodeMode::from(0o771));
+            }
+            if let Ok(loc) = data.create("local", InodeFileType::Directory, InodeMode::from(0o751)) {
+                let _ = loc.create("tmp", InodeFileType::Directory, InodeMode::from(0o777));
+            }
+            let _ = root_inode.create("storage", InodeFileType::Directory, InodeMode::from(0o755));
+            if let Ok(mnt) = root_inode.create("mnt", InodeFileType::Directory, InodeMode::from(0o755)) {
+                let _ = mnt.create("asec", InodeFileType::Directory, InodeMode::from(0o755));
+            }
+            let _ = root_inode.create("sdcard", InodeFileType::Directory, InodeMode::from(0o777));
+            let _ = root_inode.create("linkerconfig", InodeFileType::Directory, InodeMode::from(0o755));
             crate::kearly_println!(
-                "[INITRAMFS] POPULATED /sbin/init ({}B) + /bin/busybox ({}B) IN TMPFS",
+                "[INITRAMFS] POPULATED /sbin/init ({}B) + /bin/busybox ({}B) + RAM /data IN TMPFS",
                 JASON_INIT_ELF.len(),
                 BUSYBOX_ELF.len()
             );
