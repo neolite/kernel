@@ -431,7 +431,7 @@ pub mod sys_openat {
             if fd < 0 {
                 return fd as usize;
             }
-            record_fd_path(fd, real.to_str().unwrap());
+            record_fd_path(fd, path_str);
             return fd as usize;
         }
         if let Some(fd) = try_open_synthetic_proc(path_str) {
