@@ -14,11 +14,16 @@ use embedded_io::ErrorKind;
 const FB_BPP: usize = 4;
 const FB_BYTE_LEN: usize = FB_WIDTH * FB_HEIGHT * FB_BPP;
 
-pub struct JasonFramebuffer;
+static MDP_COMMIT_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub struct JasonFramebuffer {
+    dirty: bool,
+}
 
 impl JasonFramebuffer {
-    fn kick_mdp() {
+    fn kick_mdp() -> u64 {
         super::fb_console::kick_mdp_sync();
+        MDP_COMMIT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
     }
 }
 
@@ -112,8 +117,23 @@ impl FramebufferOps for JasonFramebuffer {
                 unsafe { write_volatile((FB_VIRT_ADDR + off + i) as *mut u8, b) };
             }
         }
-        Self::kick_mdp();
+        self.dirty = true;
+        // Decoupled write/commit (VioletOS Flip pattern):
+        // Do NOT kick MDP on partial row writes (prevents 1920 * 100ms = 192s stalls).
+        // Explicit FBIOPAN_DISPLAY calls commit(); full single-shot writes at end-of-frame
+        // remain supported via commit() without double-kicking.
         Ok(n)
+    }
+
+    fn commit(&mut self) -> Result<(), ErrorKind> {
+        if self.dirty {
+            self.dirty = false;
+            let count = Self::kick_mdp();
+            if count <= 5 {
+                crate::kinfo!("[FB0] commit #{} -> MDP_CTL0_START ok", count);
+            }
+        }
+        Ok(())
     }
 
     fn byte_len(&self) -> Result<u64, ErrorKind> {
@@ -122,7 +142,7 @@ impl FramebufferOps for JasonFramebuffer {
 }
 
 pub fn register() {
-    let ops = Arc::new(RwLock::new(JasonFramebuffer));
+    let ops = Arc::new(RwLock::new(JasonFramebuffer { dirty: false }));
     match FramebufferDevice::register(0, ops) {
         Ok(()) => {
             crate::kearly_println!(

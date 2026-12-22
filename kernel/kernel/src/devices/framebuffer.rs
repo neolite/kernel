@@ -192,6 +192,11 @@ pub trait FramebufferOps {
 
     /// Return the framebuffer byte length.
     fn byte_len(&self) -> Result<u64, ErrorKind>;
+
+    /// Commit any staged framebuffer writes to the display hardware (e.g. FBIOPAN_DISPLAY).
+    fn commit(&mut self) -> Result<(), ErrorKind> {
+        Ok(())
+    }
 }
 
 /// Character-device wrapper for a framebuffer implementation.
@@ -333,7 +338,7 @@ impl<T: FramebufferOps + 'static> Device for FramebufferDevice<T> {
                     store_user_variable_info(arg as *mut FramebufferVariableInfo, &effective_info)
                 }
             }
-            LINUX_FBIOPAN_DISPLAY => Ok(()),
+            LINUX_FBIOPAN_DISPLAY => self.ops.write().commit(),
             _ => Err(ErrorKind::InvalidData),
         }
     }
