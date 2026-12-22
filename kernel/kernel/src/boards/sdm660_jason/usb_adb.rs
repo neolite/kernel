@@ -738,7 +738,7 @@ impl Session {
 }
 fn snapshot(data: &mut [u8]) -> usize {
     let mem = crate::allocator::memory_info();
-    let mut buf = Status { data, len: 0 };
+    let mut buf = StatusBuf { data, len: 0 };
     let _ = writeln!(buf, "[kernel] BlueOS sdm660_jason Mi Note 3");
     let _ = writeln!(
         buf,
@@ -757,11 +757,11 @@ fn snapshot(data: &mut [u8]) -> usize {
     buf.len
 }
 
-struct Status<'a> {
+struct StatusBuf<'a> {
     data: &'a mut [u8],
     len: usize,
 }
-impl Write for Status<'_> {
+impl Write for StatusBuf<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let end = self.len + s.len();
         self.data
