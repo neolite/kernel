@@ -106,7 +106,7 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
     // Mount dedicated `cache` partition RW at /cache_rw (STRICTLY isolated to GPT `cache`, never `cust`/`vendor`).
     // All BlueOS persistent caches live under /cache_rw/blueos_cache/; stock recovery/backup dirs are untouched.
     let mut cache_rw_ready = false;
-    match ext4::Ext4FileSystem::new("emmc-cache") {
+    match ext4::Ext4FileSystem::new_rw_secondary("emmc-cache") {
         Ok(cache_fs) => {
             if let Err(err) = ensure_directory(root, "cache_rw", InodeMode::from(0o755)) {
                 append_log(format_args!("[cache-rw] mkdir /cache_rw failed: {:?}", err));

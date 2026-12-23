@@ -238,14 +238,19 @@ pub struct Ext4FileSystem {
 
 impl Ext4FileSystem {
     pub fn new(device_name: &str) -> Result<Arc<Self>, Error> {
-        Self::open(device_name, MountOptions::read_write())
+        Self::open(device_name, MountOptions::read_write(), true)
+    }
+
+    /// Open a read-write ext4 partition for secondary mounting via `Dcache::mount`.
+    pub fn new_rw_secondary(device_name: &str) -> Result<Arc<Self>, Error> {
+        Self::open(device_name, MountOptions::read_write(), false)
     }
 
     pub fn new_read_only(device_name: &str) -> Result<Arc<Self>, Error> {
-        Self::open(device_name, MountOptions::read_only_no_journal_replay())
+        Self::open(device_name, MountOptions::read_only_no_journal_replay(), false)
     }
 
-    fn open(device_name: &str, options: MountOptions) -> Result<Arc<Self>, Error> {
+    fn open(device_name: &str, options: MountOptions, pre_mounted: bool) -> Result<Arc<Self>, Error> {
         let device = DeviceManager::get()
             .get_block_device(device_name)
             .ok_or(code::ENODEV)?;
@@ -255,20 +260,21 @@ impl Ext4FileSystem {
             "emmc-cache" => 8192,  // 32 MiB write-through cache
             _ => 0,
         };
-        Self::mount_device_with_slots(device, options, slots)
+        Self::mount_device_with_slots(device, options, slots, pre_mounted)
     }
 
     pub(super) fn mount_device(
         device: Arc<dyn Device>,
         options: MountOptions,
     ) -> Result<Arc<Self>, Error> {
-        Self::mount_device_with_slots(device, options, 256)
+        Self::mount_device_with_slots(device, options, 256, !options.readonly)
     }
 
     fn mount_device_with_slots(
         device: Arc<dyn Device>,
         options: MountOptions,
         slots: usize,
+        pre_mounted: bool,
     ) -> Result<Arc<Self>, Error> {
         let device = Ext4BlockDevice::new(device, options.readonly, slots)?;
         let services = MountServices::new(Ext4Clock, (), NoopObserver);
@@ -282,8 +288,8 @@ impl Ext4FileSystem {
             anonymous: TmpFileSystem::new(),
             dev_id,
             readonly: options.readonly,
-            // The writable root is registered directly. Secondary mounts use Dcache::mount.
-            mounted: AtomicBool::new(!options.readonly),
+            // Only the writable rootfs is pre-mounted directly; secondary mounts use Dcache::mount.
+            mounted: AtomicBool::new(pre_mounted),
         }))
     }
 

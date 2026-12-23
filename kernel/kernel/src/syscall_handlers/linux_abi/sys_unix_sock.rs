@@ -469,6 +469,8 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 && !trimmed.contains("failed to parse idmap header")
                 && !trimmed.contains("Read Aconfig default flag value")
                 && trimmed != "AconfigFlags"
+                && !trimmed.contains("CameraManagerGlobal")
+                && trimmed != "media.camera"
             {
                 log::info!("[logcat] {}", trimmed);
             }
