@@ -4,6 +4,7 @@ use crate::sync::SpinLock;
 use crate::syscall_handlers::{vfs_syscalls, Context};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ffi::CStr;
 use libc::{c_char, c_int, mode_t};
 
@@ -66,7 +67,17 @@ pub fn lookup_fd_path(fd: i32) -> Option<String> {
 }
 
 pub fn remove_fd_path(fd: i32) {
-    FD_PATHS.irqsave_lock().remove(&(current_fs_pid(), fd));
+    let removed = FD_PATHS.irqsave_lock().remove(&(current_fs_pid(), fd));
+    sys_bpf::on_fd_closed(fd);
+    #[cfg(target_board = "sdm660_jason")]
+    if let Some(path) = removed {
+        if path.starts_with("/data/resource-cache/")
+            || path.starts_with("/data/system/package_cache/")
+            || path.starts_with("/cache_rw/")
+        {
+            crate::vfs::sync_cache_rw();
+        }
+    }
 }
 
 const AT_FDCWD: i32 = -100;
@@ -705,19 +716,419 @@ pub mod sys_lgetxattr {
 pub mod sys_bpf {
     use super::*;
 
+    const BPF_MAP_LOOKUP_ELEM: usize = 1;
+    const BPF_MAP_UPDATE_ELEM: usize = 2;
+    const BPF_MAP_DELETE_ELEM: usize = 3;
+    const BPF_MAP_GET_NEXT_KEY: usize = 4;
     const BPF_OBJ_GET: usize = 7;
+    const BPF_OBJ_GET_INFO_BY_FD: usize = 15;
+
+    const BPF_NOEXIST: u64 = 1;
+    const BPF_EXIST: u64 = 2;
+
+    const BPF_MAP_TYPE_HASH: u32 = 1;
+    const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+
+    const LINUX_ENOENT: isize = -2;
+    const LINUX_EBADF: isize = -9;
+    const LINUX_EFAULT: isize = -14;
+    const LINUX_EEXIST: isize = -17;
+    const LINUX_EINVAL: isize = -22;
     const LINUX_ENOSYS: isize = -38;
+
+    #[derive(Clone)]
+    enum BpfObject {
+        Map {
+            id: u32,
+            name: String,
+            map_type: u32,
+            key_size: u32,
+            value_size: u32,
+            max_entries: u32,
+            entries: BTreeMap<Vec<u8>, Vec<u8>>,
+        },
+        Prog {
+            id: u32,
+            name: String,
+            prog_type: u32,
+        },
+    }
+
+    struct BpfState {
+        next_id: u32,
+        objects: BTreeMap<String, BpfObject>,
+        fds: BTreeMap<(u32, i32), String>,
+    }
+
+    impl BpfState {
+        const fn new() -> Self {
+            Self {
+                next_id: 1,
+                objects: BTreeMap::new(),
+                fds: BTreeMap::new(),
+            }
+        }
+    }
+
+    static BPF_STATE: SpinLock<BpfState> = SpinLock::new(BpfState::new());
+
+    fn is_supported_bpf_path(path: &str) -> bool {
+        if path.starts_with("/sys/fs/bpf/memevents/") || path == "/sys/fs/bpf/memevents" {
+            return false;
+        }
+        path.starts_with("/sys/fs/bpf/net_shared/")
+            || path.starts_with("/sys/fs/bpf/netd_shared/")
+            || path.starts_with("/sys/fs/bpf/net_private/")
+            || path.starts_with("/sys/fs/bpf/tethering/")
+    }
+
+    fn map_spec_for_path(path: &str) -> (u32, u32, u32, u32) {
+        // (map_type, key_size, value_size, max_entries) from AOSP bpf_shared.h
+        if path.ends_with("/map_clatd_clat_egress4_map") {
+            (BPF_MAP_TYPE_HASH, 8, 40, 16)
+        } else if path.ends_with("/map_clatd_clat_ingress6_map") {
+            (BPF_MAP_TYPE_HASH, 36, 8, 16)
+        } else {
+            (BPF_MAP_TYPE_HASH, 4, 4, 64)
+        }
+    }
+
+    fn short_obj_name(path: &str) -> String {
+        let base = path.rsplit('/').next().unwrap_or(path);
+        String::from(&base[..base.len().min(15)])
+    }
+
+    pub fn on_fd_closed(fd: i32) {
+        let pid = current_fs_pid();
+        BPF_STATE.irqsave_lock().fds.remove(&(pid, fd));
+    }
+
+    unsafe fn read_u32_at(ptr: *const u8, off: usize) -> u32 {
+        unsafe { core::ptr::read_unaligned(ptr.add(off) as *const u32) }
+    }
+
+    unsafe fn read_u64_at(ptr: *const u8, off: usize) -> u64 {
+        unsafe { core::ptr::read_unaligned(ptr.add(off) as *const u64) }
+    }
+
+    unsafe fn write_u32_at(ptr: *mut u8, off: usize, val: u32) {
+        unsafe { core::ptr::write_unaligned(ptr.add(off) as *mut u32, val) };
+    }
+
+    fn read_user_key(key_ptr: u64, key_size: u32) -> Result<Vec<u8>, isize> {
+        if key_ptr == 0 {
+            return Err(LINUX_EFAULT);
+        }
+        if key_size == 0 || key_size > 256 {
+            return Err(LINUX_EINVAL);
+        }
+        let mut key = Vec::new();
+        key.resize(key_size as usize, 0);
+        unsafe {
+            core::ptr::copy_nonoverlapping(key_ptr as *const u8, key.as_mut_ptr(), key.len());
+        }
+        Ok(key)
+    }
+
+    fn read_user_val(val_ptr: u64, val_size: u32) -> Result<Vec<u8>, isize> {
+        if val_ptr == 0 {
+            return Err(LINUX_EFAULT);
+        }
+        if val_size == 0 || val_size > 512 {
+            return Err(LINUX_EINVAL);
+        }
+        let mut val = Vec::new();
+        val.resize(val_size as usize, 0);
+        unsafe {
+            core::ptr::copy_nonoverlapping(val_ptr as *const u8, val.as_mut_ptr(), val.len());
+        }
+        Ok(val)
+    }
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         let cmd = ctx.args[0];
-        if cmd == BPF_OBJ_GET {
-            let fd = vfs_syscalls::open(b"/dev/null\0".as_ptr() as *const c_char, libc::O_RDWR, 0);
-            if fd >= 0 {
-                return fd as usize;
+        let attr_ptr = ctx.args[1] as *const u8;
+        let attr_size = ctx.args[2];
+        if attr_ptr.is_null() || attr_size < 4 {
+            return LINUX_EINVAL as usize;
+        }
+        let pid = current_fs_pid();
+        match cmd {
+            BPF_OBJ_GET => {
+                if attr_size < 8 {
+                    return LINUX_EINVAL as usize;
+                }
+                let path_ptr = unsafe { read_u64_at(attr_ptr, 0) } as *const c_char;
+                if path_ptr.is_null() {
+                    return LINUX_EFAULT as usize;
+                }
+                let Ok(path_str) = (unsafe { CStr::from_ptr(path_ptr) }).to_str() else {
+                    return LINUX_EINVAL as usize;
+                };
+                if !is_supported_bpf_path(path_str) {
+                    log::info!("[bpf] OBJ_GET {} -> -ENOSYS", path_str);
+                    return LINUX_ENOSYS as usize;
+                }
+                let fd = vfs_syscalls::open(b"/dev/null\0".as_ptr() as *const c_char, libc::O_RDWR, 0);
+                if fd < 0 {
+                    return fd as usize;
+                }
+                let mut state = BPF_STATE.irqsave_lock();
+                if !state.objects.contains_key(path_str) {
+                    let id = state.next_id;
+                    state.next_id = state.next_id.wrapping_add(1).max(1);
+                    let short = short_obj_name(path_str);
+                    let obj = if path_str.rsplit('/').next().unwrap_or("").starts_with("prog_") {
+                        BpfObject::Prog {
+                            id,
+                            name: short,
+                            prog_type: BPF_PROG_TYPE_SCHED_CLS,
+                        }
+                    } else {
+                        let (map_type, key_size, value_size, max_entries) =
+                            map_spec_for_path(path_str);
+                        BpfObject::Map {
+                            id,
+                            name: short,
+                            map_type,
+                            key_size,
+                            value_size,
+                            max_entries,
+                            entries: BTreeMap::new(),
+                        }
+                    };
+                    state.objects.insert(String::from(path_str), obj);
+                }
+                state.fds.insert((pid, fd), String::from(path_str));
+                drop(state);
+                log::info!("[bpf] OBJ_GET {} -> fd={}", path_str, fd);
+                fd as usize
+            }
+            BPF_OBJ_GET_INFO_BY_FD => {
+                if attr_size < 16 {
+                    return LINUX_EINVAL as usize;
+                }
+                let bpf_fd = unsafe { read_u32_at(attr_ptr, 0) } as i32;
+                let info_len = unsafe { read_u32_at(attr_ptr, 4) } as usize;
+                let info_ptr = unsafe { read_u64_at(attr_ptr, 8) } as *mut u8;
+                if info_ptr.is_null() {
+                    return LINUX_EFAULT as usize;
+                }
+                let state = BPF_STATE.irqsave_lock();
+                let Some(path) = state.fds.get(&(pid, bpf_fd)) else {
+                    return LINUX_EBADF as usize;
+                };
+                let Some(obj) = state.objects.get(path) else {
+                    return LINUX_EBADF as usize;
+                };
+                unsafe {
+                    core::ptr::write_bytes(info_ptr, 0, info_len);
+                }
+                match obj {
+                    BpfObject::Map {
+                        id,
+                        name,
+                        map_type,
+                        key_size,
+                        value_size,
+                        max_entries,
+                        ..
+                    } => {
+                        unsafe {
+                            if info_len >= 4 {
+                                write_u32_at(info_ptr, 0, *map_type);
+                            }
+                            if info_len >= 8 {
+                                write_u32_at(info_ptr, 4, *id);
+                            }
+                            if info_len >= 12 {
+                                write_u32_at(info_ptr, 8, *key_size);
+                            }
+                            if info_len >= 16 {
+                                write_u32_at(info_ptr, 12, *value_size);
+                            }
+                            if info_len >= 20 {
+                                write_u32_at(info_ptr, 16, *max_entries);
+                            }
+                            if info_len >= 24 + 16 {
+                                let bytes = name.as_bytes();
+                                let n = bytes.len().min(15);
+                                core::ptr::copy_nonoverlapping(bytes.as_ptr(), info_ptr.add(24), n);
+                            }
+                        }
+                        0
+                    }
+                    BpfObject::Prog { id, prog_type, .. } => {
+                        unsafe {
+                            if info_len >= 4 {
+                                write_u32_at(info_ptr, 0, *prog_type);
+                            }
+                            if info_len >= 8 {
+                                write_u32_at(info_ptr, 4, *id);
+                            }
+                        }
+                        0
+                    }
+                }
+            }
+            BPF_MAP_LOOKUP_ELEM => {
+                if attr_size < 24 {
+                    return LINUX_EINVAL as usize;
+                }
+                let map_fd = unsafe { read_u32_at(attr_ptr, 0) } as i32;
+                let key_ptr = unsafe { read_u64_at(attr_ptr, 8) };
+                let val_ptr = unsafe { read_u64_at(attr_ptr, 16) };
+                let state = BPF_STATE.irqsave_lock();
+                let Some(path) = state.fds.get(&(pid, map_fd)) else {
+                    return LINUX_EBADF as usize;
+                };
+                let Some(BpfObject::Map {
+                    key_size,
+                    value_size,
+                    entries,
+                    ..
+                }) = state.objects.get(path)
+                else {
+                    return LINUX_EINVAL as usize;
+                };
+                let key = match read_user_key(key_ptr, *key_size) {
+                    Ok(k) => k,
+                    Err(e) => return e as usize,
+                };
+                if val_ptr == 0 {
+                    return LINUX_EFAULT as usize;
+                }
+                let Some(val) = entries.get(&key) else {
+                    return LINUX_ENOENT as usize;
+                };
+                let n = val.len().min(*value_size as usize);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(val.as_ptr(), val_ptr as *mut u8, n);
+                }
+                0
+            }
+            BPF_MAP_UPDATE_ELEM => {
+                if attr_size < 32 {
+                    return LINUX_EINVAL as usize;
+                }
+                let map_fd = unsafe { read_u32_at(attr_ptr, 0) } as i32;
+                let key_ptr = unsafe { read_u64_at(attr_ptr, 8) };
+                let val_ptr = unsafe { read_u64_at(attr_ptr, 16) };
+                let flags = unsafe { read_u64_at(attr_ptr, 24) };
+                let mut state = BPF_STATE.irqsave_lock();
+                let Some(path) = state.fds.get(&(pid, map_fd)).cloned() else {
+                    return LINUX_EBADF as usize;
+                };
+                let Some(BpfObject::Map {
+                    key_size,
+                    value_size,
+                    max_entries,
+                    entries,
+                    ..
+                }) = state.objects.get_mut(&path)
+                else {
+                    return LINUX_EINVAL as usize;
+                };
+                let key = match read_user_key(key_ptr, *key_size) {
+                    Ok(k) => k,
+                    Err(e) => return e as usize,
+                };
+                let val = match read_user_val(val_ptr, *value_size) {
+                    Ok(v) => v,
+                    Err(e) => return e as usize,
+                };
+                let exists = entries.contains_key(&key);
+                if (flags & BPF_NOEXIST) != 0 && exists {
+                    return LINUX_EEXIST as usize;
+                }
+                if (flags & BPF_EXIST) != 0 && !exists {
+                    return LINUX_ENOENT as usize;
+                }
+                if !exists && entries.len() >= *max_entries as usize {
+                    return (-7isize) as usize; // E2BIG
+                }
+                entries.insert(key, val);
+                0
+            }
+            BPF_MAP_DELETE_ELEM => {
+                if attr_size < 16 {
+                    return LINUX_EINVAL as usize;
+                }
+                let map_fd = unsafe { read_u32_at(attr_ptr, 0) } as i32;
+                let key_ptr = unsafe { read_u64_at(attr_ptr, 8) };
+                let mut state = BPF_STATE.irqsave_lock();
+                let Some(path) = state.fds.get(&(pid, map_fd)).cloned() else {
+                    return LINUX_EBADF as usize;
+                };
+                let Some(BpfObject::Map {
+                    key_size, entries, ..
+                }) = state.objects.get_mut(&path)
+                else {
+                    return LINUX_EINVAL as usize;
+                };
+                let key = match read_user_key(key_ptr, *key_size) {
+                    Ok(k) => k,
+                    Err(e) => return e as usize,
+                };
+                if entries.remove(&key).is_none() {
+                    return LINUX_ENOENT as usize;
+                }
+                0
+            }
+            BPF_MAP_GET_NEXT_KEY => {
+                if attr_size < 24 {
+                    return LINUX_EINVAL as usize;
+                }
+                let map_fd = unsafe { read_u32_at(attr_ptr, 0) } as i32;
+                let key_ptr = unsafe { read_u64_at(attr_ptr, 8) };
+                let next_key_ptr = unsafe { read_u64_at(attr_ptr, 16) };
+                if next_key_ptr == 0 {
+                    return LINUX_EFAULT as usize;
+                }
+                let state = BPF_STATE.irqsave_lock();
+                let Some(path) = state.fds.get(&(pid, map_fd)) else {
+                    return LINUX_EBADF as usize;
+                };
+                let Some(BpfObject::Map {
+                    key_size, entries, ..
+                }) = state.objects.get(path)
+                else {
+                    return LINUX_EINVAL as usize;
+                };
+                let next = if key_ptr == 0 {
+                    entries.keys().next()
+                } else {
+                    let key = match read_user_key(key_ptr, *key_size) {
+                        Ok(k) => k,
+                        Err(e) => return e as usize,
+                    };
+                    if entries.contains_key(&key) {
+                        entries
+                            .range::<Vec<u8>, _>((
+                                core::ops::Bound::Excluded(&key),
+                                core::ops::Bound::Unbounded,
+                            ))
+                            .next()
+                            .map(|(k, _)| k)
+                    } else {
+                        entries.keys().next()
+                    }
+                };
+                let Some(next_key) = next else {
+                    return LINUX_ENOENT as usize;
+                };
+                let n = next_key.len().min(*key_size as usize);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(next_key.as_ptr(), next_key_ptr as *mut u8, n);
+                }
+                0
+            }
+            _ => {
+                log::info!("[bpf] unhandled cmd={} size={} -> -ENOSYS", cmd, attr_size);
+                LINUX_ENOSYS as usize
             }
         }
-        LINUX_ENOSYS as usize
     }
 }
 

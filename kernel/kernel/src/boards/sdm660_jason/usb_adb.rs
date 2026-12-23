@@ -12,6 +12,7 @@ fn barrier() {
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
 }
 pub fn reboot_to_fastboot() -> ! {
+    crate::vfs::unmount_cache_rw_for_reboot();
     unsafe { write_volatile(IMEM_RESTART_REASON_VIRT as *mut u32, 0x7766_5500) }
     barrier();
     psci::system_reset(0x8400_0000)
@@ -777,6 +778,7 @@ impl Session {
                     if self.service == AdbService::RebootBootloader {
                         reboot_to_fastboot()
                     }
+                    crate::vfs::unmount_cache_rw_for_reboot();
                     unsafe { write_volatile(IMEM_RESTART_REASON_VIRT as *mut u32, 0) }
                     barrier();
                     psci::system_reset(0x8400_0000)

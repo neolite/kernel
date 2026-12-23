@@ -294,6 +294,21 @@ impl Ext4FileSystem {
     }
 
     #[cfg(target_board = "sdm660_jason")]
+    pub(super) fn count_dir_entries(&self, inode: &alloc::sync::Arc<dyn InodeOps>) -> usize {
+        let Some(ext4_inode) = inode.downcast_ref::<Ext4Inode>() else {
+            return 0;
+        };
+        match self
+            .core
+            .lock()
+            .read_directory(ext4_inode.number, DirectoryCursor::Start, 1024)
+        {
+            Ok(entries) => entries.len().saturating_sub(2),
+            Err(_) => 0,
+        }
+    }
+
+    #[cfg(target_board = "sdm660_jason")]
     pub(super) fn log_root_entries(&self) {
         use crate::boards::sdhci::append_log;
         let entries = self
@@ -650,6 +665,9 @@ impl InodeOps for Ext4Inode {
             Self::file_name(new_name)?,
             RenameOptions::REPLACE,
         )?;
+        if !fs.readonly {
+            let _ = fs.sync();
+        }
         Ok(())
     }
 

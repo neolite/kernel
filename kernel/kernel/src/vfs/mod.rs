@@ -82,6 +82,32 @@ fn ensure_directory(
 }
 
 #[cfg(target_board = "sdm660_jason")]
+static CACHE_RW_FS: crate::sync::SpinLock<Option<alloc::sync::Arc<ext4::Ext4FileSystem>>> =
+    crate::sync::SpinLock::new(None);
+
+#[cfg(target_board = "sdm660_jason")]
+pub fn sync_cache_rw() {
+    let fs = CACHE_RW_FS.irqsave_lock().clone();
+    if let Some(fs) = fs {
+        let _ = fs.sync();
+    }
+}
+
+#[cfg(target_board = "sdm660_jason")]
+pub fn unmount_cache_rw_for_reboot() {
+    use crate::boards::sdhci::append_log;
+    let fs = CACHE_RW_FS.irqsave_lock().take();
+    if let Some(fs) = fs {
+        let s = fs.sync();
+        let u = fs.unmount();
+        append_log(format_args!(
+            "[cache-rw] reboot flush: sync={:?} unmount={:?}",
+            s, u
+        ));
+    }
+}
+
+#[cfg(target_board = "sdm660_jason")]
 pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
     use crate::boards::sdhci::append_log;
 
@@ -133,9 +159,18 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
                                     let pc_ok = pc_res.is_ok();
                                     cache_rw_ready = rc_ok && pc_ok;
                                     let _ = cache_fs.sync();
+                                    let rc_n = bc
+                                        .lookup("resource-cache")
+                                        .map(|d| cache_fs.count_dir_entries(d.inode()))
+                                        .unwrap_or(0);
+                                    let pc_n = bc
+                                        .lookup("package_cache")
+                                        .map(|d| cache_fs.count_dir_entries(d.inode()))
+                                        .unwrap_or(0);
+                                    *CACHE_RW_FS.irqsave_lock() = Some(cache_fs.clone());
                                     append_log(format_args!(
-                                        "[cache-rw] blueos_cache ready: resource-cache={:?} package_cache={:?}",
-                                        rc_res, pc_res
+                                        "[cache-rw] blueos_cache ready: resource-cache={:?} ({} entries) package_cache={:?} ({} entries)",
+                                        rc_res, rc_n, pc_res, pc_n
                                     ));
                                 }
                                 Err(err) => append_log(format_args!("[cache-rw] lookup blueos_cache failed: {:?}", err)),
