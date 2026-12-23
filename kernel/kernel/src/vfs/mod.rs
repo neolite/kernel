@@ -141,24 +141,32 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
                 }
             }
         }
-        let name = "com.android.i18n";
-        match apex::mount_apex_ext4(
-            root,
-            &apex_dir,
-            name,
-            "/system_ro/system/apex/com.android.i18n.apex",
-        ) {
-            Ok(()) => append_log(format_args!("[apex] mounted /apex/{} read-only", name)),
-            Err(err) => append_log(format_args!("[apex] {} mount failed: {:?}", name, err)),
-        }
-        for apex_name in [
-            "com.android.art",
-            "com.android.conscrypt",
-            "com.android.os.statsd",
-            "com.android.tzdata",
+        for (name, extension) in [
+            ("com.android.i18n", "apex"),
+            ("com.android.os.statsd", "apex"),
+            ("com.android.tzdata", "apex"),
+            ("com.android.sdkext", "apex"),
+            ("com.android.btservices", "apex"),
+            ("com.android.art", "capex"),
+            ("com.android.conscrypt", "capex"),
+            ("com.android.configinfrastructure", "capex"),
+            ("com.android.permission", "capex"),
+            ("com.android.scheduling", "capex"),
+            ("com.android.ipsec", "capex"),
+            ("com.android.appsearch", "capex"),
+            ("com.android.media", "capex"),
+            ("com.android.mediaprovider", "capex"),
+            ("com.android.wifi", "capex"),
+            ("com.android.tethering", "capex"),
+            ("com.android.adservices", "capex"),
+            ("com.android.ondevicepersonalization", "capex"),
+            ("com.android.uwb", "capex"),
         ] {
-            let target = alloc::format!("/system_ro/bootstrap-apex/{}", apex_name);
-            let _ = apex_dir.new_symlink(apex_name, &target);
+            let path = alloc::format!("/system_ro/system/apex/{}.{}", name, extension);
+            match apex::mount_apex_ext4(root, &apex_dir, name, &path) {
+                Ok(()) => append_log(format_args!("[apex] mounted /apex/{} read-only", name)),
+                Err(err) => append_log(format_args!("[apex] {} mount failed: {:?}", name, err)),
+            }
         }
     }
 
