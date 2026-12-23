@@ -79,7 +79,37 @@ pub fn init() -> Result<(), Error> {
                 let _ = mnt.create("asec", InodeFileType::Directory, InodeMode::from(0o755));
             }
             let _ = root_inode.create("sdcard", InodeFileType::Directory, InodeMode::from(0o777));
-            let _ = root_inode.create("linkerconfig", InodeFileType::Directory, InodeMode::from(0o755));
+            if let Ok(lc) = root_inode.create("linkerconfig", InodeFileType::Directory, InodeMode::from(0o755)) {
+                const LD_CONFIG: &[u8] = concat!(
+                    "dir.system = /system/bin/\n",
+                    "dir.system = /system/xbin/\n",
+                    "dir.system = /vendor/bin/\n",
+                    "dir.system = /apex/com.android.art/bin/\n",
+                    "\n",
+                    "[system]\n",
+                    "additional.namespaces = system,sphal,vndk,runtime,art\n",
+                    "namespace.default.isolated = false\n",
+                    "namespace.default.search.paths = /system/lib64:/system/lib64/bootstrap:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system_ext/lib64:/product/lib64:/apex/com.android.art/lib64:/apex/com.android.adbd/lib64:/apex/com.android.i18n/lib64:/apex/com.android.os.statsd/lib64:/apex/com.android.conscrypt/lib64:/tmp\n",
+                    "namespace.system.isolated = false\n",
+                    "namespace.system.visible = true\n",
+                    "namespace.system.search.paths = /system/lib64:/system/lib64/bootstrap:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system_ext/lib64:/product/lib64:/apex/com.android.art/lib64:/apex/com.android.adbd/lib64:/apex/com.android.i18n/lib64:/apex/com.android.os.statsd/lib64:/apex/com.android.conscrypt/lib64:/tmp\n",
+                    "namespace.sphal.isolated = false\n",
+                    "namespace.sphal.visible = true\n",
+                    "namespace.sphal.search.paths = /vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/lib64:/tmp\n",
+                    "namespace.vndk.isolated = false\n",
+                    "namespace.vndk.visible = true\n",
+                    "namespace.vndk.search.paths = /system/lib64:/vendor/lib64:/tmp\n",
+                    "namespace.runtime.isolated = false\n",
+                    "namespace.runtime.visible = true\n",
+                    "namespace.runtime.search.paths = /apex/com.android.runtime/lib64/bionic:/system/lib64/bootstrap:/system/lib64\n",
+                    "namespace.art.isolated = false\n",
+                    "namespace.art.visible = true\n",
+                    "namespace.art.search.paths = /apex/com.android.art/lib64:/apex/com.android.adbd/lib64:/apex/com.android.i18n/lib64:/system/lib64\n",
+                ).as_bytes();
+                if let Ok(f) = lc.create("ld.config.txt", InodeFileType::Regular, InodeMode::from(0o644)) {
+                    let _ = f.write_at(0, LD_CONFIG, false);
+                }
+            }
             crate::kearly_println!(
                 "[INITRAMFS] POPULATED /sbin/init ({}B) + /bin/busybox ({}B) + RAM /data IN TMPFS",
                 JASON_INIT_ELF.len(),
