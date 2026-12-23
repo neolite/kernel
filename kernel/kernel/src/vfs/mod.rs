@@ -108,26 +108,40 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
     let mut cache_rw_ready = false;
     match ext4::Ext4FileSystem::new("emmc-cache") {
         Ok(cache_fs) => {
-            if ensure_directory(root, "cache_rw", InodeMode::from(0o755)).is_ok() {
+            if let Err(err) = ensure_directory(root, "cache_rw", InodeMode::from(0o755)) {
+                append_log(format_args!("[cache-rw] mkdir /cache_rw failed: {:?}", err));
+            } else {
                 let point = Dcache::new(cache_fs.root_inode(), String::from("cache_rw"), root.get_weak_ref());
-                if point.mount(cache_fs.clone()).is_ok() {
+                if let Err(err) = point.mount(cache_fs.clone()) {
+                    append_log(format_args!("[cache-rw] mount /cache_rw failed: {:?}", err));
+                } else {
                     let info = cache_fs.fs_info();
                     append_log(format_args!(
                         "[cache-rw] mounted emmc-cache RW at /cache_rw (free={} MiB)",
                         (info.bavail as u64 * info.bsize as u64) / (1024 * 1024)
                     ));
-                    if let Ok(cache_rw) = root.lookup("cache_rw") {
-                        let _ = ensure_directory(&cache_rw, "blueos_cache", InodeMode::from(0o777));
-                        if let Ok(bc) = cache_rw.lookup("blueos_cache") {
-                            let rc_ok = ensure_directory(&bc, "resource-cache", InodeMode::from(0o777)).is_ok();
-                            let pc_ok = ensure_directory(&bc, "package_cache", InodeMode::from(0o775)).is_ok();
-                            cache_rw_ready = rc_ok && pc_ok;
-                            let _ = cache_fs.sync();
-                            append_log(format_args!(
-                                "[cache-rw] blueos_cache ready: resource-cache={} package_cache={}",
-                                rc_ok, pc_ok
-                            ));
+                    match root.lookup("cache_rw") {
+                        Ok(cache_rw) => {
+                            if let Err(err) = ensure_directory(&cache_rw, "blueos_cache", InodeMode::from(0o777)) {
+                                append_log(format_args!("[cache-rw] mkdir blueos_cache failed: {:?}", err));
+                            }
+                            match cache_rw.lookup("blueos_cache") {
+                                Ok(bc) => {
+                                    let rc_res = ensure_directory(&bc, "resource-cache", InodeMode::from(0o777));
+                                    let pc_res = ensure_directory(&bc, "package_cache", InodeMode::from(0o775));
+                                    let rc_ok = rc_res.is_ok();
+                                    let pc_ok = pc_res.is_ok();
+                                    cache_rw_ready = rc_ok && pc_ok;
+                                    let _ = cache_fs.sync();
+                                    append_log(format_args!(
+                                        "[cache-rw] blueos_cache ready: resource-cache={:?} package_cache={:?}",
+                                        rc_res, pc_res
+                                    ));
+                                }
+                                Err(err) => append_log(format_args!("[cache-rw] lookup blueos_cache failed: {:?}", err)),
+                            }
                         }
+                        Err(err) => append_log(format_args!("[cache-rw] lookup /cache_rw failed: {:?}", err)),
                     }
                 }
             }
@@ -145,6 +159,29 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
             append_log(format_args!("[cache-rw] linked /data/resource-cache & /data/system/package_cache -> /cache_rw/blueos_cache"));
         } else {
             let _ = ensure_directory(&data_dir, "resource-cache", InodeMode::from(0o777));
+        }
+    }
+    // Probe LineageOS framework jar locations for SYSTEMSERVERCLASSPATH.
+    for p in [
+        "system/framework/org.lineageos.platform.jar",
+        "system/framework/org.lineageos.platform.internal.jar",
+        "system/system_ext/framework/org.lineageos.platform.jar",
+        "system/system_ext/framework/org.lineageos.platform.internal.jar",
+        "system/system_ext/framework/lineage-framework.jar",
+    ] {
+        let mut cur = fs.root_inode();
+        let mut ok = true;
+        for part in p.split('/') {
+            match cur.lookup(part) {
+                Ok(next) => cur = next,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            append_log(format_args!("[lineage-jar] FOUND /system_ro/{}", p));
         }
     }
 

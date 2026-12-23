@@ -66,13 +66,19 @@ struct Ext4BlockDevice {
 }
 
 impl Ext4BlockDevice {
-    fn new(device: Arc<dyn Device>, readonly: bool) -> Result<Self, Error> {
+    fn new(device: Arc<dyn Device>, readonly: bool, slots: usize) -> Result<Self, Error> {
         let sector_size = u32::from(device.sector_size().map_err(|_| code::EIO)?);
         let sector_count = device.capacity().map_err(|_| code::EIO)?;
         if sector_size == 0 {
             return Err(code::EINVAL);
         }
-        let slots = if readonly { 1024 } else { BLOCK_CACHE_SLOTS };
+        let slots = if slots > 0 {
+            slots
+        } else if readonly {
+            256
+        } else {
+            BLOCK_CACHE_SLOTS
+        };
         let mut cache_tags = alloc::vec::Vec::new();
         let mut cache_data = alloc::vec::Vec::new();
         cache_tags
@@ -243,14 +249,28 @@ impl Ext4FileSystem {
         let device = DeviceManager::get()
             .get_block_device(device_name)
             .ok_or(code::ENODEV)?;
-        Self::mount_device(device, options)
+        let slots = match device_name {
+            "emmc-system" => 8192, // 32 MiB read cache for APK scanning
+            "emmc-vendor" => 4096, // 16 MiB read cache
+            "emmc-cache" => 8192,  // 32 MiB write-through cache
+            _ => 0,
+        };
+        Self::mount_device_with_slots(device, options, slots)
     }
 
     pub(super) fn mount_device(
         device: Arc<dyn Device>,
         options: MountOptions,
     ) -> Result<Arc<Self>, Error> {
-        let device = Ext4BlockDevice::new(device, options.readonly)?;
+        Self::mount_device_with_slots(device, options, 256)
+    }
+
+    fn mount_device_with_slots(
+        device: Arc<dyn Device>,
+        options: MountOptions,
+        slots: usize,
+    ) -> Result<Arc<Self>, Error> {
+        let device = Ext4BlockDevice::new(device, options.readonly, slots)?;
         let services = MountServices::new(Ext4Clock, (), NoopObserver);
         let mut core = Ext4::mount(device, services, options).map_err(ext4_error)?;
         let root_info = core.inode(core.root_inode()).map_err(ext4_error)?;
