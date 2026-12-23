@@ -242,7 +242,7 @@ fn emmc_read_only() {
     if matches!(cmd, 24 | 25 | 27 | 28 | 29 | 35 | 36 | 38 | 42 | 56) {
         assert!(!gpt::allowed(cmd));
     }
-    assert_eq!(gpt::allowed(cmd), matches!(cmd,0..=3|7|13|16..=17));
+    assert_eq!(gpt::allowed(cmd), matches!(cmd,0..=3|7|13|16..=18));
 }
 
 #[kani::proof]

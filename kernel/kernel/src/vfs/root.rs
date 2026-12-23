@@ -83,7 +83,13 @@ pub fn init() -> Result<(), Error> {
             }
             for per_user in ["user", "user_de", "system_ce", "system_de", "vendor_ce", "vendor_de", "misc_ce", "misc_de", "media"] {
                 if let Ok(d) = data.create(per_user, InodeFileType::Directory, InodeMode::from(0o771)) {
-                    let _ = d.create("0", InodeFileType::Directory, InodeMode::from(0o771));
+                    if let Ok(u0) = d.create("0", InodeFileType::Directory, InodeMode::from(0o771)) {
+                        if per_user == "user_de" {
+                            if let Ok(sp) = u0.create("com.android.providers.settings", InodeFileType::Directory, InodeMode::from(0o771)) {
+                                let _ = sp.create("databases", InodeFileType::Directory, InodeMode::from(0o771));
+                            }
+                        }
+                    }
                 }
             }
             let _ = data.create_symlink("data", "/data/user/0", InodeMode::from(0o777));

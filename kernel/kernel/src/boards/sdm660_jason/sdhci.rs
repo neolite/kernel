@@ -19,6 +19,8 @@ static CONTROLLER: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
 static VENDOR_SLICE: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
 static CACHE_SLICE: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
 static LOG_LOCK: SpinLock<()> = SpinLock::new(());
+static USE_CMD18: AtomicBool = AtomicBool::new(true);
+static LOGGED_CMD18_OK: AtomicBool = AtomicBool::new(false);
 
 const LOG_CAP: usize = 8192;
 static mut LOG_BUF: [u8; LOG_CAP] = [0; LOG_CAP];
@@ -77,8 +79,10 @@ pub fn dump_saved_log() {
 type Result<T> = core::result::Result<T, &'static str>;
 const BLOCK: usize = 0x04;
 const ONE_SECTOR: u32 = (1 << 16) | 512;
+const MAX_MULTI_SECTORS: usize = 64; // 32 KiB per CMD18 transaction
 const MODE_CMD: usize = 0x0c;
 const READ_COUNTED: u32 = (1 << 4) | (1 << 1) | 1; // READ | BLK_CNT_EN | DMA_EN
+const READ_MULTI_AUTO12: u32 = (1 << 5) | (1 << 4) | (1 << 2) | (1 << 1) | 1; // MULTI | READ | AUTO_CMD12 | BLK_CNT_EN | DMA_EN
 const WRITE_COUNTED: u32 = (1 << 1) | 1; // BLK_CNT_EN | DMA_EN (DATA_OUT)
 const HOST_CTRL: usize = 0x28;
 const DMA_SEL: u8 = 0x18;
@@ -99,7 +103,7 @@ const ADMA_LO: usize = 0x58;
 const ADMA_HI: usize = 0x5c;
 const ADMA64: u8 = 0x18;
 const DATA_OFFSET: usize = 0x100;
-const _: () = assert!(DATA_OFFSET + 512 <= SDHCI_DMA_SIZE);
+const _: () = assert!(DATA_OFFSET + MAX_MULTI_SECTORS * 512 <= SDHCI_DMA_SIZE);
 const ERRORS: u32 = 0x07ff_8000;
 const EVENTS: u32 = ERRORS | DONE | TRANSFER;
 const SW_RESET: usize = 0x2f;
@@ -209,24 +213,34 @@ fn power_on() -> Result<()> {
 }
 
 fn command(cmd: u8, arg: u32) -> Result<u32> {
+    command_data(cmd, arg, 1)
+}
+
+fn command_data(cmd: u8, arg: u32, sectors: usize) -> Result<u32> {
     if !gpt::allowed(cmd) && !gpt::allowed_write_lba(cmd, arg, *CACHE_SLICE.lock()) {
         return Err("forbidden command");
     }
     let flags: u32 = match cmd {
         0 => 0,
-        1 => 2,          // R3
-        2 => 9,          // R2
-        7 => 0x1b,       // R1b
-        17 | 24 => 0x3a, // R1 with data
+        1 => 2,               // R3
+        2 => 9,               // R2
+        7 => 0x1b,            // R1b
+        17 | 18 | 24 => 0x3a, // R1 with data
         _ => 0x1a,
     };
     wait(STATE, 3, 0, "inhibit timeout")?;
     write(IRQ, EVENTS);
-    let mode = if cmd == 17 || cmd == 24 {
+    let mode = if cmd == 17 || cmd == 18 || cmd == 24 {
+        let count = if cmd == 18 { sectors } else { 1 };
+        if count == 0 || count > MAX_MULTI_SECTORS {
+            return Err("invalid sector count");
+        }
+        let byte_len = (count * 512) as u32;
+        let blk_reg = ((count as u32) << 16) | 512;
         // SDHCI v3 ADMA64: 12-byte little-endian descriptor, then padding.
         // VALID | END | TRAN, with a byte length in the upper halfword.
         let addr = SDHCI_DMA_PHYS + DATA_OFFSET;
-        let desc = [0x0200_0023, addr as u32, (addr >> 32) as u32, 0];
+        let desc = [(byte_len << 16) | 0x23, addr as u32, (addr >> 32) as u32, 0];
         for (i, word) in desc.into_iter().enumerate() {
             unsafe { core::ptr::write_volatile((SDHCI_DMA_VIRT + 4 * i) as *mut u32, word) };
         }
@@ -234,20 +248,24 @@ fn command(cmd: u8, arg: u32) -> Result<u32> {
         write8(HOST_CTRL, (byte(HOST_CTRL) & !DMA_SEL) | ADMA64);
         write(ADMA_LO, SDHCI_DMA_PHYS as u32);
         write(ADMA_HI, (SDHCI_DMA_PHYS >> 32) as u32);
-        write(BLOCK, ONE_SECTOR);
+        write(BLOCK, blk_reg);
         let blk = reg(BLOCK);
         let host = byte(HOST_CTRL);
-        let invalid = blk != ONE_SECTOR
+        let invalid = blk != blk_reg
             || host & DMA_SEL != ADMA64
             || reg(ADMA_LO) != SDHCI_DMA_PHYS as u32
             || reg(ADMA_HI) != (SDHCI_DMA_PHYS >> 32) as u32;
-        if arg == 0 || invalid {
+        if (cmd != 18 && arg == 0) || invalid {
             emmc_log!("[eMMC] ADMA64 BLK={:08x} H1={:02x}", blk, host);
         }
         if invalid {
             return Err("ADMA64 setup readback");
         }
-        if cmd == 17 { READ_COUNTED } else { WRITE_COUNTED }
+        match cmd {
+            17 => READ_COUNTED,
+            18 => READ_MULTI_AUTO12,
+            _ => WRITE_COUNTED,
+        }
     } else {
         0
     };
@@ -393,6 +411,78 @@ fn block(lba: u32, data: &mut Sector) -> Result<()> {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     write(IRQ, TRANSFER);
+    Ok(())
+}
+
+fn multi_blocks(lba: u32, dst: &mut [u8]) -> Result<()> {
+    let sectors = dst.len() / 512;
+    let transfer = command_data(18, lba, sectors)
+        .and_then(|_| wait(IRQ, TRANSFER, TRANSFER, "CMD18 transfer timeout"))
+        .and_then(|_| {
+            if half(0x3c) != 0 {
+                Err(failure("auto CMD12 error"))
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(reason) = transfer {
+        emmc_log!("CMD18 LBA={} n={} ADMA_ERR={:02x}", lba, sectors, byte(ADMA_ERR));
+        reset_lines();
+        return Err(reason);
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    for (i, chunk) in dst.chunks_exact_mut(4).enumerate() {
+        let addr = SDHCI_DMA_VIRT + DATA_OFFSET + 4 * i;
+        let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    write(IRQ, TRANSFER);
+    Ok(())
+}
+
+fn read_multi_locked(lba: u32, dst: &mut [u8]) -> Result<()> {
+    let _guard = CONTROLLER.lock();
+    with_events(|| multi_blocks(lba, dst))
+}
+
+fn read_blocks_range(first: u32, buf: &mut [u8]) -> core::result::Result<(), EmmcBlockError> {
+    let mut off = 0usize;
+    let total_sectors = buf.len() / 512;
+    while off < total_sectors {
+        let remain = total_sectors - off;
+        let n = remain.min(MAX_MULTI_SECTORS);
+        let lba = first + off as u32;
+        let dst = &mut buf[off * 512..(off + n) * 512];
+        if n >= 2 && USE_CMD18.load(Ordering::Acquire) {
+            match read_multi_locked(lba, dst) {
+                Ok(()) => {
+                    if !LOGGED_CMD18_OK.swap(true, Ordering::AcqRel) {
+                        emmc_log!("[eMMC] CMD18 multi-block active (first n={} LBA={})", n, lba);
+                    }
+                    off += n;
+                    continue;
+                }
+                Err(reason) => {
+                    USE_CMD18.store(false, Ordering::Release);
+                    emmc_log!(
+                        "[eMMC] CMD18 LBA={} n={} failed ({}) -> fallback CMD17",
+                        lba,
+                        n,
+                        reason
+                    );
+                }
+            }
+        }
+        for (i, chunk) in dst.chunks_exact_mut(512).enumerate() {
+            let slba = lba + i as u32;
+            let sector = chunk.try_into().map_err(|_| EmmcBlockError::InvalidRange)?;
+            read_sector_locked(slba, sector).map_err(|reason| {
+                emmc_log!("[eMMC] CMD17 LBA={} failed: {}", slba, reason);
+                EmmcBlockError::Read(reason)
+            })?;
+        }
+        off += n;
+    }
     Ok(())
 }
 
@@ -646,15 +736,7 @@ impl BlockDriverOps for EmmcReadOnlyBlock {
             emmc_log!("[eMMC] invalid block={} bytes={}", block_id, buf.len());
             return Err(EmmcBlockError::InvalidRange);
         };
-        for (index, chunk) in buf.chunks_exact_mut(512).enumerate() {
-            let lba = first + index as u32; // translate checked the last LBA
-            let sector = chunk.try_into().map_err(|_| EmmcBlockError::InvalidRange)?;
-            read_sector_locked(lba, sector).map_err(|reason| {
-                emmc_log!("[eMMC] CMD17 LBA={} failed: {}", lba, reason);
-                EmmcBlockError::Read(reason)
-            })?;
-        }
-        Ok(())
+        read_blocks_range(first, buf)
     }
 
     fn write_blocks(
@@ -719,12 +801,7 @@ impl BlockDriverOps for EmmcCacheBlock {
         let Some(first) = first.filter(|_| buf.len() % 512 == 0) else {
             return Err(EmmcBlockError::InvalidRange);
         };
-        for (index, chunk) in buf.chunks_exact_mut(512).enumerate() {
-            let lba = first + index as u32;
-            let sector = chunk.try_into().map_err(|_| EmmcBlockError::InvalidRange)?;
-            read_sector_locked(lba, sector).map_err(EmmcBlockError::Read)?;
-        }
-        Ok(())
+        read_blocks_range(first, buf)
     }
 
     fn write_blocks(

@@ -1,6 +1,6 @@
 //! Allocation-free eMMC probe policy shared verbatim with tools/abi_verify.
 pub fn allowed(cmd: u8) -> bool {
-    matches!(cmd, 0 | 1 | 2 | 3 | 7 | 13 | 16 | 17)
+    matches!(cmd, 0 | 1 | 2 | 3 | 7 | 13 | 16 | 17 | 18)
 }
 
 /// Write policy: CMD24 (single-block write) is ONLY allowed when `lba` falls strictly

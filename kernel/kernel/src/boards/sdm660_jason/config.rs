@@ -46,7 +46,7 @@ pub const MDP_CTL0_START_VIRT: usize =
 pub const SDHCI_DMA_PHYS: usize = 0x9e42_0000;
 pub const SDHCI_DMA_VIRT: usize =
     kernel_phys_to_virt(PhysicalAddress::new(SDHCI_DMA_PHYS)).into_raw();
-pub const SDHCI_DMA_SIZE: usize = 4096;
+pub const SDHCI_DMA_SIZE: usize = 0x10000;
 const _: () = assert!(
     SDHCI_DMA_PHYS >= DWC3_DMA_PHYS + DWC3_DMA_SIZE
         && SDHCI_DMA_PHYS + SDHCI_DMA_SIZE <= 0x9f80_0000
