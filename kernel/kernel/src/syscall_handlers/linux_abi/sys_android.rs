@@ -1373,9 +1373,9 @@ pub mod sys_statfs {
             core::ptr::write_bytes(buf as *mut u8, 0, 120);
             *buf.add(0) = magic;
             *buf.add(1) = 4096; // f_bsize
-            *buf.add(2) = 655360; // f_blocks
-            *buf.add(3) = 200000; // f_bfree
-            *buf.add(4) = 200000; // f_bavail
+            *buf.add(2) = 2_097_152; // f_blocks (8 GiB)
+            *buf.add(3) = 1_500_000; // f_bfree (6 GiB)
+            *buf.add(4) = 1_500_000; // f_bavail (6 GiB)
             *buf.add(5) = 65536; // f_files
             *buf.add(6) = 50000; // f_ffree
             *buf.add(8) = 255; // f_namelen
