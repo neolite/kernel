@@ -456,28 +456,39 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 }
             }
             let trimmed = text.trim();
-            if trimmed.len() >= 4
-                && !trimmed.contains("lowmemorykiller")
-                && !trimmed.contains("lmkd")
-                && !trimmed.contains("camera service")
-                && !trimmed.contains("ice is unavailable")
-                && !trimmed.contains("Failed to set layer")
-                && !trimmed.contains("dirty-image-objects")
-                && !trimmed.contains("Class not found:")
-                && !trimmed.contains("Couldn't find field")
-                && !trimmed.contains("failed to find resource")
-                && !trimmed.contains("failed to parse idmap header")
-                && !trimmed.contains("Read Aconfig default flag value")
-                && trimmed != "AconfigFlags"
-                && !trimmed.contains("CameraManagerGlobal")
-                && trimmed != "media.camera"
-                && trimmed != "SELinux"
-                && !trimmed.contains("SELinux: Could not set context")
-                && !trimmed.contains("Failed recursive restorecon")
-                && !trimmed.contains("Failed to restorecon")
-                && trimmed != "installd"
-                && trimmed != "TENS"
-                && trimmed != "121035042"
+            let is_settings_trace = trimmed.contains("providers.settings");
+            let is_restorecon_err = trimmed.contains("SELinux: Could not set context")
+                || trimmed.contains("Failed recursive restorecon")
+                || trimmed.contains("Failed to restorecon");
+            let show_restorecon = if is_restorecon_err {
+                static RESTORECON_SHOWN: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                RESTORECON_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 10
+            } else {
+                false
+            };
+            if is_settings_trace
+                || show_restorecon
+                || (trimmed.len() >= 4
+                    && !trimmed.contains("lowmemorykiller")
+                    && !trimmed.contains("lmkd")
+                    && !trimmed.contains("camera service")
+                    && !trimmed.contains("ice is unavailable")
+                    && !trimmed.contains("Failed to set layer")
+                    && !trimmed.contains("dirty-image-objects")
+                    && !trimmed.contains("Class not found:")
+                    && !trimmed.contains("Couldn't find field")
+                    && !trimmed.contains("failed to find resource")
+                    && !trimmed.contains("failed to parse idmap header")
+                    && !trimmed.contains("Read Aconfig default flag value")
+                    && trimmed != "AconfigFlags"
+                    && !trimmed.contains("CameraManagerGlobal")
+                    && trimmed != "media.camera"
+                    && trimmed != "SELinux"
+                    && !is_restorecon_err
+                    && trimmed != "installd"
+                    && trimmed != "TENS"
+                    && trimmed != "121035042")
             {
                 log::info!("[logcat] {}", trimmed);
             }

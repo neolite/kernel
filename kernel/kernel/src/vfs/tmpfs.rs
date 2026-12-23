@@ -705,11 +705,19 @@ impl InodeOps for TmpInode {
             if old_name == new_name {
                 return Ok(());
             }
-            if dir.find(new_name).is_some() {
-                return Err(code::EEXIST);
+            let mut replaced = false;
+            if let Some(existing) = dir.find(new_name) {
+                if existing.inner.read().attr.type_() == InodeFileType::Directory {
+                    return Err(code::EEXIST);
+                }
+                dir.remove(new_name);
+                replaced = true;
             }
             dir.remove(old_name);
             dir.insert(new_name, &child);
+            if replaced {
+                inner.dec_size();
+            }
             return Ok(());
         }
 

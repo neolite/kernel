@@ -185,6 +185,13 @@ pub(crate) fn mark_process_killed(pid: i32, sig: i32) {
     CHILDREN.irqsave_lock().exit(pid, 128 + sig, true);
 }
 
+pub(crate) fn clear_killed_pid(pid: i32) {
+    let mut set = KILLED_PIDS.irqsave_lock();
+    if set.remove(&pid) {
+        KILLED_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+}
+
 #[inline]
 pub(crate) fn retire_if_killed() {
     if KILLED_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
@@ -198,11 +205,7 @@ pub(crate) fn retire_if_killed() {
 }
 
 pub(crate) fn register_child(pid: i32) {
-    let mut set = KILLED_PIDS.irqsave_lock();
-    if set.remove(&pid) {
-        KILLED_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
-    }
-    drop(set);
+    clear_killed_pid(pid);
     let child = Child::new(current_pid() as i32, pid);
     let mut table = CHILDREN.irqsave_lock();
     if !table.insert(child) {

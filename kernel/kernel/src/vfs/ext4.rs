@@ -44,12 +44,17 @@ const EXT4_MAGIC: usize = rsext4::EXT4_SUPER_MAGIC as usize;
 
 type Ext4Core = Ext4<Ext4BlockDevice, MountedServices<(), NoopObserver>>;
 
+const REALTIME_EPOCH_SECS: i64 = 1_767_225_600;
+
 struct Ext4Clock;
 
 impl rsext4::Clock for Ext4Clock {
     fn now(&self) -> Ext4Result<Ext4Timestamp> {
         let now = crate::time::now();
-        Ok(Ext4Timestamp::new(now.as_secs() as i64, now.subsec_nanos()))
+        Ok(Ext4Timestamp::new(
+            REALTIME_EPOCH_SECS.saturating_add(now.as_secs() as i64),
+            now.subsec_nanos(),
+        ))
     }
 }
 

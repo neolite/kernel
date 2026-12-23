@@ -53,6 +53,16 @@ impl<S: AsMut<[Option<Child>]>> Wait4Table<S> {
         }
     }
 
+    pub(super) fn exit_signal(&mut self, pid: i32, sig: i32) {
+        for child in self.0.as_mut().iter_mut().flatten() {
+            if child.pid == pid && child.exited.is_none() {
+                child.threads = 0;
+                child.exited = Some(sig & 0x7f);
+                return;
+            }
+        }
+    }
+
     // None requests a blocking retry. A zero result is reserved for WNOHANG.
     pub(super) fn wait(&mut self, parent: i32, pid: i32, nohang: bool) -> Option<(isize, i32)> {
         const LINUX_ECHILD: isize = -10;

@@ -843,13 +843,6 @@ pub mod sys_kill {
             #[cfg(user_mode)]
             if let Some(proc) = target_proc {
                 super::super::sys_unix_sock::unix_on_exit(proc.pid().0 as u32);
-                #[cfg(enable_vfs)]
-                {
-                    let mut fdm = proc.fd_manager().irqsave_lock();
-                    for fd in 3..128 {
-                        let _ = fdm.free_fd(fd);
-                    }
-                }
             }
             #[cfg(enable_process)]
             if crate::process::current_process()
@@ -1824,6 +1817,11 @@ pub mod sys_mkdirat {
             pathname
         };
         let r = crate::syscall_handlers::vfs_syscalls::mkdir(path_ptr, mode as libc::mode_t);
+        if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(path_ptr) }.to_str() {
+            if s.contains("providers.settings") {
+                log::info!("[trace-settings] mkdirat({}) -> {}", s, r);
+            }
+        }
         if r < 0 {
             let mut st = core::mem::MaybeUninit::<crate::syscall_handlers::Stat>::uninit();
             if crate::syscall_handlers::vfs_syscalls::stat(path_ptr, st.as_mut_ptr()) == 0 {
@@ -1862,6 +1860,11 @@ pub mod sys_unlinkat {
         } else {
             crate::syscall_handlers::vfs_syscalls::unlink(path_ptr)
         };
+        if let Ok(s) = unsafe { core::ffi::CStr::from_ptr(path_ptr) }.to_str() {
+            if s.contains("providers.settings") {
+                log::info!("[trace-settings] unlinkat({}, flags=0x{:x}) -> {}", s, flags, r);
+            }
+        }
         if r < 0 {
             return (r as isize) as usize;
         }

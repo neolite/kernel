@@ -10,6 +10,7 @@ use libc::{c_char, c_int, mode_t};
 
 static FD_PATHS: SpinLock<BTreeMap<(u32, i32), String>> = SpinLock::new(BTreeMap::new());
 static PATH_OWNERS: SpinLock<BTreeMap<String, (u32, u32)>> = SpinLock::new(BTreeMap::new());
+static XATTRS: SpinLock<BTreeMap<(String, String), Vec<u8>>> = SpinLock::new(BTreeMap::new());
 
 pub(super) fn resolve_dirfd_path(dirfd: i32, path: &str) -> Option<String> {
     if path.starts_with('/') {
@@ -656,11 +657,175 @@ pub mod sys_fstat {
     }
 }
 
+fn copy_xattr_out(data: &[u8], value: *mut u8, size: usize) -> usize {
+    if size == 0 {
+        return data.len();
+    }
+    if value.is_null() {
+        return LINUX_EFAULT as usize;
+    }
+    if size < data.len() {
+        return (-34isize) as usize; // ERANGE
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), value, data.len());
+    }
+    data.len()
+}
+
+fn default_selinux_label(path_str: &str) -> Option<&'static [u8]> {
+    if path_str == "/apex/com.android.tethering/bin/for-system" {
+        Some(b"u:object_r:system_file:s0\0")
+    } else if path_str == "/apex/com.android.tethering/bin/for-system/clatd" {
+        Some(b"u:object_r:clatd_exec:s0\0")
+    } else if path_str == "/sys/fs/bpf" {
+        Some(b"u:object_r:fs_bpf:s0\0")
+    } else if path_str == "/sys/fs/bpf/net_shared"
+        || path_str.starts_with("/sys/fs/bpf/net_shared/")
+    {
+        Some(b"u:object_r:fs_bpf_net_shared:s0\0")
+    } else if path_str.starts_with("/data/data/")
+        || path_str.starts_with("/data/user/")
+        || path_str.starts_with("/data/user_de/")
+    {
+        Some(b"u:object_r:app_data_file:s0\0")
+    } else if path_str == "/data" || path_str.starts_with("/data/") {
+        Some(b"u:object_r:system_data_file:s0\0")
+    } else {
+        None
+    }
+}
+
+fn store_xattr(path_str: &str, attr_str: &str, value: *const u8, size: usize) -> usize {
+    if size > 512 || (size > 0 && value.is_null()) {
+        return LINUX_EFAULT as usize;
+    }
+    let mut val = Vec::with_capacity(size);
+    if size > 0 {
+        val.resize(size, 0);
+        unsafe {
+            core::ptr::copy_nonoverlapping(value, val.as_mut_ptr(), size);
+        }
+    }
+    XATTRS
+        .irqsave_lock()
+        .insert((String::from(path_str), String::from(attr_str)), val);
+    0
+}
+
+fn fetch_xattr(path_str: &str, attr_str: &str, value: *mut u8, size: usize) -> usize {
+    const LINUX_ENODATA: isize = -61;
+    if let Some(stored) = XATTRS
+        .irqsave_lock()
+        .get(&(String::from(path_str), String::from(attr_str)))
+        .cloned()
+    {
+        return copy_xattr_out(&stored, value, size);
+    }
+    if attr_str == "security.selinux" {
+        if let Some(label) = default_selinux_label(path_str) {
+            return copy_xattr_out(label, value, size);
+        }
+    }
+    LINUX_ENODATA as usize
+}
+
+pub mod sys_lsetxattr {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            pathname,
+            *const c_char,
+            name,
+            *const c_char,
+            value,
+            *const u8,
+            size,
+            usize
+        );
+        if pathname.is_null() || name.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let Ok(path_str) = (unsafe { CStr::from_ptr(pathname) }).to_str() else {
+            return 0;
+        };
+        let Ok(attr_str) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+            return 0;
+        };
+        store_xattr(path_str, attr_str, value, size)
+    }
+}
+
+pub mod sys_fsetxattr {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            fd,
+            i32,
+            name,
+            *const c_char,
+            value,
+            *const u8,
+            size,
+            usize
+        );
+        if name.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let Some(path_str) = lookup_fd_path(fd) else {
+            return 0;
+        };
+        let Ok(attr_str) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+            return 0;
+        };
+        store_xattr(&path_str, attr_str, value, size)
+    }
+}
+
+pub mod sys_fgetxattr {
+    use super::*;
+
+    const LINUX_ENODATA: isize = -61;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            fd,
+            i32,
+            name,
+            *const c_char,
+            value,
+            *mut u8,
+            size,
+            usize
+        );
+        if name.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let Some(path_str) = lookup_fd_path(fd) else {
+            return LINUX_ENODATA as usize;
+        };
+        let Ok(attr_str) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+            return LINUX_ENODATA as usize;
+        };
+        fetch_xattr(&path_str, attr_str, value, size)
+    }
+}
+
 pub mod sys_lgetxattr {
     use super::*;
 
     const LINUX_ENODATA: isize = -61;
-    const LINUX_ERANGE: isize = -34;
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
@@ -685,35 +850,7 @@ pub mod sys_lgetxattr {
         let Ok(attr_str) = (unsafe { CStr::from_ptr(name) }).to_str() else {
             return LINUX_ENODATA as usize;
         };
-        if attr_str != "security.selinux" {
-            return LINUX_ENODATA as usize;
-        }
-        let label: &[u8] = if path_str == "/apex/com.android.tethering/bin/for-system" {
-            b"u:object_r:system_file:s0\0"
-        } else if path_str == "/apex/com.android.tethering/bin/for-system/clatd" {
-            b"u:object_r:clatd_exec:s0\0"
-        } else if path_str == "/sys/fs/bpf" {
-            b"u:object_r:fs_bpf:s0\0"
-        } else if path_str == "/sys/fs/bpf/net_shared"
-            || path_str.starts_with("/sys/fs/bpf/net_shared/")
-        {
-            b"u:object_r:fs_bpf_net_shared:s0\0"
-        } else {
-            return LINUX_ENODATA as usize;
-        };
-        if size == 0 {
-            return label.len();
-        }
-        if value.is_null() {
-            return LINUX_EFAULT as usize;
-        }
-        if size < label.len() {
-            return LINUX_ERANGE as usize;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(label.as_ptr(), value, label.len());
-        }
-        label.len()
+        fetch_xattr(path_str, attr_str, value, size)
     }
 }
 
@@ -1500,6 +1637,13 @@ pub mod sys_statx {
             core::ptr::write_unaligned(statxbuf.add(40) as *mut u64, bk_stat.st_size as u64);
             // stx_blocks (offset 48)
             core::ptr::write_unaligned(statxbuf.add(48) as *mut u64, bk_stat.st_blocks as u64);
+            // stx_atime (offset 64), stx_ctime (offset 96), stx_mtime (offset 112)
+            core::ptr::write_unaligned(statxbuf.add(64) as *mut i64, bk_stat.st_atim.tv_sec as i64);
+            core::ptr::write_unaligned(statxbuf.add(72) as *mut u32, bk_stat.st_atim.tv_nsec as u32);
+            core::ptr::write_unaligned(statxbuf.add(96) as *mut i64, bk_stat.st_ctim.tv_sec as i64);
+            core::ptr::write_unaligned(statxbuf.add(104) as *mut u32, bk_stat.st_ctim.tv_nsec as u32);
+            core::ptr::write_unaligned(statxbuf.add(112) as *mut i64, bk_stat.st_mtim.tv_sec as i64);
+            core::ptr::write_unaligned(statxbuf.add(120) as *mut u32, bk_stat.st_mtim.tv_nsec as u32);
         }
         0
     }
@@ -1601,6 +1745,14 @@ pub mod sys_renameat2 {
         } else {
             newpath
         };
+        let flags = if ctx.nr == 276 { ctx.args[4] as u32 } else { 0 };
+        if (flags & 1) != 0 {
+            // RENAME_NOREPLACE
+            let mut st = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
+            if vfs_syscalls::stat(new_ptr, &mut st) == 0 {
+                return (-17isize) as usize; // EEXIST
+            }
+        }
         if vfs_syscalls::rename(old_ptr, new_ptr) < 0 {
             return LINUX_ENOENT as usize;
         }
