@@ -465,6 +465,15 @@ pub mod sys_openat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
+        if path_str == "/proc/self/exe" {
+            let exe = super::super::sys_android::get_current_exe_path();
+            let nul = alloc::format!("{}\0", exe);
+            let fd = vfs_syscalls::open(nul.as_ptr() as *const c_char, libc::O_RDONLY, 0);
+            if fd >= 0 {
+                record_fd_path(fd, &exe);
+            }
+            return fd as usize;
+        }
         if path_str == "/dev/ashmem" {
             static ASHMEM_SEQ: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(1);
