@@ -43,8 +43,8 @@ pub(super) use sys_basic::{
     sys_setreuid, sys_setsid, sys_setuid, sys_umask, sys_uname, sys_wait4, sys_write, sys_writev,
 };
 pub(super) use sys_fs::{
-    sys_faccessat, sys_fchown, sys_fchownat, sys_fstat, sys_fsync, sys_getdents64, sys_newfstatat,
-    sys_openat, sys_pread64, sys_pwrite64, sys_renameat2, sys_statx,
+    sys_bpf, sys_faccessat, sys_fchown, sys_fchownat, sys_fstat, sys_fsync, sys_getdents64,
+    sys_lgetxattr, sys_newfstatat, sys_openat, sys_pread64, sys_pwrite64, sys_renameat2, sys_statx,
 };
 pub(super) use sys_mmap::{sys_mprotect, sys_mremap};
 pub(super) use sys_unix_sock::{

@@ -641,6 +641,86 @@ pub mod sys_fstat {
     }
 }
 
+pub mod sys_lgetxattr {
+    use super::*;
+
+    const LINUX_ENODATA: isize = -61;
+    const LINUX_ERANGE: isize = -34;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(
+            ctx.args,
+            0,
+            pathname,
+            *const c_char,
+            name,
+            *const c_char,
+            value,
+            *mut u8,
+            size,
+            usize
+        );
+        if pathname.is_null() || name.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        let Ok(path_str) = (unsafe { CStr::from_ptr(pathname) }).to_str() else {
+            return LINUX_ENODATA as usize;
+        };
+        let Ok(attr_str) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+            return LINUX_ENODATA as usize;
+        };
+        if attr_str != "security.selinux" {
+            return LINUX_ENODATA as usize;
+        }
+        let label: &[u8] = if path_str == "/apex/com.android.tethering/bin/for-system" {
+            b"u:object_r:system_file:s0\0"
+        } else if path_str == "/apex/com.android.tethering/bin/for-system/clatd" {
+            b"u:object_r:clatd_exec:s0\0"
+        } else if path_str == "/sys/fs/bpf" {
+            b"u:object_r:fs_bpf:s0\0"
+        } else if path_str == "/sys/fs/bpf/net_shared"
+            || path_str.starts_with("/sys/fs/bpf/net_shared/")
+        {
+            b"u:object_r:fs_bpf_net_shared:s0\0"
+        } else {
+            return LINUX_ENODATA as usize;
+        };
+        if size == 0 {
+            return label.len();
+        }
+        if value.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        if size < label.len() {
+            return LINUX_ERANGE as usize;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(label.as_ptr(), value, label.len());
+        }
+        label.len()
+    }
+}
+
+pub mod sys_bpf {
+    use super::*;
+
+    const BPF_OBJ_GET: usize = 7;
+    const LINUX_ENOSYS: isize = -38;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        let cmd = ctx.args[0];
+        if cmd == BPF_OBJ_GET {
+            let fd = vfs_syscalls::open(b"/dev/null\0".as_ptr() as *const c_char, libc::O_RDWR, 0);
+            if fd >= 0 {
+                return fd as usize;
+            }
+        }
+        LINUX_ENOSYS as usize
+    }
+}
+
 pub mod sys_newfstatat {
     use super::*;
 
@@ -675,6 +755,26 @@ pub mod sys_newfstatat {
             linux_stat.st_mode = 0o020666; // S_IFCHR | 0666
             linux_stat.st_rdev = (10 << 8) | 55;
             linux_stat.st_nlink = 1;
+            linux_stat.st_blksize = 4096;
+            unsafe { *statbuf = linux_stat };
+            return 0;
+        }
+        if path_str == "/sys/fs/bpf" || path_str == "/sys/fs/bpf/net_shared" {
+            let mut linux_stat = LinuxStat::default();
+            linux_stat.st_mode = 0o041777; // S_IFDIR | 1777
+            linux_stat.st_nlink = 2;
+            linux_stat.st_uid = 0;
+            linux_stat.st_gid = 0;
+            linux_stat.st_blksize = 4096;
+            unsafe { *statbuf = linux_stat };
+            return 0;
+        }
+        if let Some(name) = path_str.strip_prefix("/sys/fs/bpf/net_shared/") {
+            let mut linux_stat = LinuxStat::default();
+            linux_stat.st_mode = if name.starts_with("prog_") { 0o100440 } else { 0o100660 };
+            linux_stat.st_nlink = 1;
+            linux_stat.st_uid = 0;
+            linux_stat.st_gid = 1000;
             linux_stat.st_blksize = 4096;
             unsafe { *statbuf = linux_stat };
             return 0;

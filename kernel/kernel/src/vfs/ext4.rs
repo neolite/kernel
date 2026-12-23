@@ -608,7 +608,7 @@ impl InodeOps for Ext4Inode {
             .lock()
             .unlink(self.number, Self::file_name(name)?)
             .map_err(|err| {
-                log::warn!("ext4: unlink({}) failed: {:?}", name, err);
+                log::debug!("ext4: unlink({}) failed: {:?}", name, err);
                 err
             })?;
         if outcome.requires_reap() {

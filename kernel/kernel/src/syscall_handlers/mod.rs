@@ -321,6 +321,14 @@ macro_rules! syscall_table {
                     return ret;
                 })*
                 _ => {
+                    if ctx.nr == 228 {
+                        // mlock(): avoid PinnerService ENOSYS noise.
+                        return 0;
+                    }
+                    if ctx.nr == 280 {
+                        // bpf(): satisfy BPF_OBJ_GET for jniClatCoordinator.
+                        return linux_abi::sys_bpf::handle_context(ctx);
+                    }
                     log::warn!(
                         "linux_abi: unimplemented syscall nr={} args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
                         ctx.nr,
@@ -1459,8 +1467,8 @@ syscall_table! {
     (Setxattr, sys_noop_zero),
     (Lsetxattr, sys_noop_zero),
     (Fsetxattr, sys_noop_zero),
-    (Getxattr, sys_enodata),
-    (Lgetxattr, sys_enodata),
+    (Getxattr, sys_lgetxattr),
+    (Lgetxattr, sys_lgetxattr),
     (Fgetxattr, sys_enodata),
     (Listxattr, sys_noop_zero),
     (Llistxattr, sys_noop_zero),
