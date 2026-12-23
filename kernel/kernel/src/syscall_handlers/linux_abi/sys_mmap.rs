@@ -115,8 +115,9 @@ pub fn do_mmap(
         let target_flags = prot_to_mem_flags(prot);
         let rw_flags = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
 
-        // Zero-copy cross-process shared memory for memfd / ashmem / Android properties.
-        if !is_anon && !is_fixed && is_shared && fd >= 0 {
+        // Zero-copy cross-process shared memory for memfd / ashmem / Android properties,
+        // including MAP_SHARED | MAP_FIXED (required for ART JIT dual RW+RX code cache).
+        if !is_anon && is_shared && fd >= 0 {
             if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
                 let is_prop = p == "/tmp/android_properties.bin"
                     || p == "/dev/__properties__"
@@ -125,6 +126,14 @@ pub fn do_mmap(
                     || p.starts_with("/tmp/.memfd_")
                     || p.starts_with("/tmp/.ashmem_");
                 if is_memfd || is_prop {
+                    if is_fixed {
+                        if addr == 0 || (addr % PAGE_SIZE) != 0 {
+                            return LINUX_EINVAL;
+                        }
+                        if addr.checked_add(aligned_len).is_none() {
+                            return LINUX_ENOMEM;
+                        }
+                    }
                     let key_path = if is_prop { "/tmp/android_properties.bin" } else { p.as_str() };
                     let page_off = (offset as usize) / PAGE_SIZE;
                     let num_pages = aligned_len / PAGE_SIZE;
@@ -136,6 +145,13 @@ pub fn do_mmap(
                     ) else {
                         return LINUX_ENOMEM;
                     };
+                    let map_flags = if target_flags.is_empty() { rw_flags } else { target_flags };
+                    if is_fixed {
+                        if aspace.replace_shared_pages(addr, &frames, map_flags).is_err() {
+                            return LINUX_ENOMEM;
+                        }
+                        return addr as isize;
+                    }
                     // ART maps two writable memfd views without hints, then requests a
                     // low address for its JIT view. Keep the first views out of that
                     // window and honor the hint without replacing existing VMAs.
@@ -149,7 +165,6 @@ pub fn do_mmap(
                     else {
                         return LINUX_ENOMEM;
                     };
-                    let map_flags = if target_flags.is_empty() { rw_flags } else { target_flags };
                     if aspace.map_shared_pages(free_start, &frames, map_flags).is_err() {
                         return LINUX_ENOMEM;
                     }

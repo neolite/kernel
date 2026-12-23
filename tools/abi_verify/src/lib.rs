@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+pub mod mmap_fixed;
 pub mod properties;
 
 #[cfg(kani)]

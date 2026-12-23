@@ -364,6 +364,177 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Atomically replace `[start, start + frames.len()*PAGE_SIZE)` with externally-owned
+    /// shared physical frames, splitting or removing any overlapping VMAs (prefix/suffix).
+    /// Supports ART JIT dual RW+RX memfd mappings (`MAP_SHARED | MAP_FIXED`).
+    #[cfg(paging)]
+    pub fn replace_shared_pages(
+        &self,
+        start: usize,
+        frames: &[PhysicalAddress],
+        flags: MemFlags,
+    ) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        let len = frames.len().checked_mul(page).ok_or(error::code::EINVAL)?;
+        if len == 0 || start % page != 0 {
+            return Err(error::code::EINVAL);
+        }
+        let end = start.checked_add(len).ok_or(error::code::EINVAL)?;
+        self.validate_range(start, end)?;
+
+        let mut state = self.state.irqsave_lock();
+        let overlapping: Vec<Vma> = state
+            .vmas
+            .values()
+            .copied()
+            .filter(|v| v.start() < end && v.end() > start)
+            .collect();
+        for v in &overlapping {
+            if state.manages_vma(v.start()) {
+                return Err(error::code::EBUSY);
+            }
+        }
+
+        let attrs = MemAttribute {
+            flags,
+            memory_type: MemType::Normal(CachePolicy::WriteBack),
+        };
+
+        // ART JIT fast path: replacing a sub-range of a single shared VMA that already
+        // maps the exact same physical frames -> split VMA and reprotect PTEs in place.
+        if overlapping.len() == 1
+            && overlapping[0].shared
+            && overlapping[0].start() <= start
+            && end <= overlapping[0].end()
+            && frames
+                .iter()
+                .enumerate()
+                .all(|(i, &pa)| state.mapper.translate(start + i * page) == Some(pa))
+        {
+            let old = overlapping[0];
+            let reprot_ok = unsafe {
+                state.mapper.reprotect_range(
+                    VirtualAddress::new(start),
+                    len,
+                    attrs,
+                    crate::arch::mmu::flush_tlb_all_inner_shareable,
+                )
+            };
+            if reprot_ok.is_err() {
+                return Err(error::code::ENOMEM);
+            }
+            state.vmas.remove(&old.start());
+            if old.start() < start {
+                let mut pre = Vma::new(old.start(), start, old.flags())?;
+                pre.shared = old.shared;
+                pre.anonymous = old.anonymous;
+                state.vmas.insert(pre.start(), pre);
+            }
+            if end < old.end() {
+                let mut suf = Vma::new(end, old.end(), old.flags())?;
+                suf.shared = old.shared;
+                suf.anonymous = old.anonymous;
+                state.vmas.insert(suf.start(), suf);
+            }
+            let mut vma = Vma::new(start, end, flags)?;
+            vma.shared = true;
+            state.vmas.insert(start, vma);
+            #[cfg(target_arch = "aarch64")]
+            {
+                crate::arch::mmu::flush_tlb_all_inner_shareable();
+                if flags.contains(MemFlags::EXECUTE) {
+                    unsafe {
+                        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // General path: split/remove overlapping VMAs, unmap overlapped sub-ranges, then map new frames.
+        for old in &overlapping {
+            state.vmas.remove(&old.start());
+            let ov_s = old.start().max(start);
+            let ov_e = old.end().min(end);
+            let ov_len = ov_e.saturating_sub(ov_s);
+            if ov_len > 0 {
+                unsafe {
+                    if old.shared {
+                        state.mapper.unmap_shared_range(
+                            VirtualAddress::new(ov_s),
+                            ov_len,
+                            crate::arch::mmu::flush_tlb_all_inner_shareable,
+                        );
+                    } else if old.anonymous {
+                        let mut removed = Vec::new();
+                        state.anonymous_pages.retain(|&pg| {
+                            if pg >= ov_s && pg < ov_e {
+                                removed.push(pg);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        for pg in removed {
+                            state.mapper.release_owned_range(
+                                VirtualAddress::new(pg),
+                                page,
+                                || {},
+                            );
+                        }
+                    } else {
+                        state.mapper.release_owned_range(
+                            VirtualAddress::new(ov_s),
+                            ov_len,
+                            crate::arch::mmu::flush_tlb_all_inner_shareable,
+                        );
+                    }
+                }
+            }
+            if old.start() < start {
+                let mut pre = Vma::new(old.start(), start, old.flags())?;
+                pre.shared = old.shared;
+                pre.anonymous = old.anonymous;
+                state.vmas.insert(pre.start(), pre);
+            }
+            if end < old.end() {
+                let mut suf = Vma::new(end, old.end(), old.flags())?;
+                suf.shared = old.shared;
+                suf.anonymous = old.anonymous;
+                state.vmas.insert(suf.start(), suf);
+            }
+        }
+
+        for (i, &pa) in frames.iter().enumerate() {
+            let va = VirtualAddress::new(start + i * page);
+            if state.mapper.map_range(va, pa, page, attrs).is_err() {
+                if i > 0 {
+                    unsafe {
+                        state.mapper.unmap_shared_range(
+                            VirtualAddress::new(start),
+                            i * page,
+                            crate::arch::mmu::flush_tlb_all_inner_shareable,
+                        );
+                    }
+                }
+                return Err(error::code::ENOMEM);
+            }
+        }
+        let mut vma = Vma::new(start, end, flags)?;
+        vma.shared = true;
+        state.vmas.insert(start, vma);
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::arch::mmu::flush_tlb_all_inner_shareable();
+            if flags.contains(MemFlags::EXECUTE) {
+                unsafe {
+                    core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Release a loaded image range: retire its mappings and drop its VMA.
     #[cfg(paging)]
     pub fn release_image(&self, start: usize, len: usize) {

@@ -301,21 +301,24 @@ pub mod sys_futex {
         } else {
             0
         };
-        let key_addr = if is_private {
-            uaddr as usize
-        } else {
-            #[cfg(all(paging, enable_process))]
-            {
-                let raw_va = (uaddr as usize) & 0x00ff_ffff_ffff_ffff;
-                crate::process::current_process()
-                    .and_then(|p| p.address_space().translate(raw_va))
-                    .map_or(uaddr as usize, |pa| pa.into_raw())
-            }
-            #[cfg(not(all(paging, enable_process)))]
-            {
-                uaddr as usize
+        let translate_futex_addr = |addr: usize| -> usize {
+            if is_private {
+                addr
+            } else {
+                #[cfg(all(paging, enable_process))]
+                {
+                    let raw_va = addr & 0x00ff_ffff_ffff_ffff;
+                    crate::process::current_process()
+                        .and_then(|p| p.address_space().translate(raw_va))
+                        .map_or(addr, |pa| pa.into_raw())
+                }
+                #[cfg(not(all(paging, enable_process)))]
+                {
+                    addr
+                }
             }
         };
+        let key_addr = translate_futex_addr(uaddr as usize);
         let key = (key_tag, key_addr);
         maybe_dump_pid22_futex_waiters(key_tag);
         match cmd {
@@ -441,7 +444,7 @@ pub mod sys_futex {
                 }
                 let nr_wake = nr_wake_i as usize;
                 let nr_requeue = nr_requeue_i as usize;
-                let key2 = (key_tag, uaddr2);
+                let key2 = (key_tag, translate_futex_addr(uaddr2));
 
                 let (to_wake, requeued) = {
                     let mut tbl = FUTEX_TABLE.irqsave_lock();
@@ -1203,25 +1206,40 @@ pub mod sys_epoll_pwait {
                     if ready >= maxevents as usize {
                         break;
                     }
-                    if (*ev_mask & 1) == 0 && *ev_mask != 0 {
-                        continue;
-                    }
-                    let is_ready = match kind {
-                        WatchedKind::Unix(fd) => super::super::sys_unix_sock::unix_has_data(*fd),
-                        WatchedKind::EventFd(path) => super::sys_eventfd2::is_ready(path),
-                        WatchedKind::TimerFd(path) => super::sys_timerfd_create::is_ready(path),
-                        WatchedKind::Input => crate::devices::input::has_pending_events(),
-                        WatchedKind::Binder(path) => {
-                            crate::devices::binder::has_pending_for_pid_path(pid, path)
+                    let revents: u32 = match kind {
+                        WatchedKind::Unix(fd) => {
+                            let ev = super::super::sys_unix_sock::unix_poll_events(*fd);
+                            let wanted = if *ev_mask == 0 { 1 } else { *ev_mask };
+                            ev & (wanted | 8 | 16)
                         }
-                        WatchedKind::Other => false,
+                        WatchedKind::EventFd(path) => {
+                            if ((*ev_mask & 1) != 0 || *ev_mask == 0)
+                                && super::super::sys_eventfd2::is_ready(path)
+                            { 1 } else { 0 }
+                        }
+                        WatchedKind::TimerFd(path) => {
+                            if ((*ev_mask & 1) != 0 || *ev_mask == 0)
+                                && super::super::sys_timerfd_create::is_ready(path)
+                            { 1 } else { 0 }
+                        }
+                        WatchedKind::Input => {
+                            if ((*ev_mask & 1) != 0 || *ev_mask == 0)
+                                && crate::devices::input::has_pending_events()
+                            { 1 } else { 0 }
+                        }
+                        WatchedKind::Binder(path) => {
+                            if ((*ev_mask & 1) != 0 || *ev_mask == 0)
+                                && crate::devices::binder::has_pending_for_pid_path(pid, path)
+                            { 1 } else { 0 }
+                        }
+                        WatchedKind::Other => 0,
                     };
-                    if is_ready {
+                    if revents != 0 {
                         unsafe {
                             core::ptr::write_unaligned(
                                 events.add(ready),
                                 LinuxEpollEvent {
-                                    events: 1, // EPOLLIN
+                                    events: revents,
                                     _pad: 0,
                                     data: *data,
                                 },

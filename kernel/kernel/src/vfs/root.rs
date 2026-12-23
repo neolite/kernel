@@ -86,6 +86,7 @@ pub fn init() -> Result<(), Error> {
                     let _ = d.create("0", InodeFileType::Directory, InodeMode::from(0o771));
                 }
             }
+            let _ = data.create("resource-cache", InodeFileType::Directory, InodeMode::from(0o777));
             let _ = data.create_symlink("data", "/data/user/0", InodeMode::from(0o777));
             if let Ok(loc) = data.create("local", InodeFileType::Directory, InodeMode::from(0o751)) {
                 let _ = loc.create("tmp", InodeFileType::Directory, InodeMode::from(0o777));

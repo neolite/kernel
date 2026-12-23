@@ -249,6 +249,42 @@ pub fn unix_has_data(fd: i32) -> bool {
     !pipe.buf.is_empty() || !pipe.packets.is_empty() || !pipe.fds.is_empty() || pipe.closed
 }
 
+pub fn unix_poll_events(fd: i32) -> u32 {
+    let (rx, tx, has_accept) = {
+        let tbl = UNIX_TABLE.irqsave_lock();
+        match tbl.get(fd) {
+            Some(s) => (
+                s.rx.clone(),
+                s.tx.clone(),
+                s.listening && !s.accept_queue.is_empty(),
+            ),
+            None => return 0,
+        }
+    };
+    let mut ev = 0u32;
+    if has_accept {
+        ev |= 1; // EPOLLIN
+    }
+    if let Some(rx) = rx {
+        let pipe = rx.irqsave_lock();
+        if !pipe.buf.is_empty() || !pipe.packets.is_empty() || !pipe.fds.is_empty() {
+            ev |= 1; // EPOLLIN
+        }
+        if pipe.closed {
+            ev |= 1 | 16; // EPOLLIN | EPOLLHUP
+        }
+    }
+    if let Some(tx) = tx {
+        let pipe = tx.irqsave_lock();
+        if pipe.closed {
+            ev |= 8 | 16; // EPOLLERR | EPOLLHUP
+        } else {
+            ev |= 4; // EPOLLOUT
+        }
+    }
+    ev
+}
+
 pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
     vfs_slots!(used);
     let mut tbl = UNIX_TABLE.irqsave_lock();
