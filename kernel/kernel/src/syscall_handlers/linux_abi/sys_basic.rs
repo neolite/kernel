@@ -172,7 +172,37 @@ pub mod sys_writev {
 static CHILDREN: crate::sync::SpinLock<Wait4Table<alloc::vec::Vec<Option<Child>>>> =
     crate::sync::SpinLock::new(Wait4Table(alloc::vec::Vec::new()));
 
+static KILLED_PIDS: crate::sync::SpinLock<alloc::collections::BTreeSet<i32>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeSet::new());
+static KILLED_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn mark_process_killed(pid: i32, sig: i32) {
+    let mut set = KILLED_PIDS.irqsave_lock();
+    if set.insert(pid) {
+        KILLED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+    drop(set);
+    CHILDREN.irqsave_lock().exit(pid, 128 + sig, true);
+}
+
+#[inline]
+pub(crate) fn retire_if_killed() {
+    if KILLED_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let pid = current_pid() as i32;
+    if pid > 1 && KILLED_PIDS.irqsave_lock().contains(&pid) {
+        log::info!("[linux_abi] pid={} retiring on pending SIGKILL/SIGTERM", pid);
+        scheduler::retire_me();
+    }
+}
+
 pub(crate) fn register_child(pid: i32) {
+    let mut set = KILLED_PIDS.irqsave_lock();
+    if set.remove(&pid) {
+        KILLED_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+    drop(set);
     let child = Child::new(current_pid() as i32, pid);
     let mut table = CHILDREN.irqsave_lock();
     if !table.insert(child) {

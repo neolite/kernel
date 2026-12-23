@@ -162,7 +162,8 @@ pub fn kick_mdp() {
 
 /// Guaranteed final frame kickoff for `/dev/fb0` (called in normal syscall context with IRQs enabled).
 pub fn kick_mdp_sync() {
-    // Wait outside any irqsave_lock until >= 50ms since previous kick so Sharp TD4322 is idle.
+    // Frame-paced MDSS kickoff: wait at least 1/60s (~16.6ms) since previous kick
+    // and poll MDP_CTL0_FLUSH completion (up to 33ms) so Sharp TD4322 DSI stays clean at 30–60 FPS.
     let (mut now, frq): (u64, u64);
     unsafe {
         core::arch::asm!(
@@ -173,10 +174,22 @@ pub fn kick_mdp_sync() {
             options(nomem, nostack),
         );
     }
-    let min_gap = (frq / 10).max(1_920_000); // 100ms quiet window so Sharp TD4322 is 100% idle
+    let min_gap = (frq / 60).max(320_000); // ~16.67ms (60 Hz) frame pacing
+    let max_wait = (frq / 30).max(640_000); // ~33.3ms safety cap for flush completion
     let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Acquire);
     if prev != 0 {
         while now.wrapping_sub(prev) < min_gap {
+            core::hint::spin_loop();
+            unsafe {
+                core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));
+            }
+        }
+        // Poll MDP_CTL0_FLUSH until previous DMA transfer clears or max_wait elapses.
+        while now.wrapping_sub(prev) < max_wait {
+            let pending = unsafe { core::ptr::read_volatile(MDP_CTL0_FLUSH_VIRT as *const u32) };
+            if pending == 0 {
+                break;
+            }
             core::hint::spin_loop();
             unsafe {
                 core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));

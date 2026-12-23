@@ -819,18 +819,44 @@ pub mod sys_kill {
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, pid, i32, sig, i32);
         #[cfg(user_mode)]
-        if pid > 0 {
+        let target_proc = if pid > 0 {
             let bk_pid = crate::process::Pid((pid + 1) as u32);
-            let alive = crate::process::ProcessManager::get()
+            let proc = crate::process::ProcessManager::get()
                 .process_table()
-                .get(bk_pid)
+                .get(bk_pid);
+            let alive = proc
+                .as_ref()
                 .is_some_and(|p| p.state() == crate::process::ProcessState::Alive);
             if !alive {
                 return (-3isize) as usize; // Linux -ESRCH
             }
+            proc
+        } else {
+            None
+        };
+        if sig == 0 {
+            return 0;
         }
-        if sig != 0 {
-            log::warn!("linux_abi: kill(pid={}, sig={})", pid, sig);
+        log::warn!("linux_abi: kill(pid={}, sig={})", pid, sig);
+        if (sig == 9 || sig == 15) && pid > 1 {
+            super::super::sys_basic::mark_process_killed(pid, sig);
+            #[cfg(user_mode)]
+            if let Some(proc) = target_proc {
+                super::super::sys_unix_sock::unix_on_exit(proc.pid().0 as u32);
+                #[cfg(enable_vfs)]
+                {
+                    let mut fdm = proc.fd_manager().irqsave_lock();
+                    for fd in 3..128 {
+                        let _ = fdm.free_fd(fd);
+                    }
+                }
+            }
+            #[cfg(enable_process)]
+            if crate::process::current_process()
+                .is_some_and(|p| p.pid().0.saturating_sub(1) as i32 == pid)
+            {
+                scheduler::retire_me();
+            }
         }
         0
     }

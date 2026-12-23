@@ -71,11 +71,15 @@ pub fn remove_fd_path(fd: i32) {
     sys_bpf::on_fd_closed(fd);
     #[cfg(target_board = "sdm660_jason")]
     if let Some(path) = removed {
-        if path.starts_with("/data/resource-cache/")
-            || path.starts_with("/data/system/package_cache/")
-            || path.starts_with("/cache_rw/")
-        {
+        static CACHE_CLOSE_COUNT: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if path.starts_with("/data/resource-cache/") || path.starts_with("/cache_rw/") {
             crate::vfs::sync_cache_rw();
+        } else if path.starts_with("/data/system/package_cache/") {
+            let n = CACHE_CLOSE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n % 32 == 31 {
+                crate::vfs::sync_cache_rw();
+            }
         }
     }
 }

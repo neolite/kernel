@@ -298,6 +298,7 @@ macro_rules! syscall_table {
     ($(($nr:tt, $mod:ident),)*) => {
         pub(crate) fn dispatch_syscall(ctx: &Context) -> usize {
             use linux_syscalls::LinuxSysno;
+            $crate::syscall_handlers::linux_abi::sys_basic::retire_if_killed();
             match ctx.nr {
                 $(val if val == LinuxSysno::$nr as usize => {
                     $crate::syscall_handlers::linux_abi::sys_android::sys_futex::record_syscall_enter(val, ctx.args[0]);

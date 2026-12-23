@@ -171,7 +171,7 @@ impl FdManager {
     /// Get file operation
     pub fn get_file_ops(&self, fd: c_int) -> Option<Arc<dyn FileOps>> {
         if fd < 0 || fd as usize >= self.fds.len() {
-            warn!("[fd] get_file_ops: Invalid fd: {}", fd);
+            log::debug!("[fd] get_file_ops: Invalid fd: {}", fd);
             return None;
         }
 

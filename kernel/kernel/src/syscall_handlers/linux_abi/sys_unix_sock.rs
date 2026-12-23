@@ -471,6 +471,13 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 && trimmed != "AconfigFlags"
                 && !trimmed.contains("CameraManagerGlobal")
                 && trimmed != "media.camera"
+                && trimmed != "SELinux"
+                && !trimmed.contains("SELinux: Could not set context")
+                && !trimmed.contains("Failed recursive restorecon")
+                && !trimmed.contains("Failed to restorecon")
+                && trimmed != "installd"
+                && trimmed != "TENS"
+                && trimmed != "121035042"
             {
                 log::info!("[logcat] {}", trimmed);
             }
