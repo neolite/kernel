@@ -226,6 +226,15 @@ pub mod sys_futex {
         if pid_tag != 0 {
             let _ = futex_wake_key((0, addr), 1, FUTEX_BITSET_MATCH_ANY);
         }
+        #[cfg(all(paging, enable_process))]
+        {
+            let raw_va = addr & 0x00ff_ffff_ffff_ffff;
+            if let Some(pa) = crate::process::current_process()
+                .and_then(|p| p.address_space().translate(raw_va))
+            {
+                let _ = futex_wake_key((0, pa.into_raw()), 1, FUTEX_BITSET_MATCH_ANY);
+            }
+        }
     }
 
     fn futex_wake_key(key: (usize, usize), max_wake: usize, bitset: u32) -> usize {
