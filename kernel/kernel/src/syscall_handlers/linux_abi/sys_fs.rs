@@ -214,6 +214,13 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
             let info = b"Linux version 6.12.0-blueos (rust@blueos) (Vivo BlueOS Rust Kernel, aarch64) #1 SMP PREEMPT Mon Dec 21 2026\n";
             write_synthetic_dev_file(b"/tmp/.proc_version\0", info)
         }
+        "/proc/net/psched" => {
+            // t2ns=1000, ns2t=64, clock_res=1_000_000, ticks_per_sec=1_000_000_000 (TcUtils kTickInUsec=15.625)
+            write_synthetic_dev_file(
+                b"/tmp/.proc_net_psched\0",
+                b"000003e8 00000040 000f4240 3b9aca00\n",
+            )
+        }
         "/sys/fs/selinux/enforce" => {
             write_synthetic_dev_file(b"/tmp/.selinux_enforce\0", b"0")
         }
@@ -924,13 +931,56 @@ pub mod sys_bpf {
     }
 
     fn map_spec_for_path(path: &str) -> (u32, u32, u32, u32) {
-        // (map_type, key_size, value_size, max_entries) from AOSP bpf_shared.h
-        if path.ends_with("/map_clatd_clat_egress4_map") {
-            (BPF_MAP_TYPE_HASH, 8, 40, 16)
-        } else if path.ends_with("/map_clatd_clat_ingress6_map") {
-            (BPF_MAP_TYPE_HASH, 36, 8, 16)
-        } else {
-            (BPF_MAP_TYPE_HASH, 4, 4, 64)
+        // (map_type, key_size, value_size, max_entries) verified against LineageOS 22.2 (Android 15)
+        // Connectivity bpf/progs/{netd,clatd,dscpPolicy,offload,test}.{c,h}
+        const ARRAY: u32 = 2;
+        const PERCPU_ARRAY: u32 = 6;
+        const DEVMAP_HASH: u32 = 25;
+        const RINGBUF: u32 = 27;
+        let base = path.rsplit('/').next().unwrap_or(path);
+        match base {
+            // /sys/fs/bpf/netd_shared/
+            "map_netd_configuration_map" => (ARRAY, 4, 4, 2),
+            "map_netd_uid_owner_map" => (BPF_MAP_TYPE_HASH, 4, 8, 20000),
+            "map_netd_uid_permission_map" => (BPF_MAP_TYPE_HASH, 4, 1, 20000),
+            "map_netd_cookie_tag_map" => (BPF_MAP_TYPE_HASH, 8, 8, 10000),
+            "map_netd_uid_counterset_map" => (BPF_MAP_TYPE_HASH, 4, 1, 20000),
+            "map_netd_app_uid_stats_map" => (BPF_MAP_TYPE_HASH, 4, 32, 10000),
+            "map_netd_stats_map_A" | "map_netd_stats_map_B" => (BPF_MAP_TYPE_HASH, 16, 32, 5000),
+            "map_netd_iface_stats_map" => (BPF_MAP_TYPE_HASH, 4, 32, 1000),
+            "map_netd_iface_index_name_map" => (BPF_MAP_TYPE_HASH, 4, 16, 1000),
+            "map_netd_data_saver_enabled_map" => (ARRAY, 4, 1, 1),
+            "map_netd_ingress_discard_map" => (BPF_MAP_TYPE_HASH, 16, 8, 100),
+            "map_netd_blocked_ports_map" => (ARRAY, 4, 8, 1024),
+            "map_netd_packet_trace_enabled_map" => (ARRAY, 4, 1, 1),
+            "map_netd_packet_trace_ringbuf" => (RINGBUF, 0, 0, 32768),
+            "map_netd_lock_array_test_map" => (ARRAY, 4, 1, 1),
+            "map_netd_lock_hash_test_map" => (BPF_MAP_TYPE_HASH, 4, 1, 1),
+            // /sys/fs/bpf/net_shared/
+            "map_clatd_clat_egress4_map" => (BPF_MAP_TYPE_HASH, 8, 56, 16),
+            "map_clatd_clat_ingress6_map" => (BPF_MAP_TYPE_HASH, 36, 24, 16),
+            "map_dscpPolicy_ipv4_dscp_policies_map"
+            | "map_dscpPolicy_ipv6_dscp_policies_map" => (ARRAY, 4, 48, 16),
+            "map_dscpPolicy_socket_policy_cache_map" => (PERCPU_ARRAY, 4, 44, 32),
+            // /sys/fs/bpf/tethering/
+            "map_offload_tether_error_map" => (ARRAY, 4, 4, 26),
+            "map_offload_tether_stats_map" => (BPF_MAP_TYPE_HASH, 4, 48, 16),
+            "map_offload_tether_limit_map" => (BPF_MAP_TYPE_HASH, 4, 8, 16),
+            "map_offload_tether_downstream6_map" => (BPF_MAP_TYPE_HASH, 28, 20, 64),
+            "map_offload_tether_downstream64_map" => (BPF_MAP_TYPE_HASH, 48, 40, 1024),
+            "map_offload_tether_upstream6_map" => (BPF_MAP_TYPE_HASH, 24, 20, 64),
+            "map_offload_tether_downstream4_map"
+            | "map_offload_tether_upstream4_map" => (BPF_MAP_TYPE_HASH, 24, 64, 1024),
+            "map_offload_tether_dev_map" => (DEVMAP_HASH, 4, 4, 64),
+            // test maps
+            "map_test_tether_downstream6_map"
+            | "map_test_tether2_downstream6_map"
+            | "map_test_tether3_downstream6_map" => (BPF_MAP_TYPE_HASH, 28, 20, 16),
+            "map_test_bitmap" => (ARRAY, 4, 8, 2),
+            _ => {
+                log::warn!("[bpf] unknown map spec for {} -> default HASH 4/4/64", path);
+                (BPF_MAP_TYPE_HASH, 4, 4, 64)
+            }
         }
     }
 
@@ -1076,6 +1126,16 @@ pub mod sys_bpf {
                         max_entries,
                         ..
                     } => {
+                        log::info!(
+                            "[bpf] INFO fd={} {} type={} k={} v={} max={} info_len={}",
+                            bpf_fd,
+                            path,
+                            map_type,
+                            key_size,
+                            value_size,
+                            max_entries,
+                            info_len
+                        );
                         unsafe {
                             if info_len >= 4 {
                                 write_u32_at(info_ptr, 0, *map_type);
@@ -1125,8 +1185,10 @@ pub mod sys_bpf {
                     return LINUX_EBADF as usize;
                 };
                 let Some(BpfObject::Map {
+                    map_type,
                     key_size,
                     value_size,
+                    max_entries,
                     entries,
                     ..
                 }) = state.objects.get(path)
@@ -1139,6 +1201,24 @@ pub mod sys_bpf {
                 };
                 if val_ptr == 0 {
                     return LINUX_EFAULT as usize;
+                }
+                if *map_type == 2 {
+                    // BPF_MAP_TYPE_ARRAY: indices 0..max_entries always exist, zero-initialized.
+                    let idx = u32::from_le_bytes(key[..4].try_into().unwrap_or([0; 4]));
+                    if idx >= *max_entries {
+                        return LINUX_ENOENT as usize;
+                    }
+                    if let Some(val) = entries.get(&key) {
+                        let n = val.len().min(*value_size as usize);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(val.as_ptr(), val_ptr as *mut u8, n);
+                        }
+                    } else {
+                        unsafe {
+                            core::ptr::write_bytes(val_ptr as *mut u8, 0, *value_size as usize);
+                        }
+                    }
+                    return 0;
                 }
                 let Some(val) = entries.get(&key) else {
                     return LINUX_ENOENT as usize;
@@ -1162,6 +1242,7 @@ pub mod sys_bpf {
                     return LINUX_EBADF as usize;
                 };
                 let Some(BpfObject::Map {
+                    map_type,
                     key_size,
                     value_size,
                     max_entries,
@@ -1179,6 +1260,17 @@ pub mod sys_bpf {
                     Ok(v) => v,
                     Err(e) => return e as usize,
                 };
+                if *map_type == 2 {
+                    let idx = u32::from_le_bytes(key[..4].try_into().unwrap_or([0; 4]));
+                    if idx >= *max_entries {
+                        return (-7isize) as usize; // E2BIG
+                    }
+                    if (flags & BPF_NOEXIST) != 0 {
+                        return LINUX_EEXIST as usize;
+                    }
+                    entries.insert(key, val);
+                    return 0;
+                }
                 let exists = entries.contains_key(&key);
                 if (flags & BPF_NOEXIST) != 0 && exists {
                     return LINUX_EEXIST as usize;
@@ -1203,11 +1295,17 @@ pub mod sys_bpf {
                     return LINUX_EBADF as usize;
                 };
                 let Some(BpfObject::Map {
-                    key_size, entries, ..
+                    map_type,
+                    key_size,
+                    entries,
+                    ..
                 }) = state.objects.get_mut(&path)
                 else {
                     return LINUX_EINVAL as usize;
                 };
+                if *map_type == 2 {
+                    return LINUX_EINVAL as usize;
+                }
                 let key = match read_user_key(key_ptr, *key_size) {
                     Ok(k) => k,
                     Err(e) => return e as usize,
@@ -1232,11 +1330,39 @@ pub mod sys_bpf {
                     return LINUX_EBADF as usize;
                 };
                 let Some(BpfObject::Map {
-                    key_size, entries, ..
+                    map_type,
+                    key_size,
+                    max_entries,
+                    entries,
+                    ..
                 }) = state.objects.get(path)
                 else {
                     return LINUX_EINVAL as usize;
                 };
+                if *map_type == 2 && *key_size == 4 {
+                    let next_idx = if key_ptr == 0 {
+                        0u32
+                    } else {
+                        let key = match read_user_key(key_ptr, *key_size) {
+                            Ok(k) => k,
+                            Err(e) => return e as usize,
+                        };
+                        let idx = u32::from_le_bytes(key[..4].try_into().unwrap_or([0; 4]));
+                        if idx >= *max_entries {
+                            0
+                        } else {
+                            idx + 1
+                        }
+                    };
+                    if next_idx >= *max_entries {
+                        return LINUX_ENOENT as usize;
+                    }
+                    let b = next_idx.to_le_bytes();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(b.as_ptr(), next_key_ptr as *mut u8, 4);
+                    }
+                    return 0;
+                }
                 let next = if key_ptr == 0 {
                     entries.keys().next()
                 } else {
@@ -1263,6 +1389,10 @@ pub mod sys_bpf {
                 unsafe {
                     core::ptr::copy_nonoverlapping(next_key.as_ptr(), next_key_ptr as *mut u8, n);
                 }
+                0
+            }
+            8 => {
+                // BPF_PROG_ATTACH: accept cleanly for cgroup/netd attachment.
                 0
             }
             _ => {
