@@ -65,8 +65,22 @@ impl FdManager {
         Ok(())
     }
 
+    fn slot_used(&self, fd: usize) -> bool {
+        #[cfg(syscall_mode = "linux_abi")]
+        if crate::syscall_handlers::linux_abi::sys_unix_sock::is_unix_fd(fd as i32) {
+            return true;
+        }
+        self.is_valid_fd(fd as c_int)
+    }
+
     /// Allocate new file descriptor
     pub fn alloc_fd(&mut self, file: Arc<dyn FileOps>) -> c_int {
+        while self.slot_used(self.next_fd) {
+            self.next_fd += 1;
+            if self.next_fd == self.fds.len() {
+                self.fds.push(None);
+            }
+        }
         let fd = self.next_fd;
         self.fds[fd] = Some(file);
         self.update_next_fd(fd);
@@ -85,7 +99,7 @@ impl FdManager {
         }
         // find minfd
         let len = self.fds.len();
-        while new_fd < len && self.fds[new_fd].is_some() {
+        while self.slot_used(new_fd) {
             new_fd += 1;
         }
         if new_fd >= len {
@@ -98,6 +112,40 @@ impl FdManager {
         self.fds[new_fd] = Some(file2);
         self.update_next_fd(new_fd);
         Ok(new_fd as c_int)
+    }
+
+    #[cfg(syscall_mode = "linux_abi")]
+    pub fn dup3(
+        &mut self,
+        oldfd: c_int,
+        newfd: c_int,
+        cloexec: bool,
+    ) -> Result<Option<Arc<dyn FileOps>>, Error> {
+        use crate::syscall_handlers::linux_abi::sys_unix_sock;
+        let slot = newfd as usize;
+        // Prepare the duplicate before disturbing either kind of destination.
+        let replacement = if sys_unix_sock::is_unix_fd(oldfd) {
+            let result = sys_unix_sock::unix_dup3(oldfd, newfd, cloexec);
+            if result < 0 {
+                return Err(Error::from_errno(result as i32));
+            }
+            None
+        } else {
+            let file = self.get_file_ops(oldfd).ok_or(code::EBADF)?.dup(cloexec)?;
+            if !cloexec && file.flags().contains(OpenFlags::O_CLOEXEC) {
+                file.set_flags(file.flags() & !OpenFlags::O_CLOEXEC);
+            }
+            sys_unix_sock::unix_close(newfd);
+            Some(file)
+        };
+        if slot >= self.fds.len() {
+            self.fds.resize(slot + 1, None);
+        }
+        let previous = core::mem::replace(&mut self.fds[slot], replacement);
+        if slot == self.next_fd {
+            self.update_next_fd(slot);
+        }
+        Ok(previous)
     }
 
     /// Free file descriptor
@@ -148,6 +196,8 @@ impl FdManager {
 
     /// Close every file descriptor marked `FD_CLOEXEC` (`O_CLOEXEC`).
     pub fn close_cloexec_fds(&mut self) {
+        #[cfg(syscall_mode = "linux_abi")]
+        crate::syscall_handlers::linux_abi::sys_unix_sock::unix_close_cloexec();
         for slot in self.fds.iter_mut() {
             if let Some(ops) = slot.as_ref()
                 && ops

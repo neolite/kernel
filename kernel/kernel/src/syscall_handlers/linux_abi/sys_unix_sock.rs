@@ -12,6 +12,15 @@ use alloc::{
 mod fd_range;
 pub use fd_range::{NOFILE, UNIX_FD_BASE};
 
+// A cold Zygote fork can take minutes under emulation.
+fn read_wait_ticks(nonblock: bool, dontwait: bool) -> usize {
+    if nonblock || dontwait {
+        0
+    } else {
+        time::Tick::from_millis(300_000).0
+    }
+}
+
 const AF_UNIX: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_SEQPACKET: i32 = 5;
@@ -87,6 +96,12 @@ fn current_blueos_pid() -> u32 {
 
 pub fn unix_on_fork(parent_pid: u32, child_pid: u32) {
     let mut tbl = UNIX_TABLE.irqsave_lock();
+    let inherited: Vec<_> = tbl
+        .aliases
+        .range((parent_pid, 0)..=(parent_pid, i32::MAX))
+        .map(|(&(_, fd), &entry)| ((child_pid, fd), entry))
+        .collect();
+    tbl.aliases.extend(inherited);
     for sock in tbl.sockets.values_mut() {
         if sock.owners.contains(&parent_pid) && !sock.owners.contains(&child_pid) {
             sock.owners.push(child_pid);
@@ -109,6 +124,9 @@ fn current_peer_cred() -> (i32, u32, u32) {
 struct UnixSocketTable {
     next_fd: i32,
     sockets: BTreeMap<i32, UnixSocket>,
+    // dup3 targets are process-local even when another process owns the same number.
+    // (pid, fd) -> (private socket key, close-on-exec)
+    aliases: BTreeMap<(u32, i32), (i32, bool)>,
     listeners: BTreeMap<Vec<u8>, i32>,
 }
 
@@ -117,37 +135,106 @@ impl UnixSocketTable {
         Self {
             next_fd: UNIX_FD_BASE,
             sockets: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             listeners: BTreeMap::new(),
         }
     }
 
-    fn alloc_fd(&mut self) -> Option<i32> {
-        self.alloc_fd_from(UNIX_FD_BASE)
+    fn key(&self, fd: i32) -> Option<i32> {
+        let pid = current_blueos_pid();
+        if let Some(&(key, _)) = self.aliases.get(&(pid, fd)) {
+            return Some(key);
+        }
+        (fd >= UNIX_FD_BASE && self.sockets.get(&fd)?.owners.contains(&pid)).then_some(fd)
     }
 
-    fn alloc_fd_from(&mut self, min: i32) -> Option<i32> {
-        fd_range::allocate(&mut self.next_fd, min, |fd| self.sockets.contains_key(&fd))
+    fn get(&self, fd: i32) -> Option<&UnixSocket> {
+        self.sockets.get(&self.key(fd)?)
     }
 
-    fn alloc_pair(&mut self) -> Option<(i32, i32)> {
-        let first = self.alloc_fd()?;
-        let second = self.alloc_fd()?;
+    fn get_mut(&mut self, fd: i32) -> Option<&mut UnixSocket> {
+        let key = self.key(fd)?;
+        self.sockets.get_mut(&key)
+    }
+
+    fn alloc_fd_from(&mut self, min: i32, used: impl Fn(i32) -> bool) -> Option<i32> {
+        let pid = current_blueos_pid();
+        fd_range::allocate(&mut self.next_fd, min, |fd| {
+            used(fd) || self.sockets.contains_key(&fd) || self.aliases.contains_key(&(pid, fd))
+        })
+    }
+
+    fn alloc_pair(&mut self, used: impl Fn(i32) -> bool) -> Option<(i32, i32)> {
+        let first = self.alloc_fd_from(UNIX_FD_BASE, &used)?;
+        let second = self.alloc_fd_from(UNIX_FD_BASE, &used)?;
         // Neither endpoint has been inserted yet. A full scan can wrap back to first.
         (first != second).then_some((first, second))
     }
+}
+
+// Lock the VFS first, as in dup3. A high fd can now be occupied by a VFS file.
+macro_rules! vfs_slots {
+    ($used:ident) => {
+        #[cfg(all(enable_process, enable_vfs))]
+        let proc = crate::process::current_process();
+        #[cfg(all(enable_process, enable_vfs))]
+        let files = proc.as_ref().map(|p| p.fd_manager().irqsave_lock());
+        #[cfg(all(enable_process, enable_vfs))]
+        let $used = |fd| files.as_ref().is_some_and(|f| f.is_valid_fd(fd));
+        #[cfg(not(all(enable_process, enable_vfs)))]
+        let $used = |_: i32| false;
+    };
 }
 
 static UNIX_TABLE: SpinLock<UnixSocketTable> = SpinLock::new(UnixSocketTable::new());
 
 #[inline]
 pub fn is_unix_fd(fd: i32) -> bool {
-    fd >= UNIX_FD_BASE
+    fd >= 0 && UNIX_TABLE.irqsave_lock().key(fd).is_some()
+}
+
+pub fn unix_cloexec(fd: i32) -> bool {
+    UNIX_TABLE
+        .irqsave_lock()
+        .aliases
+        .get(&(current_blueos_pid(), fd))
+        .is_some_and(|v| v.1)
+}
+
+pub fn unix_close_cloexec() {
+    let pid = current_blueos_pid();
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let fds: Vec<_> = tbl
+        .aliases
+        .iter()
+        .filter_map(|(&(owner, fd), &(_, cloexec))| (owner == pid && cloexec).then_some(fd))
+        .collect();
+    for fd in fds {
+        detach(&mut tbl, fd);
+    }
+}
+
+pub fn unix_receive_fd(fd: i32) -> Option<i32> {
+    vfs_slots!(used);
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let pid = current_blueos_pid();
+    // The sender's duplicate number may already be occupied in this process.
+    let target = if used(fd) || tbl.aliases.contains_key(&(pid, fd)) {
+        tbl.alloc_fd_from(UNIX_FD_BASE, used)?
+    } else {
+        fd
+    };
+    let mut sock = tbl.sockets.remove(&fd)?;
+    sock.owners.clear();
+    sock.owners.push(pid);
+    tbl.sockets.insert(target, sock);
+    Some(target)
 }
 
 pub fn unix_has_data(fd: i32) -> bool {
     let (rx, has_accept) = {
         let tbl = UNIX_TABLE.irqsave_lock();
-        match tbl.sockets.get(&fd) {
+        match tbl.get(fd) {
             Some(s) => (s.rx.clone(), s.listening && !s.accept_queue.is_empty()),
             None => return false,
         }
@@ -163,8 +250,9 @@ pub fn unix_has_data(fd: i32) -> bool {
 }
 
 pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
+    vfs_slots!(used);
     let mut tbl = UNIX_TABLE.irqsave_lock();
-    let Some((rfd, wfd)) = tbl.alloc_pair() else {
+    let Some((rfd, wfd)) = tbl.alloc_pair(used) else {
         return Err(LINUX_EMFILE);
     };
     let cred = current_peer_cred();
@@ -233,7 +321,7 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
     }
     let (tx, rx, is_logd, is_lmkd) = {
         let tbl = UNIX_TABLE.irqsave_lock();
-        match tbl.sockets.get(&fd) {
+        match tbl.get(fd) {
             Some(s) => (s.tx.clone(), s.rx.clone(), s.is_logd, s.is_lmkd),
             None => return LINUX_EBADF,
         }
@@ -326,9 +414,12 @@ pub fn unix_read_flags(fd: i32, buf: *mut u8, len: usize, dontwait: bool) -> isi
     if buf.is_null() {
         return LINUX_EFAULT;
     }
+    if len == 0 {
+        return 0;
+    }
     let (rx, nonblock) = {
         let tbl = UNIX_TABLE.irqsave_lock();
-        match tbl.sockets.get(&fd) {
+        match tbl.get(fd) {
             Some(s) => (s.rx.clone(), s.nonblock),
             None => return LINUX_EBADF,
         }
@@ -336,7 +427,7 @@ pub fn unix_read_flags(fd: i32, buf: *mut u8, len: usize, dontwait: bool) -> isi
     let Some(rx) = rx else {
         return LINUX_ENOTCONN;
     };
-    let max_waits = if nonblock || dontwait { 0 } else { 500 };
+    let max_waits = read_wait_ticks(nonblock, dontwait);
     for attempt in 0..=max_waits {
         {
             let mut pipe = rx.irqsave_lock();
@@ -387,39 +478,21 @@ pub fn unix_dup_from(fd: i32, min: i32) -> isize {
     if !(0..NOFILE).contains(&min) {
         return LINUX_EINVAL;
     }
+    vfs_slots!(used);
     let mut tbl = UNIX_TABLE.irqsave_lock();
-    let Some(orig) = tbl.sockets.get(&fd) else {
+    let Some(orig) = tbl.get(fd) else {
         return LINUX_EBADF;
     };
-    let cloned = UnixSocket {
-        bound_path: None,
-        listening: orig.listening,
-        is_logd: orig.is_logd,
-        is_lmkd: orig.is_lmkd,
-        packet_mode: orig.packet_mode,
-        nonblock: orig.nonblock,
-        accept_queue: VecDeque::new(),
-        rx: orig.rx.clone(),
-        tx: orig.tx.clone(),
-        peer_cred: orig.peer_cred,
-        owners: alloc::vec![current_blueos_pid()],
-    };
-    let Some(new_fd) = tbl.alloc_fd_from(min) else {
+    let cloned = duplicate(orig);
+    let Some(new_fd) = tbl.alloc_fd_from(min, used) else {
         return LINUX_EMFILE;
     };
     tbl.sockets.insert(new_fd, cloned);
     new_fd as isize
 }
 
-pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
-    if !(UNIX_FD_BASE..NOFILE).contains(&newfd) {
-        return LINUX_EBADF;
-    }
-    let mut tbl = UNIX_TABLE.irqsave_lock();
-    let Some(orig) = tbl.sockets.get(&oldfd) else {
-        return LINUX_EBADF;
-    };
-    let cloned = UnixSocket {
+fn duplicate(orig: &UnixSocket) -> UnixSocket {
+    UnixSocket {
         bound_path: None,
         listening: orig.listening,
         is_logd: orig.is_logd,
@@ -431,14 +504,36 @@ pub fn unix_dup3(oldfd: i32, newfd: i32) -> isize {
         tx: orig.tx.clone(),
         peer_cred: orig.peer_cred,
         owners: alloc::vec![current_blueos_pid()],
+    }
+}
+
+pub fn unix_dup3(oldfd: i32, newfd: i32, cloexec: bool) -> isize {
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let Some(orig) = tbl.get(oldfd) else {
+        return LINUX_EBADF;
     };
-    tbl.sockets.insert(newfd, cloned);
+    let cloned = duplicate(orig);
+    // Negative keys cannot collide with descriptors allocated for userspace.
+    let Some(key) = (-i32::MAX..0).rev().find(|k| !tbl.sockets.contains_key(k)) else {
+        return LINUX_EMFILE;
+    };
+    detach(&mut tbl, newfd);
+    tbl.sockets.insert(key, cloned);
+    tbl.aliases.insert((current_blueos_pid(), newfd), (key, cloexec));
     newfd as isize
 }
 
 pub fn unix_close(fd: i32) -> isize {
+    detach(&mut UNIX_TABLE.irqsave_lock(), fd)
+}
+
+fn detach(tbl: &mut UnixSocketTable, fd: i32) -> isize {
     let cur_pid = current_blueos_pid();
-    let mut tbl = UNIX_TABLE.irqsave_lock();
+    let Some(key) = tbl.key(fd) else {
+        return LINUX_EBADF;
+    };
+    tbl.aliases.remove(&(cur_pid, fd));
+    let fd = key;
     let should_remove = match tbl.sockets.get_mut(&fd) {
         Some(sock) => {
             if let Some(pos) = sock.owners.iter().position(|&p| p == cur_pid) {
@@ -458,9 +553,11 @@ pub fn unix_close(fd: i32) -> isize {
             }
         }
         if let Some(tx) = sock.tx {
-            // Only mark pipe closed when this is the last writer holding `tx`
-            // (peer's `rx` holds 1 Arc, this socket holds 1 Arc -> strong_count <= 2).
-            if Arc::strong_count(&tx) <= 2 {
+            // A blocked reader also holds an Arc. Only other writers prevent EOF.
+            let has_writer = tbl.sockets.values().any(|s| {
+                s.tx.as_ref().is_some_and(|other| Arc::ptr_eq(other, &tx))
+            });
+            if !has_writer {
                 tx.irqsave_lock().closed = true;
             }
         }
@@ -482,8 +579,9 @@ pub mod sys_socket {
         let nonblock = (sock_type & 0x800) != 0;
         let base_type = sock_type & 0xff;
         let packet_mode = base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;
+        vfs_slots!(used);
         let mut tbl = UNIX_TABLE.irqsave_lock();
-        let Some(fd) = tbl.alloc_fd() else {
+        let Some(fd) = tbl.alloc_fd_from(UNIX_FD_BASE, used) else {
             return LINUX_EMFILE as usize;
         };
         tbl.sockets.insert(
@@ -521,8 +619,9 @@ pub mod sys_socketpair {
         let nonblock = (sock_type & 0x800) != 0;
         let base_type = sock_type & 0xff;
         let packet_mode = base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;
+        vfs_slots!(used);
         let mut tbl = UNIX_TABLE.irqsave_lock();
-        let Some((fd0, fd1)) = tbl.alloc_pair() else {
+        let Some((fd0, fd1)) = tbl.alloc_pair(used) else {
             return LINUX_EMFILE as usize;
         };
         let cred = current_peer_cred();
@@ -578,9 +677,12 @@ pub mod sys_bind {
             return LINUX_EINVAL as usize;
         };
         let mut tbl = UNIX_TABLE.irqsave_lock();
-        if let Some(sock) = tbl.sockets.get_mut(&fd) {
+        let Some(key) = tbl.key(fd) else {
+            return LINUX_EBADF as usize;
+        };
+        if let Some(sock) = tbl.sockets.get_mut(&key) {
             sock.bound_path = Some(path.clone());
-            tbl.listeners.insert(path, fd);
+            tbl.listeners.insert(path, key);
             0
         } else {
             LINUX_EBADF as usize
@@ -595,7 +697,7 @@ pub mod sys_listen {
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, _backlog, i32);
         let mut tbl = UNIX_TABLE.irqsave_lock();
-        if let Some(sock) = tbl.sockets.get_mut(&fd) {
+        if let Some(sock) = tbl.get_mut(fd) {
             sock.listening = true;
             0
         } else {
@@ -613,16 +715,17 @@ pub mod sys_connect {
         let Some(path) = read_sockaddr_un(addr, addrlen) else {
             return LINUX_EINVAL as usize;
         };
+        vfs_slots!(used);
         let mut tbl = UNIX_TABLE.irqsave_lock();
         if path.as_slice() == b"/dev/socket/logdw" {
-            if let Some(client) = tbl.sockets.get_mut(&fd) {
+            if let Some(client) = tbl.get_mut(fd) {
                 client.is_logd = true;
                 return 0;
             }
             return LINUX_EBADF as usize;
         }
         if path.as_slice() == b"/dev/socket/lmkd" {
-            if let Some(client) = tbl.sockets.get_mut(&fd) {
+            if let Some(client) = tbl.get_mut(fd) {
                 client.is_lmkd = true;
                 client.rx = Some(UnixPipe::new_with_mode(client.packet_mode));
                 return 0;
@@ -632,13 +735,13 @@ pub mod sys_connect {
         let Some(&server_fd) = tbl.listeners.get(&path) else {
             return LINUX_ENOENT as usize;
         };
-        let Some(peer_fd) = tbl.alloc_fd() else {
+        let Some(peer_fd) = tbl.alloc_fd_from(UNIX_FD_BASE, used) else {
             return LINUX_EMFILE as usize;
         };
-        let client_packet = tbl.sockets.get(&fd).map_or(false, |s| s.packet_mode);
+        let client_packet = tbl.get(fd).map_or(false, |s| s.packet_mode);
         let c2s = UnixPipe::new_with_mode(client_packet);
         let s2c = UnixPipe::new_with_mode(client_packet);
-        if let Some(client) = tbl.sockets.get_mut(&fd) {
+        if let Some(client) = tbl.get_mut(fd) {
             client.tx = Some(c2s.clone());
             client.rx = Some(s2c.clone());
         } else {
@@ -679,7 +782,7 @@ pub mod sys_accept4 {
         loop {
             let (popped, nonblock) = {
                 let mut tbl = UNIX_TABLE.irqsave_lock();
-                match tbl.sockets.get_mut(&fd) {
+                match tbl.get_mut(fd) {
                     Some(s) => (s.accept_queue.pop_front(), s.nonblock),
                     None => return LINUX_EBADF as usize,
                 }
@@ -748,8 +851,7 @@ pub mod sys_getsockname {
             let max_len = unsafe { core::ptr::read_unaligned(addrlen) } as usize;
             let bound = UNIX_TABLE
                 .irqsave_lock()
-                .sockets
-                .get(&fd)
+                .get(fd)
                 .and_then(|s| s.bound_path.clone());
             if max_len >= 2 {
                 unsafe {
@@ -825,8 +927,7 @@ pub mod sys_getsockopt {
                     if max_len >= 12 {
                         let (pid, uid, gid) = UNIX_TABLE
                             .irqsave_lock()
-                            .sockets
-                            .get(&fd)
+                            .get(fd)
                             .map(|s| s.peer_cred)
                             .unwrap_or_else(current_peer_cred);
                         unsafe {
@@ -840,8 +941,7 @@ pub mod sys_getsockopt {
                 SO_ACCEPTCONN => {
                     let listening = UNIX_TABLE
                         .irqsave_lock()
-                        .sockets
-                        .get(&fd)
+                        .get(fd)
                         .map_or(false, |s| s.listening);
                     if max_len >= 4 {
                         unsafe {
@@ -911,7 +1011,7 @@ pub mod sys_sendmsg {
             let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
             let (is_packet, is_special) = {
                 let tbl = UNIX_TABLE.irqsave_lock();
-                match tbl.sockets.get(&fd) {
+                match tbl.get(fd) {
                     Some(s) => (s.packet_mode, s.is_logd || s.is_lmkd),
                     None => return LINUX_EBADF as usize,
                 }
@@ -994,8 +1094,7 @@ pub mod sys_sendmsg {
             if !fds_to_send.is_empty() {
                 let tx = UNIX_TABLE
                     .irqsave_lock()
-                    .sockets
-                    .get(&fd)
+                    .get(fd)
                     .and_then(|s| s.tx.clone());
                 if let Some(tx) = tx {
                     let mut pipe = tx.irqsave_lock();
@@ -1030,7 +1129,7 @@ pub mod sys_recvmsg {
             let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen.min(64)) };
             let (rx_opt, nonblock, is_packet) = {
                 let tbl = UNIX_TABLE.irqsave_lock();
-                match tbl.sockets.get(&fd) {
+                match tbl.get(fd) {
                     Some(s) => (s.rx.clone(), s.nonblock, s.packet_mode),
                     None => return LINUX_EBADF as usize,
                 }
@@ -1039,7 +1138,7 @@ pub mod sys_recvmsg {
                 let Some(rx) = rx_opt else {
                     return LINUX_ENOTCONN as usize;
                 };
-                let max_waits = if nonblock || dontwait { 0 } else { 500 };
+                let max_waits = read_wait_ticks(nonblock, dontwait);
                 let mut pkt_opt: Option<Vec<u8>> = None;
                 let mut eof = false;
                 for attempt in 0..=max_waits {
@@ -1087,7 +1186,7 @@ pub mod sys_recvmsg {
             } else {
                 for iov in iovs {
                     if !iov.iov_base.is_null() && iov.iov_len > 0 {
-                        let r = unix_read_flags(fd, iov.iov_base, iov.iov_len, dontwait);
+                        let r = unix_read_flags(fd, iov.iov_base, iov.iov_len, dontwait || total > 0);
                         if r < 0 {
                             if total > 0 {
                                 break;
@@ -1106,26 +1205,22 @@ pub mod sys_recvmsg {
         if !msg.msg_control.is_null() && msg.msg_controllen >= 20 {
             let rx = UNIX_TABLE
                 .irqsave_lock()
-                .sockets
-                .get(&fd)
+                .get(fd)
                 .and_then(|s| s.rx.clone());
             if let Some(rx) = rx {
                 let max_fds = (msg.msg_controllen - 16) / 4;
                 let mut received: Vec<i32> = Vec::new();
                 {
-                    let mut pipe = rx.irqsave_lock();
+                    // Release the pipe before acquiring the descriptor or socket table.
                     while received.len() < max_fds {
-                        let Some(pfd) = pipe.fds.pop_front() else {
+                        let Some(pfd) = rx.irqsave_lock().fds.pop_front() else {
                             break;
                         };
                         match pfd {
                             PassedFd::Unix(ufd) => {
-                                let mut tbl = UNIX_TABLE.irqsave_lock();
-                                if let Some(us) = tbl.sockets.get_mut(&ufd) {
-                                    us.owners.clear();
-                                    us.owners.push(current_blueos_pid());
+                                if let Some(fd) = unix_receive_fd(ufd) {
+                                    received.push(fd);
                                 }
-                                received.push(ufd);
                             }
                             #[cfg(enable_vfs)]
                             PassedFd::Vfs { file, path } => {

@@ -59,8 +59,13 @@ pub fn init() -> Result<(), Error> {
             let _ = bin.create_symlink("sh", "/bin/busybox", InodeMode::from(0o777));
             // Writable RAM-only /data and Android runtime directories (eMMC userdata is never touched).
             let data = root_inode.create("data", InodeFileType::Directory, InodeMode::from(0o771))?;
-            for sub in ["system", "app", "data", "anr", "tombstones", "cache", "vendor"] {
+            for sub in ["app", "anr", "tombstones", "cache", "vendor"] {
                 let _ = data.create(sub, InodeFileType::Directory, InodeMode::from(0o775));
+            }
+            if let Ok(sys) = data.create("system", InodeFileType::Directory, InodeMode::from(0o775)) {
+                if let Ok(users) = sys.create("users", InodeFileType::Directory, InodeMode::from(0o775)) {
+                    let _ = users.create("0", InodeFileType::Directory, InodeMode::from(0o775));
+                }
             }
             if let Ok(misc) = data.create("misc", InodeFileType::Directory, InodeMode::from(0o775)) {
                 for sub in ["installd", "apexdata", "user", "keystore", "vold"] {
@@ -76,16 +81,19 @@ pub fn init() -> Result<(), Error> {
             if let Ok(dc) = data.create("dalvik-cache", InodeFileType::Directory, InodeMode::from(0o771)) {
                 let _ = dc.create("arm64", InodeFileType::Directory, InodeMode::from(0o771));
             }
-            for per_user in ["user", "user_de", "system_ce", "system_de", "vendor_ce", "vendor_de", "media"] {
+            for per_user in ["user", "user_de", "system_ce", "system_de", "vendor_ce", "vendor_de", "misc_ce", "misc_de", "media"] {
                 if let Ok(d) = data.create(per_user, InodeFileType::Directory, InodeMode::from(0o771)) {
                     let _ = d.create("0", InodeFileType::Directory, InodeMode::from(0o771));
                 }
             }
+            let _ = data.create_symlink("data", "/data/user/0", InodeMode::from(0o777));
             if let Ok(loc) = data.create("local", InodeFileType::Directory, InodeMode::from(0o751)) {
                 let _ = loc.create("tmp", InodeFileType::Directory, InodeMode::from(0o777));
             }
             if let Ok(storage) = root_inode.create("storage", InodeFileType::Directory, InodeMode::from(0o755)) {
-                let _ = storage.create("self", InodeFileType::Directory, InodeMode::from(0o755));
+                if let Ok(self_dir) = storage.create("self", InodeFileType::Directory, InodeMode::from(0o755)) {
+                    let _ = self_dir.create_symlink("primary", "/storage/emulated/0", InodeMode::from(0o777));
+                }
                 if let Ok(em) = storage.create("emulated", InodeFileType::Directory, InodeMode::from(0o755)) {
                     let _ = em.create("0", InodeFileType::Directory, InodeMode::from(0o777));
                 }

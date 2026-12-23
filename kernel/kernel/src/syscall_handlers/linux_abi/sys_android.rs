@@ -1587,6 +1587,9 @@ pub mod sys_fcntl_linux {
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, cmd, usize, arg, usize);
         if super::super::sys_unix_sock::is_unix_fd(fd) {
+            if cmd == libc::F_GETFD as usize {
+                return super::super::sys_unix_sock::unix_cloexec(fd) as usize;
+            }
             if cmd == (libc::F_DUPFD as usize) || cmd == F_DUPFD_CLOEXEC {
                 return super::super::sys_unix_sock::unix_dup_from(fd, arg as i32) as usize;
             }
@@ -1685,24 +1688,36 @@ pub mod sys_dup3 {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, oldfd, i32, newfd, i32);
-        if oldfd < 0 || newfd < 0 {
-            return (-9isize) as usize;
-        }
-        if oldfd == newfd {
+        use super::super::{sys_fs, sys_unix_sock};
+        map_args!(ctx.args, 0, oldfd, i32, newfd, i32, flags, i32);
+        if oldfd == newfd || flags & !libc::O_CLOEXEC != 0 {
             return LINUX_EINVAL as usize;
         }
-        if super::super::sys_unix_sock::is_unix_fd(oldfd) {
-            return super::super::sys_unix_sock::unix_dup3(oldfd, newfd) as usize;
-        }
-        let r = crate::syscall_handlers::vfs_syscalls::fcntl(oldfd, libc::F_DUPFD, newfd as usize);
-        if r < 0 {
+        if oldfd < 0 || !(0..sys_unix_sock::NOFILE).contains(&newfd) {
             return (-9isize) as usize;
         }
-        if let Some(p) = super::super::sys_fs::lookup_fd_path(oldfd) {
-            super::super::sys_fs::record_fd_path(r, &p);
+        #[cfg(enable_vfs)]
+        {
+            let previous = {
+                crate::vfs::syscalls::current_fd!(mut files, err: (-9isize) as usize);
+                match files.dup3(oldfd, newfd, flags != 0) {
+                    Ok(previous) => previous,
+                    Err(e) => return e.to_errno() as usize,
+                }
+            };
+            if let Some(file) = previous {
+                let _ = file.close();
+            }
         }
-        r as usize
+        #[cfg(not(enable_vfs))]
+        if sys_unix_sock::unix_dup3(oldfd, newfd, flags != 0) < 0 {
+            return (-9isize) as usize;
+        }
+        sys_fs::remove_fd_path(newfd);
+        if let Some(path) = sys_fs::lookup_fd_path(oldfd) {
+            sys_fs::record_fd_path(newfd, &path);
+        }
+        newfd as usize
     }
 }
 
@@ -1812,9 +1827,63 @@ pub mod sys_enodata {
 
     const LINUX_ENODATA: isize = -61;
 
+    fn accessible(addr: usize, len: usize, write: bool) -> bool {
+        if addr < 4096 {
+            return false;
+        }
+        #[cfg(all(enable_process, paging))]
+        {
+            use crate::mm::MemFlags;
+            let Some(proc) = crate::process::current_process() else {
+                return false;
+            };
+            let space = proc.address_space();
+            let access = if write { MemFlags::WRITE } else { MemFlags::READ };
+            let mut cur = addr & 0x00ff_ffff_ffff_ffff;
+            let end = cur + len;
+            if end > space.user_end() {
+                return false;
+            }
+            while cur < end {
+                let Some(vma) = space.find_containing(cur) else {
+                    return false;
+                };
+                if !vma.flags().contains(MemFlags::USER | access) {
+                    return false;
+                }
+                cur = vma.end();
+            }
+        }
+        true
+    }
+
     #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
-        LINUX_ENODATA as usize
+    pub fn handle_context(ctx: &Context) -> usize {
+        const LABEL: &[u8] = b"u:object_r:app_data_file:s0\0";
+        if ctx.nr == linux_syscalls::LinuxSysno::Fgetxattr as usize {
+            return LINUX_ENODATA as usize;
+        }
+        map_args!(ctx.args, 0, path, *const u8, name, *const u8, value, *mut u8, size, usize);
+        let matches = |ptr: *const u8, bytes: &[u8]| {
+            accessible(ptr as usize, bytes.len(), false)
+                && bytes.iter().enumerate().all(|(i, &b)| unsafe { *ptr.add(i) == b })
+        };
+        if path.is_null() || name.is_null() {
+            return LINUX_EFAULT as usize;
+        }
+        if !matches(name, b"security.selinux\0") || !matches(path, b"/data/") {
+            return LINUX_ENODATA as usize;
+        }
+        if size != 0 {
+            if size < LABEL.len() {
+                return (-34isize) as usize; // ERANGE
+            }
+            if !accessible(value as usize, LABEL.len(), true) {
+                return LINUX_EFAULT as usize;
+            }
+            unsafe { core::ptr::copy_nonoverlapping(LABEL.as_ptr(), value, LABEL.len()) };
+        }
+        LABEL.len()
     }
 }
 

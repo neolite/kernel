@@ -488,6 +488,12 @@ impl BinderDevice {
             if let Some(recv_proc) = crate::process::current_process() {
                 for pfd in pending_fds {
                     let new_fd = if let Some(ufd) = pfd.unix_fd {
+                        #[cfg(syscall_mode = "linux_abi")]
+                        let Some(ufd) =
+                            crate::syscall_handlers::linux_abi::sys_unix_sock::unix_receive_fd(ufd)
+                        else {
+                            continue;
+                        };
                         ufd
                     } else if let Some(file) = pfd.file {
                         let fd = recv_proc.fd_manager().irqsave_lock().alloc_fd(file);
@@ -728,10 +734,20 @@ impl Device for BinderDevice {
                                     let mut pending_fds: Vec<PendingFd> = Vec::new();
                                     #[cfg(all(enable_process, enable_vfs))]
                                     if num_objs > 0 {
-                                        let capture_fd = |sender_fd: i32| -> Option<(
-                                            Arc<dyn crate::vfs::file::FileOps>,
-                                            Option<String>,
-                                        )> {
+                                        let capture_fd = |sender_fd: i32, target| -> Option<PendingFd> {
+                                            #[cfg(syscall_mode = "linux_abi")]
+                                            {
+                                                use crate::syscall_handlers::linux_abi::sys_unix_sock;
+                                                if sys_unix_sock::is_unix_fd(sender_fd) {
+                                                    let fd = sys_unix_sock::unix_dup(sender_fd);
+                                                    return (fd >= 0).then_some(PendingFd {
+                                                        target,
+                                                        file: None,
+                                                        path: None,
+                                                        unix_fd: Some(fd as i32),
+                                                    });
+                                                }
+                                            }
                                             let proc = crate::process::current_process()?;
                                             let file = proc
                                                 .fd_manager()
@@ -741,7 +757,12 @@ impl Device for BinderDevice {
                                             let path = crate::syscall_handlers::linux_abi::sys_fs::lookup_fd_path(sender_fd);
                                             #[cfg(not(syscall_mode = "linux_abi"))]
                                             let path = None;
-                                            Some((file, path))
+                                            Some(PendingFd {
+                                                target,
+                                                file: Some(file),
+                                                path,
+                                                unix_fd: None,
+                                            })
                                         };
                                         for obj_index in 0..num_objs {
                                             let obj_off = u64::from_le_bytes(
@@ -789,34 +810,9 @@ impl Device for BinderDevice {
                                                         .try_into()
                                                         .unwrap(),
                                                 );
-                                                #[cfg(syscall_mode = "linux_abi")]
-                                                let unix_dup_fd = if crate::syscall_handlers::linux_abi::sys_unix_sock::is_unix_fd(sender_fd) {
-                                                    let d = crate::syscall_handlers::linux_abi::sys_unix_sock::unix_dup(sender_fd);
-                                                    if d >= 0 { Some(d as i32) } else { None }
-                                                } else {
-                                                    None
-                                                };
-                                                #[cfg(not(syscall_mode = "linux_abi"))]
-                                                let unix_dup_fd: Option<i32> = None;
-
-                                                if let Some(ufd) = unix_dup_fd {
-                                                    pending_fds.push(PendingFd {
-                                                        target: FdPatchTarget::PayloadOffset(
-                                                            obj_off + 8,
-                                                        ),
-                                                        file: None,
-                                                        path: None,
-                                                        unix_fd: Some(ufd),
-                                                    });
-                                                } else if let Some((file, path)) = capture_fd(sender_fd) {
-                                                    pending_fds.push(PendingFd {
-                                                        target: FdPatchTarget::PayloadOffset(
-                                                            obj_off + 8,
-                                                        ),
-                                                        file: Some(file),
-                                                        path,
-                                                        unix_fd: None,
-                                                    });
+                                                let target = FdPatchTarget::PayloadOffset(obj_off + 8);
+                                                if let Some(fd) = capture_fd(sender_fd, target) {
+                                                    pending_fds.push(fd);
                                                 }
                                             } else if hdr == BINDER_TYPE_FDA
                                                 && obj_off
@@ -855,18 +851,12 @@ impl Device for BinderDevice {
                                                                     .try_into()
                                                                     .unwrap(),
                                                             );
-                                                            if let Some((file, path)) =
-                                                                capture_fd(sender_fd)
-                                                            {
-                                                                pending_fds.push(PendingFd {
-                                                                    target: FdPatchTarget::SgOffset {
-                                                                        sg_idx,
-                                                                        byte_off,
-                                                                    },
-                                                                    file: Some(file),
-                                                                    path,
-                                                                    unix_fd: None,
-                                                                });
+                                                            let target = FdPatchTarget::SgOffset {
+                                                                sg_idx,
+                                                                byte_off,
+                                                            };
+                                                            if let Some(fd) = capture_fd(sender_fd, target) {
+                                                                pending_fds.push(fd);
                                                             }
                                                         }
                                                     }
