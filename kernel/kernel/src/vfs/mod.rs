@@ -162,10 +162,26 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
             ("com.android.adservices", "capex"),
             ("com.android.ondevicepersonalization", "capex"),
             ("com.android.uwb", "capex"),
+            ("com.android.healthfitness", "capex"),
+            ("com.android.devicelock", "capex"),
+            ("com.android.profiling", "capex"),
+            ("com.android.nfcservices", "capex"),
+            ("com.android.rkpd", "capex"),
+            ("com.android.virt", "capex"),
+            ("com.android.graphics.pdf", "capex"),
+            ("com.android.resolv", "capex"),
+            ("com.android.extservices", "capex"),
+            ("com.android.crashrecovery", "capex"),
         ] {
             let path = alloc::format!("/system_ro/system/apex/{}.{}", name, extension);
             match apex::mount_apex_ext4(root, &apex_dir, name, &path) {
                 Ok(()) => append_log(format_args!("[apex] mounted /apex/{} read-only", name)),
+                Err(_) if extension == "capex" => {
+                    let alt = alloc::format!("/system_ro/system/apex/{}.apex", name);
+                    if apex::mount_apex_ext4(root, &apex_dir, name, &alt).is_ok() {
+                        append_log(format_args!("[apex] mounted /apex/{} read-only", name));
+                    }
+                }
                 Err(err) => append_log(format_args!("[apex] {} mount failed: {:?}", name, err)),
             }
         }
@@ -199,6 +215,20 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
                     }
                 }
                 break;
+            }
+        }
+    }
+    // Log BOOTCLASSPATH/SYSTEMSERVERCLASSPATH from init.environ.rc for exact ROM parity.
+    if let Ok(entry) = root.lookup("system_ro").and_then(|d| d.lookup("init.environ.rc")) {
+        let mut ebuf = [0u8; 4096];
+        if let Ok(n) = entry.inode().read_at(0, &mut ebuf, false) {
+            if let Ok(s) = core::str::from_utf8(&ebuf[..n]) {
+                for line in s.lines() {
+                    let t = line.trim();
+                    if t.contains("CLASSPATH") || t.contains("STANDALONE_SYSTEMSERVER") {
+                        crate::kearly_println!("[ENVIRON] {}", t);
+                    }
+                }
             }
         }
     }
