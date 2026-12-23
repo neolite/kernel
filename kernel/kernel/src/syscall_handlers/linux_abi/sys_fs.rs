@@ -307,7 +307,7 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                         "status" => {
                             let c = super::sys_basic::creds_of_pid(kernel_pid);
                             let info = alloc::format!(
-                                "Name:\tandroid\nState:\tS (sleeping)\nTgid:\t{}\nPid:\t{}\nPPid:\t1\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
+                                "Name:\tandroid\nState:\tS (sleeping)\nTgid:\t{}\nPid:\t{}\nPPid:\t1\nThreads:\t1\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
                                 linux_pid, linux_pid,
                                 c.uid, c.euid, c.suid, c.euid,
                                 c.gid, c.egid, c.sgid, c.egid
@@ -326,6 +326,18 @@ fn try_open_synthetic_proc(path: &str) -> Option<i32> {
                         "oom_score_adj" => {
                             let dev_path = alloc::format!("/tmp/.proc_oom_{}\0", linux_pid);
                             return write_synthetic_dev_file(dev_path.as_bytes(), b"0\n");
+                        }
+                        _ if leaf.starts_with("task/") && leaf.ends_with("/stat") => {
+                            let info = alloc::format!(
+                                "{} (android) S 1 {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 1048576 256 18446744073709551615 0 0 549755813888 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                                linux_pid, linux_pid, linux_pid
+                            );
+                            let dev_path = alloc::format!("/tmp/.proc_tstat_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), info.as_bytes());
+                        }
+                        _ if leaf.starts_with("task/") && leaf.ends_with("/comm") => {
+                            let dev_path = alloc::format!("/tmp/.proc_tcomm_{}\0", linux_pid);
+                            return write_synthetic_dev_file(dev_path.as_bytes(), b"android\n");
                         }
                         _ => {}
                     }
