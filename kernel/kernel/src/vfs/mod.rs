@@ -148,6 +148,7 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
             ("com.android.sdkext", "apex"),
             ("com.android.btservices", "apex"),
             ("com.android.art", "capex"),
+            ("com.android.adbd", "capex"),
             ("com.android.conscrypt", "capex"),
             ("com.android.configinfrastructure", "capex"),
             ("com.android.permission", "capex"),
