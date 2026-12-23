@@ -528,8 +528,8 @@ pub mod sys_openat {
         } else {
             vfs_syscalls::open(pathname, bk_flags, mode)
         };
-        if path_str.contains("ld.config") {
-            log::info!("linux_abi: openat({}) -> fd={}", path_str, fd);
+        if path_str.contains("ld.config") || path_str.contains("resource-cache") {
+            log::info!("linux_abi: openat({}, flags={:#x}) -> fd={}", path_str, flags, fd);
         }
         if fd < 0 {
             // VFS already returns a negative errno. File.createNewFile() relies on
@@ -708,6 +708,19 @@ pub mod sys_newfstatat {
             }
         } else {
             if dirfd != AT_FDCWD && !path_str.starts_with('/') {
+                if let Some(full) = resolve_dirfd_path(dirfd, path_str) {
+                    let nul = alloc::format!("{}\0", full);
+                    if vfs_syscalls::stat(nul.as_ptr() as *const c_char, &mut bk_stat) < 0 {
+                        return LINUX_ENOENT as usize;
+                    }
+                    let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
+                    if let Some((uid, gid)) = lookup_path_owner(&full) {
+                        linux_stat.st_uid = uid;
+                        linux_stat.st_gid = gid;
+                    }
+                    unsafe { *statbuf = linux_stat };
+                    return 0;
+                }
                 return LINUX_ENOENT as usize;
             }
             if vfs_syscalls::stat(pathname, &mut bk_stat) < 0 {
@@ -726,7 +739,7 @@ pub mod sys_newfstatat {
                 linux_stat.st_gid = gid;
             }
         }
-        if path_str.contains("ld.config") {
+        if path_str.contains("ld.config") || path_str.contains("resource-cache") {
             log::info!(
                 "linux_abi: fstatat({}) -> size={} mode={:#o} uid={}",
                 path_str,
