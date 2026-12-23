@@ -515,10 +515,7 @@ pub mod sys_openat {
             // EEXIST for O_EXCL to distinguish an existing file from an I/O error.
             if fd == -libc::EEXIST && (bk_flags & libc::O_EXCL) != 0 {
                 log::debug!("linux_abi: exclusive create found existing file");
-            } else if (path_str.ends_with(".so") && !path_str.contains("libld_preload"))
-                || path_str.contains("config")
-                || path_str.contains("public.libraries")
-            {
+            } else if path_str.contains("public.libraries") {
                 log::info!("linux_abi: open failed: {} errno={}", path_str, fd);
             }
             return fd as usize;
