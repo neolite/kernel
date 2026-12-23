@@ -29,7 +29,7 @@ use crate::{
 use alloc::sync::{Arc, Weak};
 use core::{
     str,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 use rsext4::{
@@ -219,10 +219,13 @@ fn ext4_error(error: Ext4Error) -> Error {
     error.into()
 }
 
+static NEXT_EXT4_DEV: AtomicUsize = AtomicUsize::new(16);
+
 pub struct Ext4FileSystem {
     core: Mutex<Ext4Core>,
     root: Arc<Ext4Inode>,
     anonymous: Arc<TmpFileSystem>,
+    dev_id: usize,
     readonly: bool,
     mounted: AtomicBool,
 }
@@ -252,10 +255,12 @@ impl Ext4FileSystem {
         let mut core = Ext4::mount(device, services, options).map_err(ext4_error)?;
         let root_info = core.inode(core.root_inode()).map_err(ext4_error)?;
 
+        let dev_id = NEXT_EXT4_DEV.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new_cyclic(move |weak_fs| Self {
             core: Mutex::new(core),
             root: Ext4Inode::new_root(weak_fs.clone(), root_info),
             anonymous: TmpFileSystem::new(),
+            dev_id,
             readonly: options.readonly,
             // The writable root is registered directly. Secondary mounts use Dcache::mount.
             mounted: AtomicBool::new(!options.readonly),
@@ -319,7 +324,7 @@ impl FileSystem for Ext4FileSystem {
         FileSystemInfo {
             magic: EXT4_MAGIC,
             flags: usize::from(self.readonly), // Linux ST_RDONLY = 1
-            dev: 1,
+            dev: self.dev_id,
             namelen: NAME_MAX,
             bsize: stats.block_size as usize,
             frsize: stats.block_size as usize,
@@ -660,7 +665,8 @@ impl InodeOps for Ext4Inode {
     }
 
     fn file_attr(&self) -> FileAttr {
-        FileAttr::new(0, 0, &self.inode_attr())
+        let dev = self.filesystem().map(|fs| fs.dev_id).unwrap_or(1);
+        FileAttr::new(dev, 0, &self.inode_attr())
     }
 
     fn mode(&self) -> InodeMode {
