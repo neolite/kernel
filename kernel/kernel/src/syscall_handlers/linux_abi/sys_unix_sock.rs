@@ -409,6 +409,8 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 && !trimmed.contains("dirty-image-objects")
                 && !trimmed.contains("Class not found:")
                 && !trimmed.contains("Couldn't find field")
+                && !trimmed.contains("failed to find resource")
+                && !trimmed.contains("failed to parse idmap header")
             {
                 log::info!("[logcat] {}", trimmed);
             }

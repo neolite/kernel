@@ -528,7 +528,7 @@ pub mod sys_openat {
         } else {
             vfs_syscalls::open(pathname, bk_flags, mode)
         };
-        if path_str.contains("ld.config") || path_str.contains("resource-cache") {
+        if path_str.contains("ld.config") || path_str.contains("framework-res__jason") || path_str.contains("idmap") {
             log::info!("linux_abi: openat({}, flags={:#x}) -> fd={}", path_str, flags, fd);
         }
         if fd < 0 {
@@ -739,7 +739,7 @@ pub mod sys_newfstatat {
                 linux_stat.st_gid = gid;
             }
         }
-        if path_str.contains("ld.config") || path_str.contains("resource-cache") {
+        if path_str.contains("ld.config") || path_str.contains("framework-res__jason") || path_str.contains("idmap") {
             log::info!(
                 "linux_abi: fstatat({}) -> size={} mode={:#o} uid={}",
                 path_str,
