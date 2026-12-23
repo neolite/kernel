@@ -595,6 +595,16 @@ pub mod sys_fstat {
         if statbuf.is_null() {
             return LINUX_EFAULT as usize;
         }
+        if super::super::sys_unix_sock::is_unix_fd(fd) {
+            let mut linux_stat = unsafe { core::mem::zeroed::<LinuxStat>() };
+            linux_stat.st_mode = 0o010666; // S_IFIFO | 0666 (pipe / unix stream)
+            linux_stat.st_nlink = 1;
+            linux_stat.st_blksize = 4096;
+            unsafe {
+                core::ptr::write(statbuf, linux_stat);
+            }
+            return 0;
+        }
         let mut bk_stat = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
         if vfs_syscalls::fstat(fd, &mut bk_stat) < 0 {
             return LINUX_EBADF as usize;

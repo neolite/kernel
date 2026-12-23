@@ -239,6 +239,12 @@ pub mod sys_exit {
                 }
             }
         }
+        if group {
+            #[cfg(enable_process)]
+            if let Some(proc) = crate::process::current_process() {
+                super::super::sys_unix_sock::unix_on_exit(proc.pid().0 as u32);
+            }
+        }
         CHILDREN.irqsave_lock().exit(pid, status, group);
         log::info!("[linux_abi] pid={} exited with status {}", pid, status);
         scheduler::retire_me();

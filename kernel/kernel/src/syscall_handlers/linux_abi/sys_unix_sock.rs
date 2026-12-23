@@ -285,7 +285,63 @@ pub fn unix_poll_events(fd: i32) -> u32 {
     ev
 }
 
-pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
+pub fn unix_on_exit(pid: u32) {
+    let mut closed_any = false;
+    {
+        let mut tbl = UNIX_TABLE.irqsave_lock();
+        tbl.aliases.retain(|&(owner, _), _| owner != pid);
+        let mut dead_keys = Vec::new();
+        for (&k, sock) in tbl.sockets.iter_mut() {
+            if let Some(pos) = sock.owners.iter().position(|&p| p == pid) {
+                sock.owners.remove(pos);
+                if sock.owners.is_empty() {
+                    dead_keys.push(k);
+                }
+            }
+        }
+        let mut dead_tx = Vec::new();
+        for k in dead_keys {
+            if let Some(sock) = tbl.sockets.remove(&k) {
+                if let Some(path) = sock.bound_path {
+                    if tbl.listeners.get(&path) == Some(&k) {
+                        tbl.listeners.remove(&path);
+                    }
+                }
+                if let Some(tx) = sock.tx {
+                    dead_tx.push(tx);
+                }
+            }
+        }
+        for tx in dead_tx {
+            let has_writer = tbl.sockets.values().any(|s| {
+                s.tx.as_ref().is_some_and(|other| Arc::ptr_eq(other, &tx))
+            });
+            if !has_writer {
+                tx.irqsave_lock().closed = true;
+                closed_any = true;
+            }
+        }
+    }
+    if closed_any {
+        super::sys_android::notify_epoll_io();
+    }
+}
+
+pub fn unix_set_nonblock(fd: i32, nonblock: bool) {
+    let mut tbl = UNIX_TABLE.irqsave_lock();
+    if let Some(key) = tbl.key(fd) {
+        if let Some(sock) = tbl.sockets.get_mut(&key) {
+            sock.nonblock = nonblock;
+        }
+    }
+}
+
+pub fn unix_get_nonblock(fd: i32) -> bool {
+    let tbl = UNIX_TABLE.irqsave_lock();
+    tbl.get(fd).is_some_and(|s| s.nonblock)
+}
+
+pub fn unix_create_pipe(nonblock: bool) -> Result<(i32, i32), isize> {
     vfs_slots!(used);
     let mut tbl = UNIX_TABLE.irqsave_lock();
     let Some((rfd, wfd)) = tbl.alloc_pair(used) else {
@@ -301,7 +357,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             is_logd: false,
             is_lmkd: false,
             packet_mode: false,
-            nonblock: true,
+            nonblock,
             accept_queue: VecDeque::new(),
             rx: Some(p.clone()),
             tx: None,
@@ -317,7 +373,7 @@ pub fn unix_create_pipe() -> Result<(i32, i32), isize> {
             is_logd: false,
             is_lmkd: false,
             packet_mode: false,
-            nonblock: true,
+            nonblock,
             accept_queue: VecDeque::new(),
             rx: None,
             tx: Some(p),
@@ -439,6 +495,13 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
         }
         pipe.packets.push_back(data.to_vec());
     } else {
+        if fd == 1 && data.len() <= 512 {
+            if let Ok(s) = core::str::from_utf8(data) {
+                if s.contains("idmap") {
+                    log::info!("[pipe-stdout] {}", s.trim());
+                }
+            }
+        }
         pipe.buf.extend(data.iter().copied());
     }
     drop(pipe);

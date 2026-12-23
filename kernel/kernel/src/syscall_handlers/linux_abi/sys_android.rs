@@ -1608,6 +1608,17 @@ pub mod sys_fcntl_linux {
             if cmd == libc::F_GETFD as usize {
                 return super::super::sys_unix_sock::unix_cloexec(fd) as usize;
             }
+            if cmd == libc::F_GETFL as usize {
+                return if super::super::sys_unix_sock::unix_get_nonblock(fd) {
+                    0x800 // O_NONBLOCK
+                } else {
+                    0
+                };
+            }
+            if cmd == libc::F_SETFL as usize {
+                super::super::sys_unix_sock::unix_set_nonblock(fd, (arg & 0x800) != 0);
+                return 0;
+            }
             if cmd == (libc::F_DUPFD as usize) || cmd == F_DUPFD_CLOEXEC {
                 return super::super::sys_unix_sock::unix_dup_from(fd, arg as i32) as usize;
             }
@@ -1744,11 +1755,12 @@ pub mod sys_pipe2 {
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, fds, *mut i32);
+        map_args!(ctx.args, 0, fds, *mut i32, flags, i32);
         if fds.is_null() {
             return LINUX_EFAULT as usize;
         }
-        match super::super::sys_unix_sock::unix_create_pipe() {
+        let nonblock = (flags & 0x800) != 0; // O_NONBLOCK
+        match super::super::sys_unix_sock::unix_create_pipe(nonblock) {
             Ok((rfd, wfd)) => {
                 unsafe {
                     *fds.add(0) = rfd;

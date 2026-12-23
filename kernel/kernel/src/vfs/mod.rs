@@ -103,48 +103,48 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
             append_log(format_args!("[vendor] mount failed: {:?}", err));
         }
     }
-    // Probe cache partition strictly read-only first to inspect existing contents.
-    match ext4::Ext4FileSystem::new_read_only("emmc-cache") {
+    // Mount dedicated `cache` partition RW at /cache_rw (STRICTLY isolated to GPT `cache`, never `cust`/`vendor`).
+    // All BlueOS persistent caches live under /cache_rw/blueos_cache/; stock recovery/backup dirs are untouched.
+    let mut cache_rw_ready = false;
+    match ext4::Ext4FileSystem::new("emmc-cache") {
         Ok(cache_fs) => {
-            let info = cache_fs.fs_info();
-            append_log(format_args!(
-                "[cache-probe] ext4 RO ok: bsize={} blocks={} bfree={} bavail={} files={} ffree={}",
-                info.bsize, info.blocks, info.bfree, info.bavail, info.files, info.ffree
-            ));
-            let mut buf = [0u8; 2048];
-            let mut reader = dirent::DirBufferReader::new(&mut buf);
-            let cache_root = cache_fs.root_inode();
-            match cache_root.getdents_at(0, &mut reader) {
-                Ok(count) => {
-                    let total = reader.recv_len();
-                    let mut pos = 0usize;
-                    let mut names = String::new();
-                    while pos + dirent::Dirent::NAME_OFFSET <= total {
-                        let d = unsafe { dirent::Dirent::from_buf_ref(&buf[pos..]) };
-                        let reclen = d.reclen() as usize;
-                        if reclen == 0 || pos + reclen > total {
-                            break;
-                        }
-                        if let Ok(name) = d.name() {
-                            if !names.is_empty() {
-                                names.push(',');
-                            }
-                            names.push_str(&name.to_string_lossy());
-                        }
-                        pos += reclen;
-                    }
+            if ensure_directory(root, "cache_rw", InodeMode::from(0o755)).is_ok() {
+                let point = Dcache::new(cache_fs.root_inode(), String::from("cache_rw"), root.get_weak_ref());
+                if point.mount(cache_fs.clone()).is_ok() {
+                    let info = cache_fs.fs_info();
                     append_log(format_args!(
-                        "[cache-probe] entries({})=[{}]",
-                        count, names
+                        "[cache-rw] mounted emmc-cache RW at /cache_rw (free={} MiB)",
+                        (info.bavail as u64 * info.bsize as u64) / (1024 * 1024)
                     ));
-                }
-                Err(err) => {
-                    append_log(format_args!("[cache-probe] getdents_at failed: {:?}", err));
+                    if let Ok(cache_rw) = root.lookup("cache_rw") {
+                        let _ = ensure_directory(&cache_rw, "blueos_cache", InodeMode::from(0o777));
+                        if let Ok(bc) = cache_rw.lookup("blueos_cache") {
+                            let rc_ok = ensure_directory(&bc, "resource-cache", InodeMode::from(0o777)).is_ok();
+                            let pc_ok = ensure_directory(&bc, "package_cache", InodeMode::from(0o775)).is_ok();
+                            cache_rw_ready = rc_ok && pc_ok;
+                            let _ = cache_fs.sync();
+                            append_log(format_args!(
+                                "[cache-rw] blueos_cache ready: resource-cache={} package_cache={}",
+                                rc_ok, pc_ok
+                            ));
+                        }
+                    }
                 }
             }
         }
         Err(err) => {
-            append_log(format_args!("[cache-probe] ext4 RO mount failed: {:?}", err));
+            append_log(format_args!("[cache-rw] ext4 RW mount failed (fallback to RAM): {:?}", err));
+        }
+    }
+    if let Ok(data_dir) = root.lookup("data") {
+        if cache_rw_ready {
+            let _ = data_dir.new_symlink("resource-cache", "/cache_rw/blueos_cache/resource-cache");
+            if let Ok(sys_dir) = data_dir.lookup("system") {
+                let _ = sys_dir.new_symlink("package_cache", "/cache_rw/blueos_cache/package_cache");
+            }
+            append_log(format_args!("[cache-rw] linked /data/resource-cache & /data/system/package_cache -> /cache_rw/blueos_cache"));
+        } else {
+            let _ = ensure_directory(&data_dir, "resource-cache", InodeMode::from(0o777));
         }
     }
 
