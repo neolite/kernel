@@ -113,6 +113,9 @@ pub fn init_el1_enable_mmu() {
             + SCTLR_EL1::SA::Enable
             + SCTLR_EL1::WXN::Disable,
     );
+    // Allow EL0 cache maintenance (DC CVAU / IC IVAU), CTR_EL0 reads, and DC ZVA
+    // — required by ART JIT __builtin___clear_cache on AArch64 (UCI=26, UCT=15, DZE=14).
+    SCTLR_EL1.set(SCTLR_EL1.get() | (1 << 26) | (1 << 15) | (1 << 14));
     isb(SY);
 }
 
