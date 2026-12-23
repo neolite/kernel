@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static CONTROLLER: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
 static VENDOR_SLICE: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
+static CACHE_SLICE: SpinLock<Option<PartitionSlice>> = SpinLock::new(None);
 static LOG_LOCK: SpinLock<()> = SpinLock::new(());
 
 const LOG_CAP: usize = 8192;
@@ -78,6 +79,7 @@ const BLOCK: usize = 0x04;
 const ONE_SECTOR: u32 = (1 << 16) | 512;
 const MODE_CMD: usize = 0x0c;
 const READ_COUNTED: u32 = (1 << 4) | (1 << 1) | 1; // READ | BLK_CNT_EN | DMA_EN
+const WRITE_COUNTED: u32 = (1 << 1) | 1; // BLK_CNT_EN | DMA_EN (DATA_OUT)
 const HOST_CTRL: usize = 0x28;
 const DMA_SEL: u8 = 0x18;
 const STATE: usize = 0x24;
@@ -207,20 +209,20 @@ fn power_on() -> Result<()> {
 }
 
 fn command(cmd: u8, arg: u32) -> Result<u32> {
-    if !gpt::allowed(cmd) {
+    if !gpt::allowed(cmd) && !gpt::allowed_write_lba(cmd, arg, *CACHE_SLICE.lock()) {
         return Err("forbidden command");
     }
     let flags: u32 = match cmd {
         0 => 0,
-        1 => 2,     // R3
-        2 => 9,     // R2
-        7 => 0x1b,  // R1b
-        17 => 0x3a, // R1 with data
+        1 => 2,          // R3
+        2 => 9,          // R2
+        7 => 0x1b,       // R1b
+        17 | 24 => 0x3a, // R1 with data
         _ => 0x1a,
     };
     wait(STATE, 3, 0, "inhibit timeout")?;
     write(IRQ, EVENTS);
-    let mode = if cmd == 17 {
+    let mode = if cmd == 17 || cmd == 24 {
         // SDHCI v3 ADMA64: 12-byte little-endian descriptor, then padding.
         // VALID | END | TRAN, with a byte length in the upper halfword.
         let addr = SDHCI_DMA_PHYS + DATA_OFFSET;
@@ -245,7 +247,7 @@ fn command(cmd: u8, arg: u32) -> Result<u32> {
         if invalid {
             return Err("ADMA64 setup readback");
         }
-        READ_COUNTED
+        if cmd == 17 { READ_COUNTED } else { WRITE_COUNTED }
     } else {
         0
     };
@@ -394,10 +396,34 @@ fn block(lba: u32, data: &mut Sector) -> Result<()> {
     Ok(())
 }
 
-fn dump() -> Result<(Option<PartitionSlice>, Option<PartitionSlice>)> {
+fn write_block(lba: u32, data: &Sector) -> Result<()> {
+    // Double-check against the locked cache slice before touching DMA or bus.
+    if !gpt::allowed_write_lba(24, lba, *CACHE_SLICE.lock()) {
+        return Err("write outside cache partition");
+    }
+    for (i, chunk) in data.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        let addr = SDHCI_DMA_VIRT + DATA_OFFSET + 4 * i;
+        unsafe { core::ptr::write_volatile(addr as *mut u32, word) };
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    let transfer = command(24, lba)
+        .and_then(|_| wait(IRQ, TRANSFER, TRANSFER, "write transfer timeout"))
+        .and_then(|_| wait(STATE, 2, 0, "write busy timeout"));
+    if let Err(reason) = transfer {
+        emmc_log!("WRITE LBA={} ADMA_ERR={:02x}", lba, byte(ADMA_ERR));
+        reset_lines();
+        return Err(reason);
+    }
+    write(IRQ, TRANSFER);
+    Ok(())
+}
+
+fn dump() -> Result<(Option<PartitionSlice>, Option<PartitionSlice>, Option<PartitionSlice>)> {
     let mut cust = None;
     let mut vendor = None;
     let mut system = None;
+    let mut cache = None;
     let mut sector = [0; 512];
     block(0, &mut sector)?;
     if sector[510..] != [0x55, 0xaa]
@@ -434,6 +460,15 @@ fn dump() -> Result<(Option<PartitionSlice>, Option<PartitionSlice>)> {
                 }
                 system = Some(PartitionSlice {
                     start: u32::try_from(first).map_err(|_| "system LBA overflow")?,
+                    blocks,
+                });
+            }
+            if label == "cache" {
+                if cache.is_some() {
+                    return Err("duplicate cache partition");
+                }
+                cache = Some(PartitionSlice {
+                    start: u32::try_from(first).map_err(|_| "cache LBA overflow")?,
                     blocks,
                 });
             }
@@ -474,13 +509,31 @@ fn dump() -> Result<(Option<PartitionSlice>, Option<PartitionSlice>)> {
         }
     }
     // Jason repurposes cust for vendor. Prefer an explicit vendor if both exist.
-    Ok((system, vendor.or(cust)))
+    let resolved_vendor = vendor.or(cust);
+    let safe_cache = cache.filter(|c| {
+        let overlaps = |other: Option<PartitionSlice>| {
+            let Some(o) = other else { return false };
+            let c_start = u64::from(c.start);
+            let c_end = c_start.saturating_add(c.blocks);
+            let o_start = u64::from(o.start);
+            let o_end = o_start.saturating_add(o.blocks);
+            c_start < o_end && o_start < c_end
+        };
+        if overlaps(system) || overlaps(vendor) || overlaps(cust) {
+            emmc_log!("[GPT] REJECTED cache: overlaps system/vendor/cust");
+            false
+        } else {
+            true
+        }
+    });
+    Ok((system, resolved_vendor, safe_cache))
 }
 
 pub fn probe_and_dump_gpt() -> Result<()> {
     let mut system = CONTROLLER.lock();
     *system = None;
     *VENDOR_SLICE.lock() = None;
+    *CACHE_SLICE.lock() = None;
     let power = byte(POWER);
     emmc_log!("[eMMC] VER={:04x} CAP={:08x}", half(0xfe), reg(0x40));
     emmc_log!(
@@ -498,9 +551,10 @@ pub fn probe_and_dump_gpt() -> Result<()> {
     }
     let result = with_events(|| {
         prepare(power & 1 == 0)?;
-        let (system_slice, vendor_slice) = dump()?;
+        let (system_slice, vendor_slice, cache_slice) = dump()?;
         *system = system_slice;
         *VENDOR_SLICE.lock() = vendor_slice;
+        *CACHE_SLICE.lock() = cache_slice;
         Ok(())
     });
     if let Err(reason) = result {
@@ -526,6 +580,11 @@ fn with_events(operation: impl FnOnce() -> Result<()>) -> Result<()> {
 fn read_sector_locked(lba: u32, sector: &mut Sector) -> Result<()> {
     let _guard = CONTROLLER.lock();
     with_events(|| block(lba, sector))
+}
+
+fn write_sector_locked(lba: u32, sector: &Sector) -> Result<()> {
+    let _guard = CONTROLLER.lock();
+    with_events(|| write_block(lba, sector))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -619,6 +678,111 @@ pub fn register_system_block() -> bool {
 pub fn register_vendor_block() -> bool {
     let slice = *VENDOR_SLICE.lock();
     register_partition("emmc-vendor", 2, slice)
+}
+
+/// Read-write block device strictly restricted to the GPT `cache` partition (256 MiB).
+/// Never aliases `system`, `vendor`/`cust`, `userdata`, `boot`, `recovery`, or `modem`.
+struct EmmcCacheBlock {
+    minor: usize,
+    slice: PartitionSlice,
+}
+
+impl ErrorType for EmmcCacheBlock {
+    type Error = EmmcBlockError;
+}
+
+impl BlockDriverOps for EmmcCacheBlock {
+    fn device_id(&self) -> DeviceId {
+        DeviceId::new(179, self.minor)
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn capacity(&self) -> u64 {
+        self.slice.blocks
+    }
+
+    fn sector_size(&self) -> u16 {
+        512
+    }
+
+    fn read_blocks(
+        &mut self,
+        block_id: usize,
+        buf: &mut [u8],
+    ) -> core::result::Result<(), Self::Error> {
+        let first = self
+            .slice
+            .translate(block_id as u64, (buf.len() / 512) as u64);
+        let Some(first) = first.filter(|_| buf.len() % 512 == 0) else {
+            return Err(EmmcBlockError::InvalidRange);
+        };
+        for (index, chunk) in buf.chunks_exact_mut(512).enumerate() {
+            let lba = first + index as u32;
+            let sector = chunk.try_into().map_err(|_| EmmcBlockError::InvalidRange)?;
+            read_sector_locked(lba, sector).map_err(EmmcBlockError::Read)?;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(
+        &mut self,
+        block_id: usize,
+        buf: &[u8],
+    ) -> core::result::Result<(), Self::Error> {
+        let first = self
+            .slice
+            .translate(block_id as u64, (buf.len() / 512) as u64);
+        let Some(first) = first.filter(|_| buf.len() % 512 == 0) else {
+            return Err(EmmcBlockError::InvalidRange);
+        };
+        for (index, chunk) in buf.chunks_exact(512).enumerate() {
+            let lba = first + index as u32;
+            if !gpt::allowed_write_lba(24, lba, Some(self.slice)) {
+                return Err(EmmcBlockError::ReadOnly);
+            }
+            let sector: &Sector = chunk.try_into().map_err(|_| EmmcBlockError::InvalidRange)?;
+            write_sector_locked(lba, sector).map_err(|reason| {
+                emmc_log!("[eMMC] CMD24 LBA={} failed: {}", lba, reason);
+                EmmcBlockError::Read(reason)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+pub fn register_cache_block_ro() -> bool {
+    let slice = *CACHE_SLICE.lock();
+    let ok = register_partition("emmc-cache", 3, slice);
+    if ok {
+        if let Some(s) = slice {
+            emmc_log!("[eMMC] registered RO emmc-cache start={} blocks={}", s.start, s.blocks);
+        }
+    }
+    ok
+}
+
+pub fn register_cache_block_rw() -> bool {
+    let Some(slice) = *CACHE_SLICE.lock() else {
+        emmc_log!("[eMMC] no cache partition");
+        return false;
+    };
+    let driver = Arc::new(SpinLock::new(EmmcCacheBlock { slice, minor: 3 }));
+    let result = Block::<EmmcBlockError, 512>::new("emmc-cache", driver).and_then(|block| {
+        DeviceManager::get().register_device(String::from("emmc-cache"), Arc::new(block))
+    });
+    if let Err(err) = result {
+        emmc_log!("[eMMC] register emmc-cache failed: {:?}", err);
+        return false;
+    }
+    emmc_log!("[eMMC] registered RW emmc-cache start={} blocks={}", slice.start, slice.blocks);
+    true
 }
 
 fn register_partition(name: &'static str, minor: usize, slice: Option<PartitionSlice>) -> bool {

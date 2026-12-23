@@ -3,6 +3,23 @@ pub fn allowed(cmd: u8) -> bool {
     matches!(cmd, 0 | 1 | 2 | 3 | 7 | 13 | 16 | 17)
 }
 
+/// Write policy: CMD24 (single-block write) is ONLY allowed when `lba` falls strictly
+/// inside the explicitly registered `cache` partition slice. All other partitions
+/// (system, vendor/cust, userdata, boot, recovery, modem, persist, GPT) remain unwriteable.
+pub fn allowed_write_lba(cmd: u8, lba: u32, cache: Option<PartitionSlice>) -> bool {
+    if cmd != 24 {
+        return false;
+    }
+    let Some(slice) = cache else {
+        return false;
+    };
+    let Some(end) = u64::from(slice.start).checked_add(slice.blocks) else {
+        return false;
+    };
+    let lba_u64 = u64::from(lba);
+    lba_u64 >= u64::from(slice.start) && lba_u64 < end && end <= (1u64 << 32)
+}
+
 pub type Sector = [u8; 512];
 
 fn word(data: &[u8], offset: usize) -> u32 {

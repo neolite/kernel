@@ -331,6 +331,29 @@ fn emmc_read_only_policy() {
 }
 
 #[kani::proof]
+fn emmc_cache_write_strictly_bounded() {
+    let cmd: u8 = kani::any();
+    let lba: u32 = kani::any();
+    let has_cache: bool = kani::any();
+    let cache = if has_cache {
+        Some(gpt::PartitionSlice {
+            start: kani::any(),
+            blocks: kani::any(),
+        })
+    } else {
+        None
+    };
+    if gpt::allowed_write_lba(cmd, lba, cache) {
+        assert_eq!(cmd, 24);
+        let slice = cache.unwrap();
+        let end = u128::from(slice.start) + u128::from(slice.blocks);
+        assert!(end <= (1u128 << 32));
+        assert!(u128::from(lba) >= u128::from(slice.start));
+        assert!(u128::from(lba) < end);
+    }
+}
+
+#[kani::proof]
 #[kani::unwind(5)]
 fn wait4_reaps_once_and_preserves_status() {
     check_wait4(kani::any(), kani::any());

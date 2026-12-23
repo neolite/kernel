@@ -139,6 +139,7 @@ extern "C" fn init() {
     #[cfg(all(enable_vfs, target_board = "sdm660_jason"))]
     if crate::boards::sdhci::register_system_block() {
         let vendor_registered = crate::boards::sdhci::register_vendor_block();
+        let _ = crate::boards::sdhci::register_cache_block_ro();
         if let Err(err) = vfs::mount_system_ro(vendor_registered) {
             crate::boards::sdhci::append_log(format_args!("[system_ro] mount failed: {:?}", err));
         }

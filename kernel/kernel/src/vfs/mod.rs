@@ -103,6 +103,50 @@ pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
             append_log(format_args!("[vendor] mount failed: {:?}", err));
         }
     }
+    // Probe cache partition strictly read-only first to inspect existing contents.
+    match ext4::Ext4FileSystem::new_read_only("emmc-cache") {
+        Ok(cache_fs) => {
+            let info = cache_fs.fs_info();
+            append_log(format_args!(
+                "[cache-probe] ext4 RO ok: bsize={} blocks={} bfree={} bavail={} files={} ffree={}",
+                info.bsize, info.blocks, info.bfree, info.bavail, info.files, info.ffree
+            ));
+            let mut buf = [0u8; 2048];
+            let mut reader = dirent::DirBufferReader::new(&mut buf);
+            let cache_root = cache_fs.root_inode();
+            match cache_root.getdents_at(0, &mut reader) {
+                Ok(count) => {
+                    let total = reader.recv_len();
+                    let mut pos = 0usize;
+                    let mut names = String::new();
+                    while pos + dirent::Dirent::NAME_OFFSET <= total {
+                        let d = unsafe { dirent::Dirent::from_buf_ref(&buf[pos..]) };
+                        let reclen = d.reclen() as usize;
+                        if reclen == 0 || pos + reclen > total {
+                            break;
+                        }
+                        if let Ok(name) = d.name() {
+                            if !names.is_empty() {
+                                names.push(',');
+                            }
+                            names.push_str(&name.to_string_lossy());
+                        }
+                        pos += reclen;
+                    }
+                    append_log(format_args!(
+                        "[cache-probe] entries({})=[{}]",
+                        count, names
+                    ));
+                }
+                Err(err) => {
+                    append_log(format_args!("[cache-probe] getdents_at failed: {:?}", err));
+                }
+            }
+        }
+        Err(err) => {
+            append_log(format_args!("[cache-probe] ext4 RO mount failed: {:?}", err));
+        }
+    }
 
     for (name, target) in [
         ("system", "/system_ro/system"),

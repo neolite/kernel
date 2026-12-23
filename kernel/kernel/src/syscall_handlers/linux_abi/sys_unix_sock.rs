@@ -411,6 +411,8 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 && !trimmed.contains("Couldn't find field")
                 && !trimmed.contains("failed to find resource")
                 && !trimmed.contains("failed to parse idmap header")
+                && !trimmed.contains("Read Aconfig default flag value")
+                && trimmed != "AconfigFlags"
             {
                 log::info!("[logcat] {}", trimmed);
             }
