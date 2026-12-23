@@ -579,7 +579,7 @@ pub mod sys_faccessat {
         }
         let mut bk_stat = unsafe { core::mem::zeroed::<vfs_syscalls::Stat>() };
         if vfs_syscalls::stat(pathname, &mut bk_stat) < 0 {
-            log::info!("linux_abi: faccessat missing: {}", path_str);
+            log::debug!("linux_abi: faccessat missing: {}", path_str);
             return LINUX_ENOENT as usize;
         }
         0
