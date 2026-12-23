@@ -1,4 +1,4 @@
-pub const CAPACITY: usize = 16 * 1024;
+pub const CAPACITY: usize = 256 * 1024;
 
 pub struct ConsoleRing {
     bytes: [u8; CAPACITY],
