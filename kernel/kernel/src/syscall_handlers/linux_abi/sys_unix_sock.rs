@@ -261,8 +261,12 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
     if is_logd {
         // Print printable logcat payload from /dev/socket/logdw directly to console!
         let data = unsafe { core::slice::from_raw_parts(buf, len) };
-        if data.len() > 11 {
-            let msg = &data[11..];
+        if data.len() > 1 && !(data.len() == 11 && data[0] < 8) {
+            let msg = if data.len() > 12 && data[0] < 8 && data[1] == 0 {
+                &data[11..]
+            } else {
+                data
+            };
             let mut text = alloc::string::String::new();
             for &b in msg {
                 if (0x20..=0x7e).contains(&b) {
@@ -272,16 +276,15 @@ pub fn unix_write(fd: i32, buf: *const u8, len: usize) -> isize {
                 }
             }
             let trimmed = text.trim();
-            if !trimmed.is_empty()
+            if trimmed.len() >= 4
                 && !trimmed.contains("lowmemorykiller")
                 && !trimmed.contains("lmkd")
-                && !trimmed.contains("No such file or directory")
                 && !trimmed.contains("camera service")
                 && !trimmed.contains("ice is unavailable")
                 && !trimmed.contains("Failed to set layer")
-                && trimmed != "ager"
-                && trimmed != "erGlobal"
-                && trimmed != "tethering"
+                && !trimmed.contains("dirty-image-objects")
+                && !trimmed.contains("Class not found:")
+                && !trimmed.contains("Couldn't find field")
             {
                 log::info!("[logcat] {}", trimmed);
             }
