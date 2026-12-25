@@ -322,6 +322,9 @@ macro_rules! syscall_table {
                     return ret;
                 })*
                 _ => {
+                    if ctx.nr == 36 {
+                        return linux_abi::sys_symlinkat::handle_context(ctx);
+                    }
                     if ctx.nr == 228 {
                         // mlock(): avoid PinnerService ENOSYS noise.
                         return 0;

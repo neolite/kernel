@@ -700,11 +700,12 @@ pub mod sys_socket {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, domain, i32, sock_type, i32, _proto, i32);
+        const AF_KEY: i32 = 15;
         const AF_NETLINK: i32 = 16;
-        if domain != AF_UNIX && domain != AF_NETLINK {
+        if domain != AF_UNIX && domain != AF_NETLINK && domain != AF_KEY {
             return LINUX_EAFNOSUPPORT as usize;
         }
-        let is_netlink = domain == AF_NETLINK;
+        let is_netlink = domain == AF_NETLINK || domain == AF_KEY;
         let nonblock = (sock_type & 0x800) != 0;
         let base_type = sock_type & 0xff;
         let packet_mode = is_netlink || base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;

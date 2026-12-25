@@ -1892,6 +1892,43 @@ pub mod sys_renameat2 {
     }
 }
 
+pub mod sys_symlinkat {
+    use super::*;
+
+    #[inline]
+    pub fn handle_context(ctx: &Context) -> usize {
+        map_args!(ctx.args, 0, target, *const c_char, newdirfd, i32, linkpath, *const c_char);
+        if target.is_null() || linkpath.is_null() {
+            return (-14isize) as usize; // EFAULT
+        }
+        let Ok(target_str) = (unsafe { CStr::from_ptr(target) }).to_str() else {
+            return LINUX_EINVAL as usize;
+        };
+        let Ok(link_str) = (unsafe { CStr::from_ptr(linkpath) }).to_str() else {
+            return LINUX_EINVAL as usize;
+        };
+        let Some(full_link) = resolve_dirfd_path(newdirfd, link_str) else {
+            return LINUX_ENOENT as usize;
+        };
+        let Some((parent, name)) = crate::vfs::path::find_parent_and_name(&full_link) else {
+            return LINUX_ENOENT as usize;
+        };
+        match parent.create_symlink(name, target_str) {
+            Ok(_) => 0,
+            Err(e) if e == crate::error::code::EEXIST => {
+                // Single-namespace Android Zygote mount isolation expects /data/user/<id>
+                // symlink creation to succeed after a no-op private mount().
+                if full_link.starts_with("/data/user/") {
+                    0
+                } else {
+                    (-17isize) as usize // EEXIST
+                }
+            }
+            Err(_) => LINUX_EINVAL as usize,
+        }
+    }
+}
+
 pub mod sys_fsync {
     use super::*;
 

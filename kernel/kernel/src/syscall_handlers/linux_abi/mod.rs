@@ -49,7 +49,7 @@ pub(super) use sys_fs::sys_bpf;
 pub(super) use sys_fs::{
     sys_faccessat, sys_fchown, sys_fchownat, sys_fgetxattr, sys_fsetxattr, sys_fstat,
     sys_fsync, sys_getdents64, sys_lgetxattr, sys_lsetxattr, sys_newfstatat, sys_openat,
-    sys_pread64, sys_pwrite64, sys_renameat2, sys_statx,
+    sys_pread64, sys_pwrite64, sys_renameat2, sys_statx, sys_symlinkat,
 };
 pub(super) use sys_memfd::sys_memfd_create;
 pub(super) use sys_mmap::{sys_mprotect, sys_mremap};
