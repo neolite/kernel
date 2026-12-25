@@ -252,9 +252,21 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
                 }
                 show_exception(esr, context)
             }
-            _ => show_exception(esr, context),
+            _ => {
+                if ESR_EL1::EC.read(esr) == 0x18 && (context.spsr & 0xf) == 0 {
+                    if try_emulate_el0_sys_insn(esr, context) {
+                        return context as *const _ as usize;
+                    }
+                }
+                show_exception(esr, context)
+            }
         },
         _ => {
+            if ESR_EL1::EC.read(esr) == 0x18 && (context.spsr & 0xf) == 0 {
+                if try_emulate_el0_sys_insn(esr, context) {
+                    return context as *const _ as usize;
+                }
+            }
             panic!(
                 "Unhandled exception: ESR_EL1={:#x}\n======== error stack ======== \n{}",
                 esr, context
@@ -262,6 +274,108 @@ extern "C" fn handle_sync(context: &mut Context) -> usize {
         }
     };
     context as *const _ as usize
+}
+
+/// Emulate EL0 trapped MRS/SYS instructions (EC=0x18) just like Linux `arch/arm64/kernel/traps.c`:
+/// CPU ID/feature register reads (`MIDR_EL1`, `ID_AA64*`, `CTR_EL0`, `DCZID_EL0`) and
+/// EL0 cache maintenance (`DC CVAU/CVAC/CIVAC`, `IC IVAU`) used by ART JIT `__builtin___clear_cache`.
+fn try_emulate_el0_sys_insn(esr: u64, context: &mut Context) -> bool {
+    let iss = esr & 0x01ff_ffff;
+    let direction = iss & 1; // 1 = MRS (read), 0 = MSR/SYS (write / cache maint)
+    let crm = (iss >> 1) & 0xf;
+    let rt = ((iss >> 5) & 0x1f) as usize;
+    let crn = (iss >> 10) & 0xf;
+    let op1 = (iss >> 14) & 0x7;
+    let op2 = (iss >> 17) & 0x7;
+    let op0 = (iss >> 20) & 0x3;
+
+    // Ensure UCI(26), UCT(15), DZE(14) are enabled on this core so future EL0 cache ops run natively.
+    unsafe {
+        let mut sctlr: u64;
+        core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
+        let want = sctlr | (1 << 26) | (1 << 15) | (1 << 14);
+        if want != sctlr {
+            core::arch::asm!("msr sctlr_el1, {}\nisb", in(reg) want, options(nomem, nostack));
+        }
+    }
+
+    if direction == 1 {
+        let val: u64 = match (op0, op1, crn, crm, op2) {
+            (3, 3, 0, 0, 1) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 3, 0, 0, 7) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, dczid_el0", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 0, 0, 0, 0) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 0, 0, 4, 0) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 0, 0, 6, 0) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 0, 0, 6, 1) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, id_aa64isar1_el1", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 0, 0, 7, 0) => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) v, options(nomem, nostack)) };
+                v
+            }
+            (3, 0, 0, _, _) => 0,
+            _ => return false,
+        };
+        if rt < 31 {
+            unsafe {
+                let regs = &mut context.x0 as *mut usize;
+                *regs.add(rt) = val as usize;
+            }
+        }
+        context.elr = context.elr.wrapping_add(4);
+        return true;
+    }
+
+    // SYS cache maintenance instructions (op0 == 1, op1 == 3, crn == 7)
+    if op0 == 1 && op1 == 3 && crn == 7 {
+        let va: usize = if rt < 31 {
+            unsafe { *(&context.x0 as *const usize).add(rt) }
+        } else {
+            0
+        };
+        match (crm, op2) {
+            (11, 1) => unsafe {
+                core::arch::asm!("dc cvau, {}\ndsb ish", in(reg) va, options(nostack));
+            },
+            (10, 1) => unsafe {
+                core::arch::asm!("dc cvac, {}\ndsb ish", in(reg) va, options(nostack));
+            },
+            (14, 1) => unsafe {
+                core::arch::asm!("dc civac, {}\ndsb ish", in(reg) va, options(nostack));
+            },
+            (5, 1) => unsafe {
+                core::arch::asm!("ic ivau, {}\ndsb ish\nisb", in(reg) va, options(nostack));
+            },
+            _ => return false,
+        }
+        context.elr = context.elr.wrapping_add(4);
+        return true;
+    }
+
+    false
 }
 
 extern "C" fn trap_exception(context: &mut Context) -> usize {
