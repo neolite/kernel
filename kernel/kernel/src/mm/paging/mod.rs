@@ -83,7 +83,7 @@ pub unsafe extern "C" fn init_boot_pgtable<P: PageFormat>() -> usize {
                             memory_type: MemType::Device,
                         },
                     ),
-                    MemoryBank::RAM(range) => (
+                    MemoryBank::RAM(range) | MemoryBank::Reserved(range) => (
                         range,
                         MemAttribute {
                             flags: MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE,

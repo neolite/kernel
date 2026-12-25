@@ -119,6 +119,38 @@ pub fn do_mmap(
         // including MAP_SHARED | MAP_FIXED (required for ART JIT dual RW+RX code cache).
         if !is_anon && is_shared && fd >= 0 {
             if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
+                #[cfg(target_board = "sdm660_jason")]
+                if p == "/dev/fb0" {
+                    let (fb_phys, fb_bytes) = crate::boards::framebuffer::phys_info();
+                    let off = offset as usize;
+                    let fb_aligned = (fb_bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                    if off >= fb_aligned || aligned_len > fb_aligned - off {
+                        return LINUX_EINVAL;
+                    }
+                    let num_pages = aligned_len / PAGE_SIZE;
+                    let mut frames = alloc::vec::Vec::with_capacity(num_pages);
+                    for i in 0..num_pages {
+                        frames.push(crate::mm::PhysicalAddress::new(
+                            fb_phys + off + i * PAGE_SIZE,
+                        ));
+                    }
+                    let map_flags = if target_flags.is_empty() { rw_flags } else { target_flags };
+                    let Some(free_start) =
+                        aspace.find_free_range_from(addr, aligned_len, PAGE_SIZE)
+                    else {
+                        return LINUX_ENOMEM;
+                    };
+                    if aspace.map_shared_pages(free_start, &frames, map_flags).is_err() {
+                        return LINUX_ENOMEM;
+                    }
+                    crate::boards::framebuffer::mark_mmapped();
+                    log::info!(
+                        "[FB0] mmap zero-copy -> va={:#x} len={:#x}",
+                        free_start,
+                        aligned_len
+                    );
+                    return free_start as isize;
+                }
                 let is_prop = p == "/tmp/android_properties.bin"
                     || p == "/dev/__properties__"
                     || p.starts_with("/dev/__properties__/");
@@ -137,7 +169,7 @@ pub fn do_mmap(
                     let key_path = if is_prop { "/tmp/android_properties.bin" } else { p.as_str() };
                     let page_off = (offset as usize) / PAGE_SIZE;
                     let num_pages = aligned_len / PAGE_SIZE;
-                    let Some(frames) = super::sys_android::sys_memfd_create::get_or_alloc_pages_backed(
+                    let Some(frames) = super::sys_memfd::sys_memfd_create::get_or_alloc_pages_backed(
                         key_path,
                         page_off,
                         num_pages,
@@ -293,6 +325,7 @@ pub fn do_mmap(
             if fd < 0 {
                 return LINUX_EBADF;
             }
+            #[cfg(android_compat)]
             let is_binder_dev = if let Some(p) = super::sys_fs::lookup_fd_path(fd) {
                 if p == "/dev/binder" || p == "/dev/hwbinder" || p == "/dev/vndbinder" {
                     let pid = crate::process::current_process()
@@ -306,6 +339,8 @@ pub fn do_mmap(
             } else {
                 false
             };
+            #[cfg(not(android_compat))]
+            let is_binder_dev = false;
             if !is_binder_dev {
                 let saved_pos = vfs_syscalls::lseek(fd, 0, libc::SEEK_CUR);
                 if vfs_syscalls::lseek(fd, offset as i64, libc::SEEK_SET) < 0 {

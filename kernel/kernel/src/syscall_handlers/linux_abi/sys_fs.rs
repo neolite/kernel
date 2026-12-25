@@ -69,6 +69,7 @@ pub fn lookup_fd_path(fd: i32) -> Option<String> {
 
 pub fn remove_fd_path(fd: i32) {
     let removed = FD_PATHS.irqsave_lock().remove(&(current_fs_pid(), fd));
+    #[cfg(android_compat)]
     sys_bpf::on_fd_closed(fd);
     #[cfg(target_board = "sdm660_jason")]
     if let Some(path) = removed {
@@ -635,7 +636,7 @@ pub mod sys_fstat {
         let mut linux_stat = fill_linux_stat_from_blueos(&bk_stat);
         if let Some(p) = lookup_fd_path(fd) {
             if p.starts_with("/dev/.memfd_") || p.starts_with("/tmp/.memfd_") || p.starts_with("/tmp/.ashmem_") {
-                if let Some(sz) = crate::syscall_handlers::linux_abi::sys_android::sys_memfd_create::get_memfd_size(&p) {
+                if let Some(sz) = crate::syscall_handlers::linux_abi::sys_memfd::sys_memfd_create::get_memfd_size(&p) {
                     linux_stat.st_size = sz as i64;
                 }
             }
@@ -861,6 +862,7 @@ pub mod sys_lgetxattr {
     }
 }
 
+#[cfg(android_compat)]
 pub mod sys_bpf {
     use super::*;
 

@@ -29,7 +29,7 @@ pub const DWC3_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0a80_000
 // Reserved within cont_splash_mem, beyond the scanout buffer.
 pub const DWC3_DMA_PHYS: usize = 0x9e40_0000;
 pub const DWC3_DMA_VIRT: usize = kernel_phys_to_virt(PhysicalAddress::new(DWC3_DMA_PHYS)).into_raw();
-pub const DWC3_DMA_SIZE: usize = 0x10000;
+pub const DWC3_DMA_SIZE: usize = 0x20000;
 
 // Qualcomm SDM660 MDSS MDP + LK cont_splash_mem (1080x1920 32bpp XRGB8888)
 pub const FB_PHYS_ADDR: usize = 0x9d40_0000;
@@ -55,6 +55,7 @@ pub const SDHCI_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_40
 
 pub const SDHCI_VENDOR_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c0c_5000)).into_raw();
 pub const QUP_I2C4_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0c17_8000)).into_raw();
+pub const TLMM_NORTH_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0390_0000)).into_raw();
 pub const GCC_BASE: usize = kernel_phys_to_virt(PhysicalAddress::new(0x0010_0000)).into_raw();
 pub const IMEM_RESTART_REASON_VIRT: usize =
     kernel_phys_to_virt(PhysicalAddress::new(0x146b_f65c)).into_raw();
@@ -77,9 +78,15 @@ pub const TEXT_OFFSET: usize =
 // Once `init_kernel_space` builds fine-grained 2 MiB / 4 KiB tables, all regions are disjoint,
 // so `cont_splash_mem` gets exact Device attributes and is never handed to the buddy allocator.
 pub const MEMORY_BANKS: &[MemoryBank] = &[
-    // LK cont_splash_mem framebuffer (36 MiB, 1080x1920 32bpp XRGB8888) — MUST precede 0x8000_0000 RAM!
-    MemoryBank::MMIO((
+    // LK cont_splash_mem framebuffer (16 MiB @ 0x9d40_0000..0x9e40_0000): Normal Write-Back
+    // with explicit `dc cvac` before MDP_CTL0_START for 60 FPS throughput. MUST precede RAM!
+    MemoryBank::Reserved((
         PhysicalAddress::new(0x9d40_0000),
+        PhysicalAddress::new(0x9e40_0000),
+    )),
+    // DWC3_DMA (0x9e40_0000) + SDHCI_DMA (0x9e42_0000) — MUST remain uncached Device MMIO!
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x9e40_0000),
         PhysicalAddress::new(0x9f80_0000),
     )),
     // Kernel RAM (86 MiB, contains kernel Image at 0x8008_0000)
@@ -119,7 +126,11 @@ pub const MEMORY_BANKS: &[MemoryBank] = &[
         PhysicalAddress::new(0x0c0c_4000),
         PhysicalAddress::new(0x0c0c_6000),
     )),
-    // BLSP1 QUP4 (touchscreen)
+    // BLSP1 QUP4 (touchscreen) + TLMM NORTH tile (GPIO 14/15 blsp_i2c4)
+    MemoryBank::MMIO((
+        PhysicalAddress::new(0x0390_0000),
+        PhysicalAddress::new(0x0392_0000),
+    )),
     MemoryBank::MMIO((
         PhysicalAddress::new(0x0c17_8000),
         PhysicalAddress::new(0x0c17_9000),

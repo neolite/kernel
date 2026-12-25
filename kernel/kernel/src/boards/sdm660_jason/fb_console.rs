@@ -151,19 +151,19 @@ pub fn kick_mdp() {
         return;
     }
     LAST_CONSOLE_KICK.store(now, core::sync::atomic::Ordering::Relaxed);
+    super::framebuffer::clean_dcache_range(FB_VIRT_ADDR, FB_WIDTH * FB_HEIGHT * 4);
     unsafe {
         core::arch::asm!("dsb sy", options(nostack));
-        write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0049);
+        write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0041);
         core::arch::asm!("dsb sy", options(nostack));
         write_volatile(MDP_CTL0_START_VIRT as *mut u32, 1);
         core::arch::asm!("dsb sy", options(nostack));
     }
 }
 
-/// Guaranteed final frame kickoff for `/dev/fb0` (called in normal syscall context with IRQs enabled).
-pub fn kick_mdp_sync() {
-    // Frame-paced MDSS kickoff: wait at least 1/60s (~16.6ms) since previous kick
-    // and poll MDP_CTL0_FLUSH completion (up to 33ms) so Sharp TD4322 DSI stays clean at 30–60 FPS.
+/// Wait for VIG0 flush latch (BIT 0 of MDP_CTL0_FLUSH) to clear at hardware VSYNC.
+/// Capped at ~18ms so display never stalls if DSI is idle.
+pub fn wait_vig0_vsync() {
     let (mut now, frq): (u64, u64);
     unsafe {
         core::arch::asm!(
@@ -174,22 +174,36 @@ pub fn kick_mdp_sync() {
             options(nomem, nostack),
         );
     }
-    let min_gap = (frq / 60).max(320_000); // ~16.67ms (60 Hz) frame pacing
-    let max_wait = (frq / 30).max(640_000); // ~33.3ms safety cap for flush completion
+    let deadline = now.wrapping_add((frq / 55).max(350_000));
+    while now < deadline {
+        let pending = unsafe { core::ptr::read_volatile(MDP_CTL0_FLUSH_VIRT as *const u32) };
+        if (pending & 0x1) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+        unsafe {
+            core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));
+        }
+    }
+}
+
+/// Guaranteed final frame kickoff for `/dev/fb0` (called inside Astra Ring OP_FB_COMMIT).
+pub fn kick_mdp_sync() {
+    // Hardware VSYNC + 60.0 Hz minimum interval (mask 0x0002_0041 = VIG0 | LM0 | CTL0).
+    let (mut now, frq): (u64, u64);
+    unsafe {
+        core::arch::asm!(
+            "mrs {0}, cntpct_el0",
+            "mrs {1}, cntfrq_el0",
+            out(reg) now,
+            out(reg) frq,
+            options(nomem, nostack),
+        );
+    }
+    let min_gap = (frq / 60).max(320_000); // exact 60.0 Hz (~16.67ms) matching Sharp TD4322 panel
     let prev = LAST_CONSOLE_KICK.load(core::sync::atomic::Ordering::Acquire);
     if prev != 0 {
         while now.wrapping_sub(prev) < min_gap {
-            core::hint::spin_loop();
-            unsafe {
-                core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));
-            }
-        }
-        // Poll MDP_CTL0_FLUSH until previous DMA transfer clears or max_wait elapses.
-        while now.wrapping_sub(prev) < max_wait {
-            let pending = unsafe { core::ptr::read_volatile(MDP_CTL0_FLUSH_VIRT as *const u32) };
-            if pending == 0 {
-                break;
-            }
             core::hint::spin_loop();
             unsafe {
                 core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now, options(nomem, nostack));
@@ -200,7 +214,7 @@ pub fn kick_mdp_sync() {
     LAST_CONSOLE_KICK.store(now, core::sync::atomic::Ordering::Release);
     unsafe {
         core::arch::asm!("dsb sy", options(nostack));
-        write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0049);
+        write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0041);
         core::arch::asm!("dsb sy", options(nostack));
         write_volatile(MDP_CTL0_START_VIRT as *mut u32, 1);
         core::arch::asm!("dsb sy", options(nostack));

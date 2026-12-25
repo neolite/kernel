@@ -10,6 +10,20 @@ generate_linker_script("default_linker_script") {
 }
 
 if (syscall_mode == "linux_abi") {
+  reload_autoconf_and_build("jason_astra_app") {
+    app_conf = [ "astra.conf" ]
+    crate_name = "jason_astra_app"
+    crate_type = "bin"
+    sources = [ "//kernel/kernel/src/kernel_image.rs" ]
+    deps = [ "//kernel/kernel:blueos" ]
+    linker_script = "${root_gen_dir}/link.pre.ld"
+    rustflags = [ "-Clink-arg=-Wl,-u,_start" ]
+    configs = [
+      "//build/boards/sdm660_jason:kernel_config",
+      "//kernel/kconfig:kconfigs",
+    ]
+  }
+
   reload_autoconf_and_build("jason_linux_app") {
     app_conf = [ "linux_abi.conf" ]
     crate_name = "jason_linux_app"

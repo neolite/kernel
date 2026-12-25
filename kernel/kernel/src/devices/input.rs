@@ -109,8 +109,8 @@ pub fn push_event(type_: u16, code: u16, value: i32) {
                 if st.touching {
                     st.dirty_move = true;
                     push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_X, x);
-                    push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, x);
                 }
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_X, x);
             }
         }
         (EV_ABS, ABS_Y) => {
@@ -120,8 +120,8 @@ pub fn push_event(type_: u16, code: u16, value: i32) {
                 if st.touching {
                     st.dirty_move = true;
                     push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_MT_POSITION_Y, y);
-                    push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, y);
                 }
+                push_raw(&mut q, tv_sec, tv_usec, EV_ABS, ABS_Y, y);
             }
         }
         (EV_KEY, BTN_LEFT) | (EV_KEY, BTN_TOUCH) => {
@@ -228,6 +228,8 @@ impl Device for EvdevDevice {
         }
         #[cfg(virtio)]
         crate::devices::virtio::poll_virtio_input();
+        #[cfg(target_board = "sdm660_jason")]
+        crate::boards::touch::poll_once();
 
         let mut q = EVENT_QUEUE.irqsave_lock();
         if q.is_empty() {

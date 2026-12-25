@@ -127,16 +127,17 @@ extern "C" fn init() {
     #[cfg(target_board = "sdm660_jason")]
     {
         crate::boards::framebuffer::register();
+        #[cfg(android_compat)]
         if let Err(reason) = crate::boards::sdhci::probe_and_dump_gpt() {
             crate::kearly_println!("[eMMC] skipped: {}", reason);
         }
-        crate::boards::touch::probe();
+        crate::boards::touch::register_input();
     }
 
     #[cfg(enable_vfs)]
     init_vfs();
 
-    #[cfg(all(enable_vfs, target_board = "sdm660_jason"))]
+    #[cfg(all(enable_vfs, target_board = "sdm660_jason", android_compat))]
     if crate::boards::sdhci::register_system_block() {
         let vendor_registered = crate::boards::sdhci::register_vendor_block();
         let _ = crate::boards::sdhci::register_cache_block_rw();
@@ -145,11 +146,15 @@ extern "C" fn init() {
         }
     }
 
+    #[cfg(all(enable_vfs, target_board = "sdm660_jason", not(android_compat)))]
+    {
+        let _ = vfs::mount_system_ro(false);
+    }
+
     scheduler::init();
     logger::logger_init();
     log::info!("BlueOS kernel booted");
     time::timer::init();
-    // The eMMC probe has published its log and thread scheduling is ready.
     #[cfg(target_board = "sdm660_jason")]
     crate::boards::usb_adb::start_usb_adb_thread();
     #[cfg(kernel_async)]

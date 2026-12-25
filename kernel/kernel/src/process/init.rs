@@ -153,6 +153,7 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
 
     let pc = loaded.entry().get() as usize;
     let argv = [name.as_bytes()];
+    #[cfg(android_compat)]
     let envp: [&[u8]; 6] = [
         b"PATH=/system/bin:/apex/com.android.art/bin:/sbin",
         b"ANDROID_ROOT=/system",
@@ -161,6 +162,8 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
         b"ANDROID_I18N_ROOT=/apex/com.android.i18n",
         b"ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
     ];
+    #[cfg(not(android_compat))]
+    let envp: [&[u8]; 2] = [b"PATH=/sbin:/bin", b"HOME=/data"];
     let sp = match crate::loader::startup::build_elf_user_stack(
         aspace,
         &loaded,

@@ -231,7 +231,7 @@ const RING: usize = 4096;
 const SETUP: usize = 0x1100;
 const CONTROL: usize = 0x1200;
 const OUT: usize = 0x2000;
-const INPUT: usize = 0x3000;
+const INPUT: usize = 0xa000;
 const _: () = assert!(
     INPUT + MAX_PAYLOAD <= DWC3_DMA_SIZE
         && DWC3_DMA_PHYS >= FB_PHYS_ADDR + FB_WIDTH * FB_HEIGHT * 4
@@ -653,6 +653,7 @@ struct Session {
     service: AdbService,
     offset: usize,
     limit: usize,
+    upload_inode: Option<alloc::sync::Arc<dyn crate::vfs::inode::InodeOps>>,
 }
 impl Session {
     fn new() -> Self {
@@ -672,6 +673,7 @@ impl Session {
             service: AdbService::ShellHelp,
             offset: 0,
             limit: MAX_PAYLOAD,
+            upload_inode: None,
         }
     }
     fn reset(&mut self) {
@@ -730,10 +732,51 @@ impl Session {
                 } else {
                     self.service = parse_service(data);
                     self.offset = 0;
+                    self.upload_inode = None;
                     if matches!(self.service, AdbService::ShellLog | AdbService::ShellStatus) {
                         self.status_len = snapshot(&mut self.status);
                     } else if self.service == AdbService::ShellDmesg {
                         self.dmesg_len = fb_console::copy_dmesg(&mut DMESG_SNAPSHOT.lock()[..]);
+                    } else if let AdbService::InjectTap(x, y) = self.service {
+                        let abs_x = (x.clamp(0, FB_WIDTH as i32 - 1) * 32767) / (FB_WIDTH as i32 - 1);
+                        let abs_y = (y.clamp(0, FB_HEIGHT as i32 - 1) * 32767) / (FB_HEIGHT as i32 - 1);
+                        crate::devices::input::push_event(3, 0, abs_x);
+                        crate::devices::input::push_event(3, 1, abs_y);
+                        crate::devices::input::push_event(1, 0x14a, 1);
+                        crate::devices::input::push_event(0, 0, 0);
+                        crate::devices::input::push_event(1, 0x14a, 0);
+                        crate::devices::input::push_event(0, 0, 0);
+                    } else if matches!(
+                        self.service,
+                        AdbService::UploadModel | AdbService::UploadAid | AdbService::UploadUi
+                    ) {
+                        use crate::vfs::inode_mode::{InodeFileType, InodeMode};
+                        let root = crate::vfs::get_root_dir().inode();
+                        let (dir_name, file_name, mode) = match self.service {
+                            AdbService::UploadAid => ("bin", "astra_aid", 0o755),
+                            AdbService::UploadUi => ("bin", "astra_ui_new", 0o755),
+                            _ => ("tmp", "qwen3.gguf", 0o644),
+                        };
+                        if self.service == AdbService::UploadUi {
+                            if let Ok(tmp) = root.lookup("tmp") {
+                                let _ = tmp.unlink("ui_reload.ready");
+                            }
+                        }
+                        if let Ok(dir) = root.lookup(dir_name) {
+                            if self.service == AdbService::UploadModel {
+                                let _ = dir.unlink("qwen3.gguf.ready");
+                            }
+                            let inode = if let Ok(existing) = dir.lookup(file_name) {
+                                let _ = existing.resize(0);
+                                Ok(existing)
+                            } else {
+                                dir.create(file_name, InodeFileType::Regular, InodeMode::from(mode))
+                            };
+                            if let Ok(f) = inode {
+                                self.upload_inode = Some(f);
+                                crate::kearly_println!("[USB] upload started -> /{}/{}", dir_name, file_name);
+                            }
+                        }
                     }
                     self.local = self.local.wrapping_add(1).max(1);
                     self.remote = h.arg0;
@@ -741,18 +784,42 @@ impl Session {
                 }
             }
             A_OKAY if self.remote != 0 && h.arg0 == self.remote && h.arg1 == self.local => {
-                self.next_chunk()
+                if !matches!(
+                    self.service,
+                    AdbService::UploadModel | AdbService::UploadAid | AdbService::UploadUi
+                ) {
+                    self.next_chunk()
+                }
             }
             A_CLSE
                 if self.remote != 0
                     && h.arg1 == self.local
                     && (h.arg0 == self.remote || h.arg0 == 0) =>
             {
+                if self.service == AdbService::UploadModel && self.upload_inode.is_some() {
+                    use crate::vfs::inode_mode::{InodeFileType, InodeMode};
+                    if let Ok(tmp) = crate::vfs::get_root_dir().inode().lookup("tmp") {
+                        let _ = tmp.create("qwen3.gguf.ready", InodeFileType::Regular, InodeMode::from(0o644));
+                    }
+                    crate::kearly_println!("[USB] upload complete -> /tmp/qwen3.gguf ({} bytes)", self.offset);
+                } else if self.service == AdbService::UploadAid && self.upload_inode.is_some() {
+                    crate::kearly_println!("[USB] upload complete -> /bin/astra_aid ({} bytes)", self.offset);
+                } else if self.service == AdbService::UploadUi && self.upload_inode.is_some() {
+                    use crate::vfs::inode_mode::{InodeFileType, InodeMode};
+                    if let Ok(tmp) = crate::vfs::get_root_dir().inode().lookup("tmp") {
+                        let _ = tmp.create("ui_reload.ready", InodeFileType::Regular, InodeMode::from(0o644));
+                    }
+                    crate::kearly_println!("[USB] upload complete -> /bin/astra_ui_new ({} bytes) — hot-reload ready", self.offset);
+                }
+                self.upload_inode = None;
                 self.service = AdbService::ShellHelp;
                 self.send(A_CLSE, self.local, self.remote, 0)
             }
             A_WRTE if self.remote != 0 && h.arg0 == self.remote && h.arg1 == self.local => {
-                // Read-only services ignore stdin. This ACK must not advance output.
+                if let Some(inode) = &self.upload_inode {
+                    let _ = inode.write_at(self.offset, data, false);
+                    self.offset += data.len();
+                }
                 self.send(A_OKAY, self.local, self.remote, 0)
             }
             _ => {}
@@ -766,7 +833,15 @@ impl Session {
         }
         self.tx = Tx::Idle;
         match self.header.command {
-            A_OKAY if self.offset == 0 => self.next_chunk(),
+            A_OKAY
+                if self.offset == 0
+                    && !matches!(
+                        self.service,
+                        AdbService::UploadModel | AdbService::UploadAid | AdbService::UploadUi
+                    ) =>
+            {
+                self.next_chunk()
+            }
             A_CLSE if self.header.arg0 != 0 => {
                 self.remote = 0;
                 if matches!(
@@ -815,10 +890,11 @@ impl Session {
             Framebuffer => {
                 let pos = self.offset - 52;
                 let n = (FRAME_BYTES - pos).min(self.limit & !3);
+                let fb_base = super::framebuffer::active_fb_virt();
                 barrier();
                 for (i, word) in self.data[..n].chunks_exact_mut(4).enumerate() {
                     let pixel =
-                        unsafe { read_volatile((FB_VIRT_ADDR + pos + 4 * i) as *const u32) };
+                        unsafe { read_volatile((fb_base + pos + 4 * i) as *const u32) };
                     word.copy_from_slice(&pixel.to_le_bytes());
                 }
                 barrier();
@@ -937,13 +1013,13 @@ extern "C" fn worker() {
                     events = events.saturating_add(1);
                     idle = 0;
                     burst += 1;
-                    if burst == 32 {
+                    if burst == 128 {
                         save_status(events, recent, None);
                         burst = 0;
                         scheduler::yield_me();
                     }
                 }
-                Ok(None) if idle < 64 => {
+                Ok(None) if idle < 2048 => {
                     if idle == 0 {
                         save_status(events, recent, None);
                         burst = 0;
@@ -965,7 +1041,7 @@ extern "C" fn worker() {
     }
 }
 pub fn start_usb_adb_thread() {
-    let stack = thread::Stack::from_size(64 * 1024).expect("USB worker stack");
+    let stack = thread::Stack::from_size(192 * 1024).expect("USB worker stack");
     let node = thread::Builder::new(thread::Entry::C(worker))
         .set_stack(stack)
         .build();

@@ -1246,10 +1246,15 @@ pub mod sys_epoll_pwait {
                                 && crate::devices::input::has_pending_events()
                             { 1 } else { 0 }
                         }
-                        WatchedKind::Binder(path) => {
-                            if ((*ev_mask & 1) != 0 || *ev_mask == 0)
-                                && crate::devices::binder::has_pending_for_pid_path(pid, path)
-                            { 1 } else { 0 }
+                        WatchedKind::Binder(_path) => {
+                            #[cfg(android_compat)]
+                            {
+                                if ((*ev_mask & 1) != 0 || *ev_mask == 0)
+                                    && crate::devices::binder::has_pending_for_pid_path(pid, _path)
+                                { 1 } else { 0 }
+                            }
+                            #[cfg(not(android_compat))]
+                            { 0 }
                         }
                         WatchedKind::Other => 0,
                     };
@@ -1434,7 +1439,7 @@ pub mod sys_ioctl_linux {
                 ASHMEM_SET_SIZE => {
                     if let Some(p) = path {
                         ASHMEM_SIZES.irqsave_lock().insert(p.clone(), arg);
-                        super::sys_memfd_create::set_memfd_size(&p, arg as u64);
+                        super::super::sys_memfd::sys_memfd_create::set_memfd_size(&p, arg as u64);
                     }
                     0
                 }
@@ -1482,123 +1487,6 @@ pub mod sys_ioctl_linux {
         } else {
             ret
         }
-    }
-}
-
-pub mod sys_memfd_create {
-    use super::*;
-    use core::sync::atomic::AtomicUsize;
-
-    static MEMFD_SEQ: AtomicUsize = AtomicUsize::new(1);
-
-    #[cfg(paging)]
-    static MEMFD_PAGES: crate::sync::SpinLock<
-        alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<crate::mm::PhysicalAddress>>,
-    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
-
-    static MEMFD_SIZES: crate::sync::SpinLock<
-        alloc::collections::BTreeMap<alloc::string::String, u64>,
-    > = crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
-
-    pub fn set_memfd_size(path: &str, size: u64) {
-        MEMFD_SIZES
-            .irqsave_lock()
-            .insert(alloc::string::String::from(path), size);
-    }
-
-    pub fn get_memfd_size(path: &str) -> Option<u64> {
-        MEMFD_SIZES.irqsave_lock().get(path).copied()
-    }
-
-    /// Ensure `/dev/.memfd_*` has at least `page_offset + num_pages` shared physical frames
-    /// and return the slice for `MAP_SHARED` zero-copy mapping across processes.
-    #[cfg(paging)]
-    pub fn get_or_alloc_pages(
-        path: &str,
-        page_offset: usize,
-        num_pages: usize,
-    ) -> Option<alloc::vec::Vec<crate::mm::PhysicalAddress>> {
-        get_or_alloc_pages_backed(path, page_offset, num_pages, None)
-    }
-
-    #[cfg(paging)]
-    pub fn get_or_alloc_pages_backed(
-        path: &str,
-        page_offset: usize,
-        num_pages: usize,
-        init_fd: Option<i32>,
-    ) -> Option<alloc::vec::Vec<crate::mm::PhysicalAddress>> {
-        let need = page_offset.checked_add(num_pages)?;
-        let mut map = MEMFD_PAGES.irqsave_lock();
-        let frames = map.entry(alloc::string::String::from(path)).or_default();
-        let alloc = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance();
-        let old_len = frames.len();
-        while frames.len() < need {
-            let Some(pa) = alloc.alloc_frame() else {
-                while frames.len() > old_len {
-                    if let Some(p) = frames.pop() {
-                        unsafe {
-                            alloc.free_frame(p);
-                        }
-                    }
-                }
-                return None;
-            };
-            let kva = crate::mm::kernel_phys_to_virt(pa);
-            unsafe {
-                core::ptr::write_bytes(kva.into_raw() as *mut u8, 0, 4096);
-            }
-            frames.push(pa);
-        }
-        let result = frames[page_offset..need].to_vec();
-        let should_init = old_len == 0 && init_fd.is_some();
-        drop(map);
-        if should_init {
-            if let Some(fd) = init_fd {
-                let _ = crate::syscall_handlers::vfs_syscalls::lseek(
-                    fd,
-                    (page_offset * 4096) as i64,
-                    libc::SEEK_SET,
-                );
-                for &pa in &result {
-                    let kva = crate::mm::kernel_phys_to_virt(pa);
-                    let mut filled = 0usize;
-                    while filled < 4096 {
-                        let n = crate::syscall_handlers::vfs_syscalls::read(
-                            fd,
-                            unsafe { (kva.into_raw() as *mut u8).add(filled) },
-                            4096 - filled,
-                        );
-                        if n <= 0 {
-                            break;
-                        }
-                        filled += n as usize;
-                    }
-                    if filled < 4096 {
-                        break;
-                    }
-                }
-                let _ = crate::syscall_handlers::vfs_syscalls::lseek(fd, 0, libc::SEEK_SET);
-            }
-        }
-        Some(result)
-    }
-
-    #[inline]
-    pub fn handle_context(_ctx: &Context) -> usize {
-        let id = MEMFD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = alloc::format!("/tmp/.memfd_{}", id);
-        let path = alloc::format!("{}\0", name);
-        let fd = crate::syscall_handlers::vfs_syscalls::open(
-            path.as_ptr() as *const c_char,
-            libc::O_CREAT | libc::O_RDWR,
-            0o666,
-        );
-        if fd < 0 {
-            return LINUX_EINVAL as usize;
-        }
-        super::super::sys_fs::record_fd_path(fd, &name);
-        fd as usize
     }
 }
 
@@ -1696,7 +1584,7 @@ pub mod sys_ftruncate {
         // Their backing storage lives exclusively in MEMFD_PAGES physical frames.
         if let Some(p) = super::super::sys_fs::lookup_fd_path(fd) {
             if p.starts_with("/dev/.memfd_") || p.starts_with("/tmp/.memfd_") || p.starts_with("/tmp/.ashmem_") {
-                super::sys_memfd_create::set_memfd_size(&p, length as u64);
+                super::super::sys_memfd::sys_memfd_create::set_memfd_size(&p, length as u64);
                 return 0;
             }
         }
@@ -2038,7 +1926,14 @@ pub mod sys_ppoll {
                                 } else if path.starts_with("/tmp/.timerfd_") || path.starts_with("/dev/.timerfd_") {
                                     super::sys_timerfd_create::is_ready(&path)
                                 } else {
-                                    crate::devices::binder::has_pending_for_pid_path(pid, &path)
+                                    #[cfg(android_compat)]
+                                    {
+                                        crate::devices::binder::has_pending_for_pid_path(pid, &path)
+                                    }
+                                    #[cfg(not(android_compat))]
+                                    {
+                                        false
+                                    }
                                 }
                             } else {
                                 false

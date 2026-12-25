@@ -839,11 +839,13 @@ impl AddressSpace {
 
     #[cfg(paging)]
     pub fn duplicate_from(&self, parent: &AddressSpace) -> Result<(), error::Error> {
-        let parent_state = parent.state.irqsave_lock();
-        let parent_mapper = &parent_state.mapper;
+        let mut parent_state = parent.state.irqsave_lock();
         let parent_stack = parent_state.user_stack;
 
-        for (&start, vma) in parent_state.vmas.iter() {
+        let parent_vmas: alloc::vec::Vec<(usize, Vma)> =
+            parent_state.vmas.iter().map(|(&s, &v)| (s, v)).collect();
+
+        for (start, vma) in parent_vmas {
             let end = vma.end();
             let len = end - start;
             // fork copies whole pages; byte-granular tails should not exist in a
@@ -859,14 +861,15 @@ impl AddressSpace {
                 if Self::overlaps(&state.vmas, start, end) {
                     return Err(error::code::EEXIST);
                 }
-                state.vmas.insert(start, *vma);
+                state.vmas.insert(start, vma);
                 if vma.anonymous {
-                    if let Err(e) = state.copy_anonymous_pages(&parent_state, *vma) {
+                    if let Err(e) = state.copy_anonymous_pages(&mut parent_state, vma) {
                         log::warn!("fork duplicate_from: copy_anonymous_pages failed start={:#x} len={:#x} err={:?}", start, len, e);
                         return Err(e);
                     }
                     continue;
                 }
+                let parent_mapper = &parent_state.mapper;
                 if vma.shared || (!vma.flags().is_empty() && !vma.flags().contains(MemFlags::WRITE)) {
                     if let Some(child_vma) = state.vmas.get_mut(&start) {
                         child_vma.shared = true;

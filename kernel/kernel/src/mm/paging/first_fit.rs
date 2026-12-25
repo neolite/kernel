@@ -24,7 +24,47 @@ use crate::{
     mm::{kernel_phys_to_virt, memory_bank::MemoryRegion, paging::PageFormat, PhysicalAddress},
     sync::SpinLock,
 };
+use alloc::collections::BTreeMap;
 use core::ptr::addr_of_mut;
+
+/// Sparse reference-count table for Copy-on-Write shared physical frames.
+/// Only frames with refcount >= 2 are stored here; unshared frames have 0 overhead.
+static COW_REFS: SpinLock<BTreeMap<usize, u32>> = SpinLock::new(BTreeMap::new());
+
+/// Record an additional CoW owner for `frame` (first call transitions refcount 1 -> 2).
+pub fn cow_inc(frame: PhysicalAddress) {
+    let mut map = COW_REFS.irqsave_lock();
+    let entry = map.entry(frame.into_raw()).or_insert(1);
+    *entry = entry.saturating_add(1);
+}
+
+/// Returns true if `frame` currently has more than one CoW owner.
+pub fn cow_is_shared(frame: PhysicalAddress) -> bool {
+    let map = COW_REFS.irqsave_lock();
+    map.get(&frame.into_raw()).copied().unwrap_or(1) > 1
+}
+
+/// Decrement CoW refcount for `frame`. Returns `true` if caller was the last owner
+/// and the physical frame should now be returned to the free pool.
+pub fn cow_dec_should_free(frame: PhysicalAddress) -> bool {
+    let mut map = COW_REFS.irqsave_lock();
+    let key = frame.into_raw();
+    match map.get_mut(&key) {
+        None => true,
+        Some(count) => {
+            if *count <= 1 {
+                map.remove(&key);
+                true
+            } else {
+                *count -= 1;
+                if *count == 1 {
+                    map.remove(&key);
+                }
+                false
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -265,6 +305,9 @@ impl FirstFitFrameAllocator {
         frame: PhysicalAddress,
         count: usize,
     ) -> Result<(), FrameDeallocationError> {
+        if count == 1 && !cow_dec_should_free(frame) {
+            return Ok(());
+        }
         let mut state = self.state.irqsave_lock();
         let state = state
             .as_mut()

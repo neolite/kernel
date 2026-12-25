@@ -41,25 +41,32 @@ pub fn init() -> Result<(), Error> {
             let sbin = root_inode.create("sbin", InodeFileType::Directory, InodeMode::from(0o755))?;
             let bin = root_inode.create("bin", InodeFileType::Directory, InodeMode::from(0o755))?;
             let tmp = root_inode.create("tmp", InodeFileType::Directory, InodeMode::from(0o777))?;
-            static PROPERTIES: &[u8; 128 * 1024] = include_bytes!("/tmp/android_properties.bin");
-            static COMPOSER: &[u8] = include_bytes!("/tmp/hwcomposer.blueos.so");
-            static VULKAN_PASTEL: &[u8] = include_bytes!("/tmp/vulkan.pastel.so");
-            for (name, mode, data) in [
-                ("android_properties.bin", 0o644, &PROPERTIES[..]),
-                ("hwcomposer.blueos.so", 0o755, COMPOSER),
-                ("vulkan.pastel.so", 0o755, VULKAN_PASTEL),
-            ] {
-                let file = tmp.create(name, InodeFileType::Regular, InodeMode::from(mode))?;
-                file.write_at(0, data, false)?;
+            let _ = &tmp;
+            #[cfg(android_compat)]
+            {
+                static PROPERTIES: &[u8; 128 * 1024] = include_bytes!("/tmp/android_properties.bin");
+                static COMPOSER: &[u8] = include_bytes!("/tmp/hwcomposer.blueos.so");
+                static VULKAN_PASTEL: &[u8] = include_bytes!("/tmp/vulkan.pastel.so");
+                for (name, mode, data) in [
+                    ("android_properties.bin", 0o644, &PROPERTIES[..]),
+                    ("hwcomposer.blueos.so", 0o755, COMPOSER),
+                    ("vulkan.pastel.so", 0o755, VULKAN_PASTEL),
+                ] {
+                    let file = tmp.create(name, InodeFileType::Regular, InodeMode::from(mode))?;
+                    file.write_at(0, data, false)?;
+                }
             }
             let init_file = sbin.create("init", InodeFileType::Regular, InodeMode::from(0o755))?;
             init_file.write_at(0, JASON_INIT_ELF, false)?;
             let bb_file = bin.create("busybox", InodeFileType::Regular, InodeMode::from(0o755))?;
             bb_file.write_at(0, BUSYBOX_ELF, false)?;
             let _ = bin.create_symlink("sh", "/bin/busybox", InodeMode::from(0o777));
-            // Writable RAM-only /data and Android runtime directories (eMMC userdata is never touched).
+            // Writable RAM-only /data (eMMC userdata is never touched).
             let data = root_inode.create("data", InodeFileType::Directory, InodeMode::from(0o771))?;
-            for sub in ["app", "anr", "tombstones", "cache", "vendor"] {
+            let _ = &data;
+            #[cfg(android_compat)]
+            {
+                for sub in ["app", "anr", "tombstones", "cache", "vendor"] {
                 let _ = data.create(sub, InodeFileType::Directory, InodeMode::from(0o775));
             }
             if let Ok(sys) = data.create("system", InodeFileType::Directory, InodeMode::from(0o775)) {
@@ -128,6 +135,7 @@ pub fn init() -> Result<(), Error> {
                     let _ = f.write_at(0, LD_CONFIG, false);
                 }
             }
+            } // #[cfg(android_compat)]
             crate::kearly_println!(
                 "[INITRAMFS] POPULATED /sbin/init ({}B) + /bin/busybox ({}B) + RAM /data IN TMPFS",
                 JASON_INIT_ELF.len(),

@@ -70,6 +70,14 @@ config FATFS
     bool "Enable FAT filesystem"
     depends on ENABLE_BLOCK && !ROOTFS_EXT4
 
+config ANDROID_COMPAT
+    default n
+    bool "Enable Android compatibility layer (Binder, eBPF, APEX, Android rootfs)"
+    help
+      Enable Android-specific kernel compatibility modules (Binder devices,
+      Android eBPF maps, APEX/system_ro mounts, Android rootfs blobs).
+      Leave disabled for clean Astra OS / standalone BlueOS builds.
+
 # os adapter configuration
 menu "os adapter configuration"
     choice

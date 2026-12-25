@@ -5,6 +5,7 @@ mod config;
 mod fb_console;
 pub mod framebuffer;
 mod gpt;
+pub mod payload;
 pub mod sdhci;
 pub mod touch;
 pub mod usb_adb;

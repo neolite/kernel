@@ -36,12 +36,16 @@ use crate::devices::net::virtio_net_device::register_virtio_net_device;
 const VIRTIO_MMIO_COMPATIBLE: &str = "virtio,mmio";
 static VIRTIO_INPUT: spin::Once<crate::sync::SpinLock<VirtIOInput<VirtioHal, SomeTransport<'static>>>> =
     spin::Once::new();
+static VIRTIO_INPUT2: spin::Once<crate::sync::SpinLock<VirtIOInput<VirtioHal, SomeTransport<'static>>>> =
+    spin::Once::new();
 
 pub fn poll_virtio_input() {
-    if let Some(lock) = VIRTIO_INPUT.get() {
-        let mut inp = lock.irqsave_lock();
-        while let Some(ev) = inp.pop_pending_event() {
-            crate::devices::input::push_event(ev.event_type, ev.code, ev.value as i32);
+    for slot in [&VIRTIO_INPUT, &VIRTIO_INPUT2] {
+        if let Some(lock) = slot.get() {
+            let mut inp = lock.irqsave_lock();
+            while let Some(ev) = inp.pop_pending_event() {
+                crate::devices::input::push_event(ev.event_type, ev.code, ev.value as i32);
+            }
         }
     }
 }
@@ -139,8 +143,13 @@ fn init_virtio_device(transport: SomeTransport<'static>) {
         }
         DeviceType::Input => {
             if let Ok(inp) = VirtIOInput::<VirtioHal, SomeTransport<'static>>::new(transport) {
-                let _ = VIRTIO_INPUT.call_once(|| crate::sync::SpinLock::new(inp));
-                crate::kprintln!("[virtio-input] initialized VirtIO input device");
+                if !VIRTIO_INPUT.is_completed() {
+                    let _ = VIRTIO_INPUT.call_once(|| crate::sync::SpinLock::new(inp));
+                    crate::kprintln!("[virtio-input] initialized VirtIO input device #1");
+                } else if !VIRTIO_INPUT2.is_completed() {
+                    let _ = VIRTIO_INPUT2.call_once(|| crate::sync::SpinLock::new(inp));
+                    crate::kprintln!("[virtio-input] initialized VirtIO input device #2");
+                }
             }
         }
         t => {

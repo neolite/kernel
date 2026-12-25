@@ -656,10 +656,14 @@ impl LoadProfile {
         ))
     }
 
-    /// Header admission alone cannot enable unimplemented runtime semantics.
+    /// Header admission alone cannot enable unimplemented runtime semantics,
+    /// except when the profile explicitly admits `PT_TLS` (e.g. Linux ABI where
+    /// static musl/Bionic userspace initializes TLS directly from `AT_PHDR`).
     pub(crate) fn check_runtime_program_header(&self, index: u16, kind: u32) -> LoadResult<()> {
         let field = match kind {
-            PT_TLS => ProgramHeaderField::UnsupportedTls,
+            PT_TLS if !self.program_headers.accepts_type(PT_TLS) => {
+                ProgramHeaderField::UnsupportedTls
+            }
             _ => return Ok(()),
         };
         Err(LoadError::new(

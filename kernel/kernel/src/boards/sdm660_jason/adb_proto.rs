@@ -5,7 +5,7 @@ pub const A_OKAY: u32 = u32::from_le_bytes(*b"OKAY");
 pub const A_CLSE: u32 = u32::from_le_bytes(*b"CLSE");
 pub const A_WRTE: u32 = u32::from_le_bytes(*b"WRTE");
 pub const ADB_VERSION: u32 = 0x0100_0000;
-pub const MAX_PAYLOAD: usize = 4096;
+pub const MAX_PAYLOAD: usize = 32768;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -74,7 +74,24 @@ pub enum AdbService {
     ShellDmesg,
     ShellStatus,
     Framebuffer,
+    UploadModel,
+    UploadAid,
+    UploadUi,
+    InjectTap(i32, i32),
     ShellHelp,
+}
+fn parse_i32_ascii(s: &[u8]) -> Option<i32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: i32 = 0;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+    }
+    Some(v)
 }
 pub fn parse_service(mut dest: &[u8]) -> AdbService {
     use AdbService::*;
@@ -84,12 +101,23 @@ pub fn parse_service(mut dest: &[u8]) -> AdbService {
         }
         dest = rest;
     }
+    if let Some(rest) = dest.strip_prefix(b"shell:tap ") {
+        let mut parts = rest.split(|&b| b == b' ').filter(|p| !p.is_empty());
+        if let (Some(xs), Some(ys)) = (parts.next(), parts.next()) {
+            if let (Some(x), Some(y)) = (parse_i32_ascii(xs), parse_i32_ascii(ys)) {
+                return InjectTap(x, y);
+            }
+        }
+    }
     match dest {
         b"reboot:bootloader" | b"reboot:fastboot" => RebootBootloader,
         b"reboot:" | b"reboot" => RebootNormal,
         b"shell:dmesg" => ShellDmesg,
         b"shell:status" => ShellStatus,
         b"framebuffer:" | b"shell:fb" | b"exec:screencap" => Framebuffer,
+        b"exec:upload-model" | b"shell:upload-model" => UploadModel,
+        b"exec:upload-aid" | b"shell:upload-aid" => UploadAid,
+        b"exec:upload-ui" | b"shell:upload-ui" => UploadUi,
         s if s.starts_with(b"shell:") => ShellLog,
         _ => ShellHelp,
     }

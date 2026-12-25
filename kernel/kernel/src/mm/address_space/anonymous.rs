@@ -194,13 +194,20 @@ impl AddressSpace {
         let end = start.saturating_add(len);
         let mut va = start & !(page - 1);
         while va < end {
-            if state.mapper.translate(va).is_some() {
+            if let Some(pa) = state.mapper.translate(va) {
+                // Keep CoW-shared pages read-only in the PTE so the next write triggers CoW.
+                let mut pte_flags = flags;
+                if pte_flags.contains(MemFlags::WRITE)
+                    && crate::mm::paging::first_fit::cow_is_shared(pa)
+                {
+                    pte_flags.remove(MemFlags::WRITE);
+                }
                 let _ = unsafe {
                     state.mapper.reprotect_range(
                         VirtualAddress::new(va),
                         page,
-                        attributes(flags),
-                        || {},
+                        attributes(pte_flags),
+                        flush_tlb_all_inner_shareable,
                     )
                 };
             }
@@ -249,6 +256,62 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                 return Err(UserFaultError::Unsupported)
             }
         };
+        // Copy-on-Write write fault: VMA allows WRITE, but PTE was marked read-only at fork().
+        if fault.kind == Some(PageFaultKind::Permission)
+            && fault.access == FaultAccess::Write
+            && vma.flags().contains(MemFlags::USER | MemFlags::WRITE)
+            && !vma.shared
+        {
+            let page = PageEntry::PAGE_SIZE;
+            let base = addr & !(page - 1);
+            if let Some(old_pa) = self.mapper.translate(base) {
+                if !crate::mm::paging::first_fit::cow_is_shared(old_pa) {
+                    // Sole owner: upgrade PTE back to writable without copying.
+                    unsafe {
+                        self.mapper.reprotect_range(
+                            VirtualAddress::new(base),
+                            page,
+                            attributes(vma.flags()),
+                            flush_tlb_all_inner_shareable,
+                        )
+                    }
+                    .map_err(|_| UserFaultError::AccessDenied)?;
+                    return Ok(());
+                }
+                let new_pa = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
+                    .alloc_frame()
+                    .ok_or(UserFaultError::OutOfMemory)?;
+                unsafe {
+                    let src = crate::mm::kernel_phys_to_virt(old_pa).into_raw() as *const u8;
+                    let dst = crate::mm::kernel_phys_to_virt(new_pa).into_raw() as *mut u8;
+                    core::ptr::copy_nonoverlapping(src, dst, page);
+                    self.mapper.unmap_shared_range(
+                        VirtualAddress::new(base),
+                        page,
+                        flush_tlb_all_inner_shareable,
+                    );
+                    if self
+                        .mapper
+                        .map_range(
+                            VirtualAddress::new(base),
+                            new_pa,
+                            page,
+                            attributes(vma.flags()),
+                        )
+                        .is_err()
+                    {
+                        let _ = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
+                            .free_frame(new_pa);
+                        return Err(UserFaultError::OutOfMemory);
+                    }
+                    flush_tlb_all_inner_shareable();
+                    // Decrement CoW refcount (frees old_pa only if last owner).
+                    let _ = crate::mm::paging::first_fit::FirstFitFrameAllocator::instance()
+                        .free_frame(old_pa);
+                }
+                return Ok(());
+            }
+        }
         if fault.kind == Some(PageFaultKind::Permission)
             || !vma.flags().contains(MemFlags::USER | access)
         {
@@ -311,32 +374,61 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
 
     pub(super) fn copy_anonymous_pages(
         &mut self,
-        parent: &Self,
+        parent: &mut Self,
         vma: Vma,
     ) -> Result<(), error::Error> {
-        for &addr in parent
+        let mut ro_flags = vma.flags();
+        let was_writable = ro_flags.contains(MemFlags::WRITE);
+        ro_flags.remove(MemFlags::WRITE);
+        let ro_attr = attributes(ro_flags);
+        let mut cow_shared: usize = 0;
+
+        let addrs: alloc::vec::Vec<usize> = parent
             .anonymous_pages
             .iter()
-            .filter(|&&addr| vma.contains(addr))
-        {
+            .copied()
+            .filter(|&addr| vma.contains(addr))
+            .collect();
+
+        for addr in addrs {
             if self.mapper.translate(addr).is_some() {
                 continue;
             }
+            let Some(pa) = parent.mapper.translate(addr) else {
+                continue;
+            };
             self.anonymous_pages
                 .try_reserve(1)
                 .map_err(|_| error::code::ENOMEM)?;
-            // The parent is locked and the child's table is still inactive.
-            unsafe {
-                self.mapper.duplicate_owned_range(
-                    &parent.mapper,
-                    VirtualAddress::new(addr),
-                    PageEntry::PAGE_SIZE,
-                    attributes(vma.flags()),
-                    || {},
-                )
+            if was_writable {
+                unsafe {
+                    parent.mapper.reprotect_range(
+                        VirtualAddress::new(addr),
+                        PageEntry::PAGE_SIZE,
+                        ro_attr,
+                        flush_tlb_all_inner_shareable,
+                    )
+                }
+                .map_err(|_| error::code::ENOMEM)?;
             }
-            .map_err(|_| error::code::ENOMEM)?;
+            self.mapper
+                .map_range(
+                    VirtualAddress::new(addr),
+                    pa,
+                    PageEntry::PAGE_SIZE,
+                    ro_attr,
+                )
+                .map_err(|_| error::code::ENOMEM)?;
+            crate::mm::paging::first_fit::cow_inc(pa);
             self.anonymous_pages.push(addr);
+            cow_shared += 1;
+        }
+        if cow_shared >= 16 {
+            log::info!(
+                "[CoW] fork shared {} anonymous pages ({} KiB) zero-copy",
+                cow_shared,
+                cow_shared * 4
+            );
         }
         Ok(())
     }

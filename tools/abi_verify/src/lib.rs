@@ -397,11 +397,11 @@ mod adb_tests {
         assert!(!h.validate_payload(b"ab\0"));
         bytes[20] ^= 1;
         assert!(AdbHeader::parse(&bytes).is_none());
-        for n in [0, 4096, 4097] {
+        for n in [0, MAX_PAYLOAD, MAX_PAYLOAD + 1] {
             let data = vec![255; n];
             let h = AdbHeader::new(A_WRTE, 1, 7, &data);
-            assert_eq!(AdbHeader::parse(&h.encode()).is_some(), n <= 4096);
-            assert_eq!(h.validate_payload(&data), n <= 4096);
+            assert_eq!(AdbHeader::parse(&h.encode()).is_some(), n <= MAX_PAYLOAD);
+            assert_eq!(h.validate_payload(&data), n <= MAX_PAYLOAD);
         }
     }
     #[test]

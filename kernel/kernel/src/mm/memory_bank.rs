@@ -32,6 +32,9 @@ const MAX_REGIONS: usize = 128;
 pub enum MemoryBank {
     MMIO((PhysicalAddress, PhysicalAddress)),
     RAM((PhysicalAddress, PhysicalAddress)),
+    /// Reserved normal-memory range (e.g. a bootloader-loaded payload): mapped
+    /// cached like RAM but carved out of the frame allocator's free pool.
+    Reserved((PhysicalAddress, PhysicalAddress)),
 }
 
 #[derive(Debug)]
@@ -64,6 +67,21 @@ pub fn create_memory_region_from_memory_bank(
     for bank in banks {
         let (start, end) = match bank {
             MemoryBank::RAM(range) => range,
+            MemoryBank::Reserved(range) => {
+                push(MemoryRegion {
+                    base: range.0,
+                    flags: MemFlags::READ | MemFlags::WRITE,
+                    memory_type: MemType::Normal(CachePolicy::WriteBack),
+                    size: range
+                        .1
+                        .into_raw()
+                        .checked_sub(range.0.into_raw())
+                        .expect("reversed reserved bank"),
+                    is_reserved: true,
+                    name: "reserved",
+                });
+                continue;
+            }
             MemoryBank::MMIO(range) => {
                 push(MemoryRegion {
                     base: range.0,
@@ -163,7 +181,7 @@ pub fn create_memory_region_from_memory_bank(
         if !matches!(region.memory_type, MemType::Device) {
             assert!(
                 banks.iter().any(|bank| matches!(bank,
-                    MemoryBank::RAM((start, ram_end))
+                    MemoryBank::RAM((start, ram_end)) | MemoryBank::Reserved((start, ram_end))
                         if region.base.into_raw() >= start.into_raw() && end <= ram_end.into_raw()
                 )),
                 "reserved region lies outside every RAM bank"

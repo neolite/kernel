@@ -24,9 +24,9 @@ use crate::{
 };
 use log::debug;
 
-#[cfg(target_board = "sdm660_jason")]
+#[cfg(all(target_board = "sdm660_jason", android_compat))]
 mod apex;
-mod dcache;
+pub(crate) mod dcache;
 mod devfs;
 pub mod dirent;
 #[cfg(any(rootfs_ext4, target_board = "sdm660_jason"))]
@@ -36,8 +36,8 @@ mod fatfs;
 pub mod fd_manager;
 pub(crate) mod file;
 mod fs;
-mod inode;
-mod inode_mode;
+pub(crate) mod inode;
+pub(crate) mod inode_mode;
 mod mount;
 pub mod path;
 #[cfg(procfs)]
@@ -45,6 +45,7 @@ mod procfs;
 #[cfg(procfs)]
 pub use procfs::{trace_thread_close, trace_thread_create};
 mod root;
+pub(crate) use root::get_root_dir;
 #[cfg(enable_net)]
 mod sockfs;
 pub mod syscalls;
@@ -107,7 +108,21 @@ pub fn unmount_cache_rw_for_reboot() {
     }
 }
 
-#[cfg(target_board = "sdm660_jason")]
+#[cfg(all(target_board = "sdm660_jason", not(android_compat)))]
+pub(crate) fn mount_system_ro(_vendor_registered: bool) -> Result<(), Error> {
+    use crate::boards::sdhci::append_log;
+
+    let root = root::get_root_dir();
+    for (name, mode) in [("bin", 0o755), ("data", 0o777), ("tmp", 0o777)] {
+        let _ = ensure_directory(root, name, InodeMode::from(mode));
+    }
+    append_log(format_args!(
+        "[astra-boot] clean BlueOS rootfs ready (android_compat=off)"
+    ));
+    Ok(())
+}
+
+#[cfg(all(target_board = "sdm660_jason", android_compat))]
 pub(crate) fn mount_system_ro(vendor_registered: bool) -> Result<(), Error> {
     use crate::boards::sdhci::append_log;
 

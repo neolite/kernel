@@ -308,7 +308,7 @@ macro_rules! syscall_table {
                         log::debug!("linux_abi: dup(fd={}) -> err={}", ctx.args[0] as i32, ret as isize);
                     } else if (ret as isize) < 0 && val != 293 && val != 227 && val != 203 {
                         let err = ret as isize;
-                        if matches!(err, -2 | -11 | -61 | -110) {
+                        if matches!(err, -2 | -11 | -61 | -110 | -116) {
                             log::debug!("linux_abi: {}({}) -> err={}", stringify!($nr), val, err);
                         } else {
                             log::info!(
@@ -326,6 +326,13 @@ macro_rules! syscall_table {
                         // mlock(): avoid PinnerService ENOSYS noise.
                         return 0;
                     }
+                    if ctx.nr == 425 {
+                        return $crate::syscall_handlers::linux_abi::sys_uring::handle_setup(ctx);
+                    }
+                    if ctx.nr == 426 {
+                        return $crate::syscall_handlers::linux_abi::sys_uring::handle_enter(ctx);
+                    }
+                    #[cfg(android_compat)]
                     if ctx.nr == 280 {
                         // bpf(): satisfy BPF_OBJ_GET for jniClatCoordinator.
                         return linux_abi::sys_bpf::handle_context(ctx);

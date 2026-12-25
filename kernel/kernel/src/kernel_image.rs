@@ -46,7 +46,30 @@ impl core::fmt::Write for RawPanicUart {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
-    let _ = writeln!(RawPanicUart, "\nKERNEL PANIC: {}", info);
+    #[cfg(target_board = "sdm660_jason")]
+    {
+        struct Buf {
+            data: [u8; 256],
+            len: usize,
+        }
+        impl core::fmt::Write for Buf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let n = s.len().min(self.data.len() - self.len);
+                self.data[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut buf = Buf { data: [0; 256], len: 0 };
+        let _ = write!(buf, "KERNEL PANIC: {}", info);
+        if let Ok(msg) = core::str::from_utf8(&buf.data[..buf.len]) {
+            blueos::boards::panic_write_line(msg);
+        }
+    }
+    #[cfg(not(target_board = "sdm660_jason"))]
+    {
+        let _ = writeln!(RawPanicUart, "\nKERNEL PANIC: {}", info);
+    }
     loop {
         core::hint::spin_loop();
     }

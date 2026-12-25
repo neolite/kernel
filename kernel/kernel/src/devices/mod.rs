@@ -26,6 +26,7 @@ use core::{
 use embedded_io::ErrorKind;
 use libc::*;
 use spin::{Once, RwLock as SpinRwLock};
+#[cfg(android_compat)]
 pub mod binder;
 // Block storage subsystem: virtio, flash or Jason eMMC.
 #[cfg(any(virtio, enable_block, target_board = "sdm660_jason"))]
@@ -375,6 +376,7 @@ impl NativeDevice {
 pub fn init() -> Result<(), Error> {
     let _ = null::Null::register();
     let _ = zero::Zero::register();
+    #[cfg(android_compat)]
     let _ = binder::BinderDevice::register_all();
     Ok(())
 }
