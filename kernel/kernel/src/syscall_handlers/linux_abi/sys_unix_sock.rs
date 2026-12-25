@@ -72,6 +72,7 @@ struct UnixSocket {
     listening: bool,
     is_logd: bool,
     is_lmkd: bool,
+    is_netlink: bool,
     packet_mode: bool,
     nonblock: bool,
     accept_queue: VecDeque<i32>,
@@ -356,6 +357,7 @@ pub fn unix_create_pipe(nonblock: bool) -> Result<(i32, i32), isize> {
             listening: false,
             is_logd: false,
             is_lmkd: false,
+            is_netlink: false,
             packet_mode: false,
             nonblock,
             accept_queue: VecDeque::new(),
@@ -372,6 +374,7 @@ pub fn unix_create_pipe(nonblock: bool) -> Result<(i32, i32), isize> {
             listening: false,
             is_logd: false,
             is_lmkd: false,
+            is_netlink: false,
             packet_mode: false,
             nonblock,
             accept_queue: VecDeque::new(),
@@ -620,6 +623,7 @@ fn duplicate(orig: &UnixSocket) -> UnixSocket {
         listening: orig.listening,
         is_logd: orig.is_logd,
         is_lmkd: orig.is_lmkd,
+        is_netlink: orig.is_netlink,
         packet_mode: orig.packet_mode,
         nonblock: orig.nonblock,
         accept_queue: VecDeque::new(),
@@ -696,12 +700,14 @@ pub mod sys_socket {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, domain, i32, sock_type, i32, _proto, i32);
-        if domain != AF_UNIX {
+        const AF_NETLINK: i32 = 16;
+        if domain != AF_UNIX && domain != AF_NETLINK {
             return LINUX_EAFNOSUPPORT as usize;
         }
+        let is_netlink = domain == AF_NETLINK;
         let nonblock = (sock_type & 0x800) != 0;
         let base_type = sock_type & 0xff;
-        let packet_mode = base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;
+        let packet_mode = is_netlink || base_type == SOCK_DGRAM || base_type == SOCK_SEQPACKET;
         vfs_slots!(used);
         let mut tbl = UNIX_TABLE.irqsave_lock();
         let Some(fd) = tbl.alloc_fd_from(UNIX_FD_BASE, used) else {
@@ -714,10 +720,11 @@ pub mod sys_socket {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                is_netlink,
                 packet_mode,
                 nonblock,
                 accept_queue: VecDeque::new(),
-                rx: None,
+                rx: if is_netlink { Some(UnixPipe::new_with_mode(true)) } else { None },
                 tx: None,
                 peer_cred: current_peer_cred(),
                 owners: alloc::vec![current_blueos_pid()],
@@ -757,6 +764,7 @@ pub mod sys_socketpair {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                is_netlink: false,
                 packet_mode,
                 nonblock,
                 accept_queue: VecDeque::new(),
@@ -773,6 +781,7 @@ pub mod sys_socketpair {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                is_netlink: false,
                 packet_mode,
                 nonblock,
                 accept_queue: VecDeque::new(),
@@ -796,6 +805,14 @@ pub mod sys_bind {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, addr, *const u8, addrlen, usize);
+        {
+            let tbl = UNIX_TABLE.irqsave_lock();
+            if let Some(key) = tbl.key(fd) {
+                if tbl.sockets.get(&key).is_some_and(|s| s.is_netlink) {
+                    return 0;
+                }
+            }
+        }
         let Some(path) = read_sockaddr_un(addr, addrlen) else {
             return LINUX_EINVAL as usize;
         };
@@ -835,6 +852,14 @@ pub mod sys_connect {
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
         map_args!(ctx.args, 0, fd, i32, addr, *const u8, addrlen, usize);
+        {
+            let tbl = UNIX_TABLE.irqsave_lock();
+            if let Some(key) = tbl.key(fd) {
+                if tbl.sockets.get(&key).is_some_and(|s| s.is_netlink) {
+                    return 0;
+                }
+            }
+        }
         let Some(path) = read_sockaddr_un(addr, addrlen) else {
             return LINUX_EINVAL as usize;
         };
@@ -878,6 +903,7 @@ pub mod sys_connect {
                 listening: false,
                 is_logd: false,
                 is_lmkd: false,
+                is_netlink: false,
                 packet_mode: client_packet,
                 nonblock: false,
                 accept_queue: VecDeque::new(),
