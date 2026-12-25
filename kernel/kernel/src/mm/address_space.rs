@@ -869,8 +869,8 @@ impl AddressSpace {
                     }
                     continue;
                 }
-                let parent_mapper = &parent_state.mapper;
                 if vma.shared || (!vma.flags().is_empty() && !vma.flags().contains(MemFlags::WRITE)) {
+                    let parent_mapper = &parent_state.mapper;
                     if let Some(child_vma) = state.vmas.get_mut(&start) {
                         child_vma.shared = true;
                     }
@@ -900,6 +900,7 @@ impl AddressSpace {
                     continue;
                 }
                 if parent_stack.is_some_and(|stack| start == stack.bottom() && end == stack.top()) {
+                    let parent_mapper = &parent_state.mapper;
                     for &addr in parent_state.stack_pages.iter() {
                         if addr < start || addr >= end {
                             continue;
@@ -929,31 +930,61 @@ impl AddressSpace {
                 if vma.flags().is_empty() {
                     continue;
                 }
-                let attributes = MemAttribute {
-                    flags: vma.flags(),
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                };
-                // SAFETY: this space is inactive and exclusively owned by the
-                // caller; the destination range was just reserved and is empty.
-                let mapped = unsafe {
-                    state.mapper.duplicate_owned_range(
-                        parent_mapper,
-                        VirtualAddress::new(start),
-                        len,
-                        attributes,
-                        || {},
-                    )
-                };
-                if let Err(e) = mapped {
-                    log::warn!(
-                        "fork duplicate_from: duplicate_owned_range failed start={:#x} len={:#x} flags={:?} err={}",
-                        start,
-                        len,
-                        vma.flags(),
-                        e
-                    );
-                    state.vmas.remove(&start);
-                    return Err(error::code::ENOMEM);
+                // Copy-on-Write for private writable non-anonymous VMAs (e.g. ART boot image,
+                // .so data segments): share physical frames read-only and duplicate on first write.
+                // Prevents Zygote fork OOM when spawning SystemUI / Launcher3 / app processes.
+                let mut reprotected_any = false;
+                let mut va = start;
+                while va < end {
+                    if let Some(pa) = parent_state.mapper.translate(va) {
+                        let page_flags = parent_state
+                            .mapper
+                            .leaf_mem_flags(va)
+                            .unwrap_or(vma.flags());
+                        let page_was_writable = page_flags.contains(MemFlags::WRITE);
+                        let mut page_ro_flags = page_flags;
+                        page_ro_flags.remove(MemFlags::WRITE);
+                        let page_ro_attr = MemAttribute {
+                            flags: page_ro_flags,
+                            memory_type: MemType::Normal(CachePolicy::WriteBack),
+                        };
+                        if page_was_writable {
+                            if let Err(e) = unsafe {
+                                parent_state.mapper.reprotect_range(
+                                    VirtualAddress::new(va),
+                                    PageEntry::PAGE_SIZE,
+                                    page_ro_attr,
+                                    || {},
+                                )
+                            } {
+                                log::warn!(
+                                    "fork duplicate_from: CoW parent reprotect failed va={:#x} start={:#x} len={:#x} err={}",
+                                    va, start, len, e
+                                );
+                                state.vmas.remove(&start);
+                                return Err(error::code::ENOMEM);
+                            }
+                            reprotected_any = true;
+                        }
+                        if let Err(e) = state.mapper.map_range(
+                            VirtualAddress::new(va),
+                            pa,
+                            PageEntry::PAGE_SIZE,
+                            page_ro_attr,
+                        ) {
+                            log::warn!(
+                                "fork duplicate_from: CoW map_range failed va={:#x} start={:#x} len={:#x} err={}",
+                                va, start, len, e
+                            );
+                            state.vmas.remove(&start);
+                            return Err(error::code::ENOMEM);
+                        }
+                        crate::mm::paging::first_fit::cow_inc(pa);
+                    }
+                    va += PageEntry::PAGE_SIZE;
+                }
+                if reprotected_any {
+                    crate::arch::mmu::flush_tlb_all_inner_shareable();
                 }
             }
         }
