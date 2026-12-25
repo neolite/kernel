@@ -24,44 +24,56 @@ use crate::{
     mm::{kernel_phys_to_virt, memory_bank::MemoryRegion, paging::PageFormat, PhysicalAddress},
     sync::SpinLock,
 };
-use alloc::collections::BTreeMap;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU16, Ordering};
 
-/// Sparse reference-count table for Copy-on-Write shared physical frames.
-/// Only frames with refcount >= 2 are stored here; unshared frames have 0 overhead.
-static COW_REFS: SpinLock<BTreeMap<usize, u32>> = SpinLock::new(BTreeMap::new());
+/// Lock-free, zero-allocation per-frame CoW extra-owner refcount table (lives in `.bss`).
+/// Value `0` means sole owner (unshared); `k > 0` means `1 + k` active owners.
+/// Using a static atomic array completely eliminates `BTreeMap`/heap re-entrancy deadlocks
+/// when `free_frames()` is called from the kernel allocator itself.
+static COW_REFCOUNTS: [AtomicU16; FRAME_COUNT] = [const { AtomicU16::new(0) }; FRAME_COUNT];
 
-/// Record an additional CoW owner for `frame` (first call transitions refcount 1 -> 2).
+#[inline]
+fn cow_frame_index(frame: PhysicalAddress) -> Option<usize> {
+    let raw = frame.into_raw();
+    if raw < PHYS_BASE || (raw & (PAGE_SIZE - 1)) != 0 {
+        return None;
+    }
+    let idx = (raw - PHYS_BASE) / PAGE_SIZE;
+    (idx < FRAME_COUNT).then_some(idx)
+}
+
+/// Record an additional CoW owner for `frame` (0 -> 1 means 2 total owners).
 pub fn cow_inc(frame: PhysicalAddress) {
-    let mut map = COW_REFS.irqsave_lock();
-    let entry = map.entry(frame.into_raw()).or_insert(1);
-    *entry = entry.saturating_add(1);
+    if let Some(idx) = cow_frame_index(frame) {
+        let _ = COW_REFCOUNTS[idx].fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_add(1))
+        });
+    }
 }
 
 /// Returns true if `frame` currently has more than one CoW owner.
 pub fn cow_is_shared(frame: PhysicalAddress) -> bool {
-    let map = COW_REFS.irqsave_lock();
-    map.get(&frame.into_raw()).copied().unwrap_or(1) > 1
+    cow_frame_index(frame)
+        .map(|idx| COW_REFCOUNTS[idx].load(Ordering::Acquire) > 0)
+        .unwrap_or(false)
 }
 
 /// Decrement CoW refcount for `frame`. Returns `true` if caller was the last owner
 /// and the physical frame should now be returned to the free pool.
 pub fn cow_dec_should_free(frame: PhysicalAddress) -> bool {
-    let mut map = COW_REFS.irqsave_lock();
-    let key = frame.into_raw();
-    match map.get_mut(&key) {
-        None => true,
-        Some(count) => {
-            if *count <= 1 {
-                map.remove(&key);
-                true
-            } else {
-                *count -= 1;
-                if *count == 1 {
-                    map.remove(&key);
-                }
-                false
-            }
+    let Some(idx) = cow_frame_index(frame) else {
+        return true;
+    };
+    let slot = &COW_REFCOUNTS[idx];
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return true;
+        }
+        match slot.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return false,
+            Err(next) => cur = next,
         }
     }
 }
