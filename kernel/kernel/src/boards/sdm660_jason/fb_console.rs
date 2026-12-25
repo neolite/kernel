@@ -152,6 +152,7 @@ pub fn kick_mdp() {
     }
     LAST_CONSOLE_KICK.store(now, core::sync::atomic::Ordering::Relaxed);
     super::framebuffer::clean_dcache_range(FB_VIRT_ADDR, FB_WIDTH * FB_HEIGHT * 4);
+    wait_vig0_vsync();
     unsafe {
         core::arch::asm!("dsb sy", options(nostack));
         write_volatile(MDP_CTL0_FLUSH_VIRT as *mut u32, 0x0002_0041);

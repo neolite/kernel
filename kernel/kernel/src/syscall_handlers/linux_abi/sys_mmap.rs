@@ -440,7 +440,7 @@ pub mod sys_mprotect {
             if let Some(proc) = thread.process() {
                 let aspace = proc.address_space();
                 let target_flags = prot_to_mem_flags(prot);
-                if aspace.is_anonymous_vma(addr) || target_flags.contains(MemFlags::WRITE) {
+                if aspace.is_anonymous_vma(addr) {
                     aspace.protect_anonymous_pages(addr, aligned_len, target_flags);
                 } else if let Err(e) = aspace.protect_image(addr, aligned_len, target_flags) {
                     log::warn!(
