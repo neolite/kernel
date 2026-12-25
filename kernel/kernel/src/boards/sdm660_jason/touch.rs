@@ -392,12 +392,14 @@ pub fn poll_once() {
     let func = TOUCH_FUNC.load(Ordering::Relaxed);
     let data_reg = TOUCH_DATA_REG.load(Ordering::Relaxed);
     let f01_data = TOUCH_F01_DATA.load(Ordering::Relaxed);
+    static WAS_DOWN2: AtomicBool = AtomicBool::new(false);
     let was_down = WAS_DOWN.load(Ordering::Relaxed);
+    let was_down2 = WAS_DOWN2.load(Ordering::Relaxed);
 
-    // Clear F01 interrupt latch; if no interrupt and finger not down, skip F12 read.
+    // Clear F01 interrupt latch; if no interrupt and no active finger, skip F12 read.
     if f01_data != 0 {
         let mut irq = [0u8; 2];
-        if read_reg_bytes(f01_data, &mut irq).is_ok() && irq[1] == 0 && !was_down {
+        if read_reg_bytes(f01_data, &mut irq).is_ok() && irq[1] == 0 && !was_down && !was_down2 {
             IN_POLL.store(false, Ordering::Release);
             return;
         }
@@ -423,75 +425,28 @@ pub fn poll_once() {
             let y = ((buf[2] as i32) << 4) | (((buf[3] as i32) >> 4) & 0x0f);
             (down, x, y, false, 0, 0)
         };
-        static WAS_DOWN2: AtomicBool = AtomicBool::new(false);
-        let was_down2 = WAS_DOWN2.load(Ordering::Relaxed);
-        let mut emit_sync = false;
         if down {
-            let abs_x = (x.clamp(0, 1079) * 32767) / 1079;
-            let abs_y = (y.clamp(0, 1919) * 32767) / 1919;
-            LAST_ABS_X.store(abs_x as u32, Ordering::Relaxed);
-            LAST_ABS_Y.store(abs_y as u32, Ordering::Relaxed);
-            crate::devices::input::push_event(3, 47, 0); // ABS_MT_SLOT 0
+            LAST_ABS_X.store(x.clamp(0, 1079) as u32, Ordering::Relaxed);
+            LAST_ABS_Y.store(y.clamp(0, 1919) as u32, Ordering::Relaxed);
             if !was_down {
-                crate::devices::input::push_event(3, 57, 1); // ABS_MT_TRACKING_ID
-            }
-            crate::devices::input::push_event(3, 53, abs_x);
-            crate::devices::input::push_event(3, 54, abs_y);
-            crate::devices::input::push_event(3, 0, abs_x);
-            crate::devices::input::push_event(3, 1, abs_y);
-            if !was_down {
-                crate::devices::input::push_event(1, 0x14a, 1);
                 let n = TOUCH_LOGS.fetch_add(1, Ordering::Relaxed);
                 if n < 12 {
                     crate::kearly_println!("[TOUCH] DOWN ({}, {}) mt2={} raw={:02x?}", x, y, down2, &buf[..8]);
                 }
             }
-            WAS_DOWN.store(true, Ordering::Relaxed);
-            emit_sync = true;
-        } else if was_down {
-            // VioletOS TouchState pattern: preserve last valid (x, y) on lift.
-            let abs_x = LAST_ABS_X.load(Ordering::Relaxed) as i32;
-            let abs_y = LAST_ABS_Y.load(Ordering::Relaxed) as i32;
-            crate::devices::input::push_event(3, 47, 0);
-            crate::devices::input::push_event(3, 57, -1);
-            crate::devices::input::push_event(3, 0, abs_x);
-            crate::devices::input::push_event(3, 1, abs_y);
-            crate::devices::input::push_event(1, 0x14a, 0);
-            WAS_DOWN.store(false, Ordering::Relaxed);
-            emit_sync = true;
         }
-        // Multitouch Slot 1 (2nd finger).
-        if down2 {
-            let abs_x2 = (x2.clamp(0, 1079) * 32767) / 1079;
-            let abs_y2 = (y2.clamp(0, 1919) * 32767) / 1919;
-            crate::devices::input::push_event(3, 47, 1); // ABS_MT_SLOT 1
-            if !was_down2 {
-                crate::devices::input::push_event(3, 57, 2); // ABS_MT_TRACKING_ID 2
-            }
-            crate::devices::input::push_event(3, 53, abs_x2);
-            crate::devices::input::push_event(3, 54, abs_y2);
-            WAS_DOWN2.store(true, Ordering::Relaxed);
-            emit_sync = true;
-        } else if was_down2 {
-            crate::devices::input::push_event(3, 47, 1);
-            crate::devices::input::push_event(3, 57, -1);
-            WAS_DOWN2.store(false, Ordering::Relaxed);
-            emit_sync = true;
-        }
-        if emit_sync {
-            crate::devices::input::push_event(0, 0, 0);
-        }
+        let c0 = if down { Some((x, y)) } else { None };
+        let c1 = if down2 { Some((x2, y2)) } else { None };
+        crate::devices::input::push_mt_frame(&[c0, c1]);
+        WAS_DOWN.store(down, Ordering::Relaxed);
+        WAS_DOWN2.store(down2, Ordering::Relaxed);
     } else {
         let errs = CONSEC_ERRS.fetch_add(1, Ordering::Relaxed) + 1;
-        // VioletOS stuck-finger recovery: emit clean synthetic UP after transient I2C errors.
-        if was_down && errs >= 5 {
-            let abs_x = LAST_ABS_X.load(Ordering::Relaxed) as i32;
-            let abs_y = LAST_ABS_Y.load(Ordering::Relaxed) as i32;
-            crate::devices::input::push_event(3, 0, abs_x);
-            crate::devices::input::push_event(3, 1, abs_y);
-            crate::devices::input::push_event(1, 0x14a, 0);
-            crate::devices::input::push_event(0, 0, 0);
+        // VioletOS stuck-finger recovery: cleanly release all active slots after transient I2C errors.
+        if (was_down || was_down2) && errs >= 5 {
+            crate::devices::input::push_mt_frame(&[None, None]);
             WAS_DOWN.store(false, Ordering::Relaxed);
+            WAS_DOWN2.store(false, Ordering::Relaxed);
         }
     }
 
