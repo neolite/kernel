@@ -265,13 +265,18 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             let page = PageEntry::PAGE_SIZE;
             let base = addr & !(page - 1);
             if let Some(old_pa) = self.mapper.translate(base) {
+                let write_flags = self
+                    .mapper
+                    .leaf_mem_flags(base)
+                    .unwrap_or(vma.flags())
+                    | MemFlags::WRITE;
                 if !crate::mm::paging::first_fit::cow_is_shared(old_pa) {
                     // Sole owner: upgrade PTE back to writable without copying.
                     unsafe {
                         self.mapper.reprotect_range(
                             VirtualAddress::new(base),
                             page,
-                            attributes(vma.flags()),
+                            attributes(write_flags),
                             flush_tlb_all_inner_shareable,
                         )
                     }
@@ -296,7 +301,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                             VirtualAddress::new(base),
                             new_pa,
                             page,
-                            attributes(vma.flags()),
+                            attributes(write_flags),
                         )
                         .is_err()
                     {
@@ -377,10 +382,6 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         parent: &mut Self,
         vma: Vma,
     ) -> Result<(), error::Error> {
-        let mut ro_flags = vma.flags();
-        let was_writable = ro_flags.contains(MemFlags::WRITE);
-        ro_flags.remove(MemFlags::WRITE);
-        let ro_attr = attributes(ro_flags);
         let mut cow_shared: usize = 0;
 
         let addrs: alloc::vec::Vec<usize> = parent
@@ -397,15 +398,22 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
             let Some(pa) = parent.mapper.translate(addr) else {
                 continue;
             };
+            // Preserve actual per-page PTE permissions (e.g. mprotect RW -> RX code segments).
+            let page_flags = parent.mapper.leaf_mem_flags(addr).unwrap_or(vma.flags());
+            let page_was_writable = page_flags.contains(MemFlags::WRITE);
+            let mut page_ro_flags = page_flags;
+            page_ro_flags.remove(MemFlags::WRITE);
+            let page_ro_attr = attributes(page_ro_flags);
+
             self.anonymous_pages
                 .try_reserve(1)
                 .map_err(|_| error::code::ENOMEM)?;
-            if was_writable {
+            if page_was_writable {
                 unsafe {
                     parent.mapper.reprotect_range(
                         VirtualAddress::new(addr),
                         PageEntry::PAGE_SIZE,
-                        ro_attr,
+                        page_ro_attr,
                         flush_tlb_all_inner_shareable,
                     )
                 }
@@ -416,7 +424,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
                     VirtualAddress::new(addr),
                     pa,
                     PageEntry::PAGE_SIZE,
-                    ro_attr,
+                    page_ro_attr,
                 )
                 .map_err(|_| error::code::ENOMEM)?;
             crate::mm::paging::first_fit::cow_inc(pa);

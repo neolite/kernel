@@ -140,6 +140,33 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         Some(PhysicalAddress::new(frame + (addr & (P::PAGE_SIZE - 1))))
     }
 
+    /// Decode the actual per-page memory permission flags from the leaf PTE.
+    /// Needed by CoW `fork()` so pages whose PTE permissions were changed via
+    /// `mprotect()` (e.g. anonymous RW -> RX code segments) keep `EXECUTE`.
+    pub(crate) fn leaf_mem_flags(&self, addr: usize) -> Option<crate::mm::paging::MemFlags> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::mm::paging::MemFlags;
+            let entry = self.leaf_entry(addr)?;
+            let mut flags = MemFlags::READ;
+            if (entry & (1usize << 6)) != 0 {
+                flags |= MemFlags::USER;
+            }
+            if (entry & (1usize << 7)) == 0 {
+                flags |= MemFlags::WRITE;
+            }
+            if (entry & (1usize << 54)) == 0 {
+                flags |= MemFlags::EXECUTE;
+            }
+            Some(flags)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = addr;
+            None
+        }
+    }
+
     fn leaf_slot(&mut self, va: usize) -> Result<*mut usize, &'static str> {
         let mut table = self.root_addr;
         for level in 0..P::LEVELS - 1 {
