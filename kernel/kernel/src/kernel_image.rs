@@ -49,7 +49,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     #[cfg(target_board = "sdm660_jason")]
     {
         struct Buf {
-            data: [u8; 256],
+            data: [u8; 340],
             len: usize,
         }
         impl core::fmt::Write for Buf {
@@ -60,7 +60,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
                 Ok(())
             }
         }
-        let mut buf = Buf { data: [0; 256], len: 0 };
+        let mut buf = Buf { data: [0; 340], len: 0 };
         let _ = write!(buf, "KERNEL PANIC: {}", info);
         if let Ok(msg) = core::str::from_utf8(&buf.data[..buf.len]) {
             blueos::boards::panic_write_line(msg);

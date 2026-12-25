@@ -263,10 +263,26 @@ pub fn panic_write_line(msg: &str) {
     {
         return;
     }
-    let y0 = FB_HEIGHT - 140;
-    fill_rect(0, y0 - 10, FB_WIDTH, 100, 0xFF8B_0000);
-    for (i, &b) in msg.as_bytes().iter().take(MAX_COLS).enumerate() {
-        let x0 = MARGIN_X + i * CHAR_W;
+    if let Some(mut ring) = DMESG.try_irqsave_lock() {
+        ring.push(b'\n');
+        for &b in msg.as_bytes() {
+            ring.push(b);
+        }
+        ring.push(b'\n');
+    }
+    const BANNER_ROWS: usize = 6;
+    let y0 = FB_HEIGHT - (BANNER_ROWS * CHAR_H + 30);
+    fill_rect(0, y0 - 10, FB_WIDTH, BANNER_ROWS * CHAR_H + 20, 0xFF8B_0000);
+    for (i, &b) in msg
+        .as_bytes()
+        .iter()
+        .take(MAX_COLS * BANNER_ROWS)
+        .enumerate()
+    {
+        let row = i / MAX_COLS;
+        let col = i % MAX_COLS;
+        let x0 = MARGIN_X + col * CHAR_W;
+        let cy = y0 + row * CHAR_H;
         let up = if b.is_ascii_lowercase() && b != b'x' {
             b - 32
         } else {
@@ -276,11 +292,12 @@ pub fn panic_write_line(msg: &str) {
         for (ry, &bits) in rows.iter().enumerate() {
             for rx in 0..5 {
                 if (bits & (1 << (4 - rx))) != 0 {
-                    fill_rect(x0 + rx * SCALE, y0 + ry * SCALE, SCALE, SCALE, 0xFFFF_FFFF);
+                    fill_rect(x0 + rx * SCALE, cy + ry * SCALE, SCALE, SCALE, 0xFFFF_FFFF);
                 }
             }
         }
     }
+    LAST_CONSOLE_KICK.store(0, core::sync::atomic::Ordering::Relaxed);
     kick_mdp();
 }
 
