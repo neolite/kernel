@@ -113,6 +113,7 @@ pub fn init() -> Result<(), Error> {
             }
             if let Ok(mnt) = root_inode.create("mnt", InodeFileType::Directory, InodeMode::from(0o755)) {
                 let _ = mnt.create("asec", InodeFileType::Directory, InodeMode::from(0o755));
+                let _ = mnt.create("expand", InodeFileType::Directory, InodeMode::from(0o755));
                 for msub in ["user", "pass_through", "installer", "androidwritable"] {
                     if let Ok(d) = mnt.create(msub, InodeFileType::Directory, InodeMode::from(0o755)) {
                         let _ = d.create("0", InodeFileType::Directory, InodeMode::from(0o755));

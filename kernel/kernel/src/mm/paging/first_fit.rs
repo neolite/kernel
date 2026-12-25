@@ -71,6 +71,10 @@ pub fn cow_dec_should_free(frame: PhysicalAddress) -> bool {
         if cur == 0 {
             return true;
         }
+        if cur == u16::MAX {
+            // Pin saturated frames rather than risking premature free.
+            return false;
+        }
         match slot.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return false,
             Err(next) => cur = next,

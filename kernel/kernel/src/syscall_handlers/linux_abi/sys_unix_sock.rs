@@ -998,10 +998,25 @@ pub mod sys_getsockname {
         }
         if !addr.is_null() && !addrlen.is_null() {
             let max_len = unsafe { core::ptr::read_unaligned(addrlen) } as usize;
-            let bound = UNIX_TABLE
-                .irqsave_lock()
-                .get(fd)
-                .and_then(|s| s.bound_path.clone());
+            let (is_netlink, bound) = {
+                let tbl = UNIX_TABLE.irqsave_lock();
+                match tbl.get(fd) {
+                    Some(s) => (s.is_netlink, s.bound_path.clone()),
+                    None => (false, None),
+                }
+            };
+            if is_netlink {
+                // struct sockaddr_nl { u16 nl_family; u16 nl_pad; u32 nl_pid; u32 nl_groups; }
+                let mut nl = [0u8; 12];
+                nl[0..2].copy_from_slice(&16u16.to_le_bytes()); // AF_NETLINK
+                nl[4..8].copy_from_slice(&current_blueos_pid().to_le_bytes());
+                let n = max_len.min(12);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(nl.as_ptr(), addr, n);
+                    core::ptr::write_unaligned(addrlen, 12u32);
+                }
+                return 0;
+            }
             if max_len >= 2 {
                 unsafe {
                     core::ptr::write_unaligned(addr as *mut u16, AF_UNIX as u16);

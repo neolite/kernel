@@ -290,13 +290,60 @@ fn try_emulate_el0_sys_insn(esr: u64, context: &mut Context) -> bool {
     let op0 = (iss >> 20) & 0x3;
 
     // Ensure UCI(26), UCT(15), DZE(14) are enabled on this core so future EL0 cache ops run natively.
-    unsafe {
+    let sctlr_updated = unsafe {
         let mut sctlr: u64;
         core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
         let want = sctlr | (1 << 26) | (1 << 15) | (1 << 14);
         if want != sctlr {
             core::arch::asm!("msr sctlr_el1, {}\nisb", in(reg) want, options(nomem, nostack));
+            true
+        } else {
+            false
         }
+    };
+
+    // SYS cache maintenance instructions (op0 == 1, op1 == 3, crn == 7):
+    // If we just enabled UCI/DZE on this core, safely retry the instruction at EL0
+    // (avoids executing EL1 cache ops on an unchecked user VA).
+    if direction == 0 && op0 == 1 && op1 == 3 && crn == 7 {
+        let is_known_cache_op = matches!(
+            (crm, op2),
+            (4, 1) | (5, 1) | (10, 1) | (11, 1) | (14, 1)
+        );
+        if !is_known_cache_op {
+            return false;
+        }
+        if sctlr_updated {
+            return true; // Retry natively at EL0 without advancing ELR
+        }
+        let va: usize = if rt < 31 {
+            unsafe { *(&context.x0 as *const usize).add(rt) }
+        } else {
+            0
+        };
+        if (va & (1usize << 55)) != 0 {
+            return false;
+        }
+        match (crm, op2) {
+            (4, 1) => unsafe {
+                core::arch::asm!("dc zva, {}", in(reg) va, options(nostack));
+            },
+            (11, 1) => unsafe {
+                core::arch::asm!("dc cvau, {}\ndsb ish", in(reg) va, options(nostack));
+            },
+            (10, 1) => unsafe {
+                core::arch::asm!("dc cvac, {}\ndsb ish", in(reg) va, options(nostack));
+            },
+            (14, 1) => unsafe {
+                core::arch::asm!("dc civac, {}\ndsb ish", in(reg) va, options(nostack));
+            },
+            (5, 1) => unsafe {
+                core::arch::asm!("ic ivau, {}\ndsb ish\nisb", in(reg) va, options(nostack));
+            },
+            _ => return false,
+        }
+        context.elr = context.elr.wrapping_add(4);
+        return true;
     }
 
     if direction == 1 {
@@ -344,32 +391,6 @@ fn try_emulate_el0_sys_insn(esr: u64, context: &mut Context) -> bool {
                 let regs = &mut context.x0 as *mut usize;
                 *regs.add(rt) = val as usize;
             }
-        }
-        context.elr = context.elr.wrapping_add(4);
-        return true;
-    }
-
-    // SYS cache maintenance instructions (op0 == 1, op1 == 3, crn == 7)
-    if op0 == 1 && op1 == 3 && crn == 7 {
-        let va: usize = if rt < 31 {
-            unsafe { *(&context.x0 as *const usize).add(rt) }
-        } else {
-            0
-        };
-        match (crm, op2) {
-            (11, 1) => unsafe {
-                core::arch::asm!("dc cvau, {}\ndsb ish", in(reg) va, options(nostack));
-            },
-            (10, 1) => unsafe {
-                core::arch::asm!("dc cvac, {}\ndsb ish", in(reg) va, options(nostack));
-            },
-            (14, 1) => unsafe {
-                core::arch::asm!("dc civac, {}\ndsb ish", in(reg) va, options(nostack));
-            },
-            (5, 1) => unsafe {
-                core::arch::asm!("ic ivau, {}\ndsb ish\nisb", in(reg) va, options(nostack));
-            },
-            _ => return false,
         }
         context.elr = context.elr.wrapping_add(4);
         return true;
