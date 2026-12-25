@@ -130,6 +130,19 @@ pub fn init() -> Result<(), Error> {
                 }
             }
             let _ = root_inode.create("sdcard", InodeFileType::Directory, InodeMode::from(0o777));
+            if let Ok(dm) = root_inode.create("data_mirror", InodeFileType::Directory, InodeMode::from(0o755)) {
+                for sub in ["data_ce", "data_de", "misc_ce", "misc_de"] {
+                    if let Ok(d) = dm.create(sub, InodeFileType::Directory, InodeMode::from(0o755)) {
+                        if let Ok(n) = d.create("null", InodeFileType::Directory, InodeMode::from(0o755)) {
+                            let _ = n.create("0", InodeFileType::Directory, InodeMode::from(0o771));
+                        }
+                    }
+                }
+                if let Ok(cp) = dm.create("cur_profiles", InodeFileType::Directory, InodeMode::from(0o755)) {
+                    let _ = cp.create("0", InodeFileType::Directory, InodeMode::from(0o771));
+                }
+                let _ = dm.create("ref_profiles", InodeFileType::Directory, InodeMode::from(0o755));
+            }
             if let Ok(lc) = root_inode.create("linkerconfig", InodeFileType::Directory, InodeMode::from(0o755)) {
                 static LD_CONFIG: &[u8] = include_bytes!("/tmp/ld.config.txt");
                 if let Ok(f) = lc.create("ld.config.txt", InodeFileType::Regular, InodeMode::from(0o644)) {
