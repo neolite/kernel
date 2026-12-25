@@ -1913,7 +1913,7 @@ pub mod sys_symlinkat {
         let Some((parent, name)) = crate::vfs::path::find_parent_and_name(&full_link) else {
             return LINUX_ENOENT as usize;
         };
-        match parent.create_symlink(name, target_str) {
+        match parent.new_symlink(name, target_str) {
             Ok(_) => 0,
             Err(e) if e == crate::error::code::EEXIST => {
                 // Single-namespace Android Zygote mount isolation expects /data/user/<id>
