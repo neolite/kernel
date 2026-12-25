@@ -575,12 +575,22 @@ pub mod sys_openat {
     }
 }
 
+#[inline]
+fn is_readonly_android_path(p: &str) -> bool {
+    p.starts_with("/apex/")
+        || p.starts_with("/system/")
+        || p.starts_with("/system_ro/")
+        || p.starts_with("/vendor/")
+        || p.starts_with("/product/")
+        || p.starts_with("/system_ext/")
+}
+
 pub mod sys_faccessat {
     use super::*;
 
     #[inline]
     pub fn handle_context(ctx: &Context) -> usize {
-        map_args!(ctx.args, 0, dirfd, i32, pathname, *const c_char);
+        map_args!(ctx.args, 0, dirfd, i32, pathname, *const c_char, mode, i32);
         if pathname.is_null() {
             return LINUX_EFAULT as usize;
         }
@@ -588,6 +598,11 @@ pub mod sys_faccessat {
             Ok(s) => s,
             Err(_) => return LINUX_EINVAL as usize,
         };
+        if (mode & 2) != 0 && is_readonly_android_path(path_str) {
+            // W_OK on read-only system/apex partitions must return EACCES so Android 15 ART
+            // does not reject APKs with "Writable dex file ... is not allowed".
+            return (-13isize) as usize; // EACCES
+        }
         if path_str == "/proc/self/exe" || path_str == "/init" || path_str == "/dev/ashmem" {
             return 0;
         }
@@ -643,6 +658,9 @@ pub mod sys_fstat {
             if p.starts_with("/tmp/.ashmem_") {
                 linux_stat.st_mode = 0o020666; // S_IFCHR | 0666 for AOSP ashmem_validate_stat
                 linux_stat.st_rdev = (10 << 8) | 55;
+            }
+            if is_readonly_android_path(&p) {
+                linux_stat.st_mode &= !0o222;
             }
             if let Some((uid, gid)) = lookup_path_owner(&p) {
                 linux_stat.st_uid = uid;
