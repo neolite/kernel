@@ -226,14 +226,20 @@ fn wake_phy() {
     write(GUSB2PHYCFG, reg(GUSB2PHYCFG) & !(SUSPHY | ENBLSLPM));
 }
 
+const ENABLE_CDC_ACM: bool = !cfg!(android_compat);
+
 // Event ring at offset zero. One aligned TRB per physical endpoint.
 const RING: usize = 4096;
 const SETUP: usize = 0x1100;
 const CONTROL: usize = 0x1200;
 const OUT: usize = 0x2000;
 const INPUT: usize = 0xa000;
+const CDC_OUT: usize = 0x12000;
+const CDC_IN: usize = 0x13000;
+const CDC_BUF_LEN: usize = 4096;
 const _: () = assert!(
-    INPUT + MAX_PAYLOAD <= DWC3_DMA_SIZE
+    INPUT + MAX_PAYLOAD <= CDC_OUT
+        && CDC_IN + CDC_BUF_LEN <= DWC3_DMA_SIZE
         && DWC3_DMA_PHYS >= FB_PHYS_ADDR + FB_WIDTH * FB_HEIGHT * 4
 );
 fn trb(ep: usize) -> usize {
@@ -295,11 +301,20 @@ fn configure(ep: usize, mps: u32, modify: bool) -> Result<()> {
     let mut p1 = (ep as u32) << 25 | 1 << 8;
     if ep < 2 {
         p1 |= 1 << 10;
+    } else if ep == 7 {
+        // EP3 IN Interrupt for CDC-ACM notifications (interval 2^(9-1) microframes = 32ms)
+        p0 |= 3 << 1;
+        p1 |= 8 << 16;
     } else {
         p0 |= 2 << 1;
     }
+    // Unique TX FIFO per IN endpoint: phys 3 -> FIFO 1, phys 5 -> FIFO 2, phys 7 -> FIFO 3
     if ep == 3 {
         p0 |= 1 << 17;
+    } else if ep == 5 {
+        p0 |= 2 << 17;
+    } else if ep == 7 {
+        p0 |= 3 << 17;
     }
     if modify {
         p0 |= 2 << 30;
@@ -315,15 +330,18 @@ fn configure(ep: usize, mps: u32, modify: bool) -> Result<()> {
 enum Stage {
     Setup,
     Data,
-    WaitStatus(usize),
+    OutData(usize),
+    WaitStatus(usize, u32),
     Status,
 }
 struct Gadget {
     cursor: usize,
-    resource: [Option<u32>; 4],
+    resource: [Option<u32>; 8],
     stage: Stage,
     mps: u32,
     configured: bool,
+    line_coding: [u8; 7],
+    cdc_need_zlp: bool,
     adb: Session,
 }
 impl Gadget {
@@ -391,6 +409,13 @@ impl Gadget {
     fn disable_bulk(&mut self) -> Result<()> {
         self.stop(2)?;
         self.stop(3)?;
+        if ENABLE_CDC_ACM {
+            self.stop(4)?;
+            self.stop(5)?;
+            self.stop(7)?;
+            self.cdc_need_zlp = false;
+            crate::devices::usb_serial::reset_rings();
+        }
         write(DALEPENA, 3);
         self.configured = false;
         self.adb.reset();
@@ -401,16 +426,33 @@ impl Gadget {
         command(0, DEPSTARTCFG | 2 << 16, 0, 0)?;
         configure(2, self.mps, false)?;
         configure(3, self.mps, false)?;
-        write(DALEPENA, 15);
+        if ENABLE_CDC_ACM {
+            configure(4, self.mps, false)?;
+            configure(5, self.mps, false)?;
+            configure(7, 16, false)?;
+            write(DALEPENA, 0x03 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7));
+        } else {
+            write(DALEPENA, 15);
+        }
         self.configured = true;
-        self.start(2, OUT, MAX_PAYLOAD, 1)
+        self.start(2, OUT, MAX_PAYLOAD, 1)?;
+        if ENABLE_CDC_ACM {
+            self.start(4, CDC_OUT, self.mps as usize, 1)?;
+        }
+        Ok(())
     }
     fn control(&mut self) -> Result<()> {
         let mut s = [0; 8];
         dma_read_bytes(SETUP, &mut s);
         let value = u16::from_le_bytes([s[2], s[3]]);
+        let index = u16::from_le_bytes([s[4], s[5]]);
         let len = u16::from_le_bytes([s[6], s[7]]) as usize;
-        let mut reply = [0; 64];
+        let mut reply = [0; 128];
+        // CDC-ACM SET_LINE_CODING (host -> device 7-byte OUT data stage; arm 64B for DWC3 alignment)
+        if ENABLE_CDC_ACM && s[0] == 0x21 && s[1] == 0x20 && index == 1 && len == 7 {
+            self.stage = Stage::OutData(7);
+            return self.start(0, CONTROL, 64, 5);
+        }
         let size = match (s[0], s[1]) {
             (0x80, 6) => descriptor(value, self.mps, &mut reply),
             (0, 5) if value < 128 && len == 0 => {
@@ -432,11 +474,30 @@ impl Gadget {
             }
             (0x81, 10) => Some(1),
             (1, 11) if value == 0 && len == 0 => Some(0),
-            (2, 1) if value == 0 && len == 0 && self.configured && matches!(s[4], 1 | 0x81) => {
-                command(if s[4] == 1 { 2 } else { 3 }, CLEARSTALL, 0, 0)?;
-                Some(0)
+            (2, 1) if value == 0 && len == 0 && self.configured => {
+                let phys_ep = match s[4] {
+                    1 => Some(2),
+                    0x81 => Some(3),
+                    2 if ENABLE_CDC_ACM => Some(4),
+                    0x82 if ENABLE_CDC_ACM => Some(5),
+                    0x83 if ENABLE_CDC_ACM => Some(7),
+                    _ => None,
+                };
+                if let Some(ep) = phys_ep {
+                    command(ep, CLEARSTALL, 0, 0)?;
+                    Some(0)
+                } else {
+                    None
+                }
             }
             (0, 1) if value == 1 && len == 0 => Some(0),
+            // CDC-ACM GET_LINE_CODING
+            (0xa1, 0x21) if ENABLE_CDC_ACM && index == 1 => {
+                reply[..7].copy_from_slice(&self.line_coding);
+                Some(7)
+            }
+            // CDC-ACM SET_CONTROL_LINE_STATE / SEND_BREAK
+            (0x21, 0x22) | (0x21, 0x23) if ENABLE_CDC_ACM && index == 1 && len == 0 => Some(0),
             _ => None,
         };
         match size {
@@ -445,7 +506,7 @@ impl Gadget {
                 self.setup()
             }
             Some(_) if len == 0 => {
-                self.stage = Stage::WaitStatus(1);
+                self.stage = Stage::WaitStatus(1, 3);
                 Ok(())
             }
             Some(n) => {
@@ -496,11 +557,15 @@ impl Gadget {
         }
         let ep = ((event >> 1) & 31) as usize;
         let kind = (event >> 6) & 15;
-        if kind == 3 && self.stage == Stage::WaitStatus(ep) && (event >> 12) & 3 == 2 {
-            self.stage = Stage::Status;
-            self.start(ep, CONTROL, 0, if ep == 1 { 3 } else { 4 })?;
+        if kind == 3 && (event >> 12) & 3 == 2 {
+            if let Stage::WaitStatus(wait_ep, trb_kind) = self.stage {
+                if wait_ep == ep {
+                    self.stage = Stage::Status;
+                    self.start(ep, CONTROL, 0, trb_kind)?;
+                }
+            }
         }
-        if ep >= 4 || kind != 1 || self.resource[ep].is_none() {
+        if ep >= 8 || kind != 1 || self.resource[ep].is_none() {
             return Ok(Some(event));
         }
         self.resource[ep] = None;
@@ -510,9 +575,17 @@ impl Gadget {
         match ep {
             0 | 1 => match self.stage {
                 Stage::Setup => self.control()?,
-                Stage::Data => self.stage = Stage::WaitStatus(0),
+                Stage::Data => self.stage = Stage::WaitStatus(0, 4),
+                Stage::OutData(expected) => {
+                    let remaining = (dma_read_u32(trb(0) + 8) & 0xffffff) as usize;
+                    let actual = 64usize.saturating_sub(remaining);
+                    if expected == 7 && actual == 7 {
+                        dma_read_bytes(CONTROL, &mut self.line_coding);
+                    }
+                    self.stage = Stage::WaitStatus(1, 4);
+                }
                 Stage::Status => self.setup()?,
-                Stage::WaitStatus(_) => {}
+                Stage::WaitStatus(_, _) => {}
             },
             2 => {
                 let remaining = (dma_read_u32(trb(2) + 8) & 0xffffff) as usize;
@@ -522,12 +595,47 @@ impl Gadget {
                         .ok_or("bad OUT residual")?,
                 );
             }
-            _ => self.adb.sent()?,
+            3 => self.adb.sent()?,
+            4 if ENABLE_CDC_ACM => {
+                let cap = self.mps as usize;
+                let remaining = (dma_read_u32(trb(4) + 8) & 0xffffff) as usize;
+                let n = cap.saturating_sub(remaining);
+                if n > 0 {
+                    let mut tmp = [0u8; 512];
+                    let chunk = n.min(tmp.len());
+                    dma_read_bytes(CDC_OUT, &mut tmp[..chunk]);
+                    crate::devices::usb_serial::push_rx(&tmp[..chunk]);
+                }
+                if self.configured {
+                    self.start(4, CDC_OUT, cap, 1)?;
+                }
+            }
+            5 | 7 if ENABLE_CDC_ACM => {}
+            _ => {}
         }
         if self.configured {
             self.pump()?;
+            self.pump_cdc_tx()?;
         }
         Ok(Some(event))
+    }
+    fn pump_cdc_tx(&mut self) -> Result<()> {
+        if !ENABLE_CDC_ACM || !self.configured || self.resource[5].is_some() {
+            return Ok(());
+        }
+        let mps = self.mps as usize;
+        let mut buf = [0u8; 512];
+        let max_len = mps.min(buf.len());
+        let n = crate::devices::usb_serial::pop_tx(&mut buf[..max_len]);
+        if n > 0 {
+            self.cdc_need_zlp = n == mps && !crate::devices::usb_serial::has_tx_data();
+            dma_write_bytes(CDC_IN, &buf[..n]);
+            self.start(5, CDC_IN, n, 1)?;
+        } else if self.cdc_need_zlp {
+            self.cdc_need_zlp = false;
+            self.start(5, CDC_IN, 0, 1)?;
+        }
+        Ok(())
     }
     fn pump(&mut self) -> Result<()> {
         // Delay consuming an OUT completion until the IN buffer is free.
@@ -557,14 +665,49 @@ impl Gadget {
     }
 }
 
-fn descriptor(value: u16, mps: u32, out: &mut [u8; 64]) -> Option<usize> {
+fn descriptor(value: u16, mps: u32, out: &mut [u8; 128]) -> Option<usize> {
     let bytes: &[u8] = match value {
-        0x100 => &[
-            18, 1, 0, 2, 0, 0, 0, 64, 0xd1, 0x18, 0xe7, 0x4e, 0, 1, 1, 2, 3, 1,
-        ],
+        0x100 => {
+            if ENABLE_CDC_ACM {
+                // Composite IAD device (bDeviceClass=0xEF/0x02/0x01), PID 0x4ee8 for Astra OS
+                &[
+                    18, 1, 0, 2, 0xef, 0x02, 0x01, 64, 0xd1, 0x18, 0xe8, 0x4e, 0, 1, 1, 2, 3, 1,
+                ]
+            } else {
+                &[
+                    18, 1, 0, 2, 0, 0, 0, 64, 0xd1, 0x18, 0xe7, 0x4e, 0, 1, 1, 2, 3, 1,
+                ]
+            }
+        }
         0x200 | 0x700 => {
             let packet = if value == 0x200 { mps } else { 576 - mps };
             let [l, h] = (packet as u16).to_le_bytes();
+            if ENABLE_CDC_ACM {
+                // 9 (Cfg) + 23 (ADB Intf 0) + 8 (IAD) + 35 (CDC Comm Intf 1) + 23 (CDC Data Intf 2) = 98
+                let cfg: [u8; 98] = [
+                    // Configuration Descriptor (9)
+                    9, (value >> 8) as u8, 98, 0, 3, 1, 0, 0x80, 250,
+                    // Interface 0: ADB (9 + 7 + 7 = 23)
+                    9, 4, 0, 0, 2, 0xff, 0x42, 1, 0,
+                    7, 5, 0x01, 2, l, h, 0,
+                    7, 5, 0x81, 2, l, h, 0,
+                    // IAD: CDC-ACM binds Interface 1 + Interface 2 (8)
+                    8, 0x0b, 1, 2, 0x02, 0x02, 0x01, 0,
+                    // Interface 1: CDC Control (9 + 5 + 5 + 4 + 5 + 7 = 35)
+                    9, 4, 1, 0, 1, 0x02, 0x02, 0x01, 0,
+                    5, 0x24, 0x00, 0x10, 0x01, // Header Functional (CDC 1.10)
+                    5, 0x24, 0x01, 0x00, 2,    // Call Management (data intf 2)
+                    4, 0x24, 0x02, 0x02,       // ACM (line coding + control line state)
+                    5, 0x24, 0x06, 1, 2,       // Union (master=1, slave=2)
+                    7, 5, 0x83, 3, 16, 0, 9,   // EP3 IN Interrupt (16B)
+                    // Interface 2: CDC Data (9 + 7 + 7 = 23)
+                    9, 4, 2, 0, 2, 0x0a, 0x00, 0x00, 0,
+                    7, 5, 0x02, 2, l, h, 0,    // EP2 OUT Bulk
+                    7, 5, 0x82, 2, l, h, 0,    // EP2 IN Bulk
+                ];
+                out[..cfg.len()].copy_from_slice(&cfg);
+                return Some(cfg.len());
+            }
             let cfg = [
                 9,
                 (value >> 8) as u8,
@@ -604,7 +747,12 @@ fn descriptor(value: u16, mps: u32, out: &mut [u8; 64]) -> Option<usize> {
         }
         0x300 => &[4, 3, 9, 4],
         0x301..=0x303 => {
-            let name = ["Vivo BlueOS", "Mi Note 3 ADB", "7279068"][(value - 0x301) as usize];
+            let prod = if ENABLE_CDC_ACM {
+                "Astra OS ADB+Serial"
+            } else {
+                "Mi Note 3 ADB"
+            };
+            let name = ["Vivo BlueOS", prod, "7279068"][(value - 0x301) as usize];
             out[0] = (2 + 2 * name.len()) as u8;
             out[1] = 3;
             for (i, b) in name.bytes().enumerate() {
@@ -613,7 +761,13 @@ fn descriptor(value: u16, mps: u32, out: &mut [u8; 64]) -> Option<usize> {
             }
             return Some(out[0] as usize);
         }
-        0x600 => &[10, 6, 0, 2, 0, 0, 0, 64, 1, 0],
+        0x600 => {
+            if ENABLE_CDC_ACM {
+                &[10, 6, 0, 2, 0xef, 2, 1, 64, 1, 0]
+            } else {
+                &[10, 6, 0, 2, 0, 0, 0, 64, 1, 0]
+            }
+        }
         _ => return None,
     };
     out[..bytes.len()].copy_from_slice(bytes);
@@ -981,17 +1135,23 @@ extern "C" fn worker() {
     *SAVED.irqsave_lock() = Err("initializing");
     let mut g = Gadget {
         cursor: 0,
-        resource: [None; 4],
+        resource: [None; 8],
         stage: Stage::Setup,
         mps: 512,
         configured: false,
+        line_coding: [0x00, 0xc2, 0x01, 0x00, 0, 0, 8], // 115200 8N1
+        cdc_need_zlp: false,
         adb: Session::new(),
     };
     loop {
         g.cursor = 0;
-        g.resource = [None; 4];
+        g.resource = [None; 8];
         g.adb.reset();
         g.configured = false;
+        g.cdc_need_zlp = false;
+        if ENABLE_CDC_ACM {
+            crate::devices::usb_serial::reset_rings();
+        }
         if let Err(reason) = g.init() {
             save_status(0, [0; 6], Some(reason)).print();
             return;
@@ -1020,6 +1180,12 @@ extern "C" fn worker() {
                     }
                 }
                 Ok(None) if idle < 2048 => {
+                    if ENABLE_CDC_ACM
+                        && g.configured
+                        && (g.cdc_need_zlp || crate::devices::usb_serial::has_tx_data())
+                    {
+                        let _ = g.pump_cdc_tx();
+                    }
                     if idle == 0 {
                         save_status(events, recent, None);
                         burst = 0;
@@ -1028,7 +1194,15 @@ extern "C" fn worker() {
                     scheduler::yield_me();
                 }
                 Ok(None) => {
-                    scheduler::suspend_me_for::<()>(Tick(1), None);
+                    if ENABLE_CDC_ACM
+                        && g.configured
+                        && (g.cdc_need_zlp || crate::devices::usb_serial::has_tx_data())
+                    {
+                        let _ = g.pump_cdc_tx();
+                        idle = 0;
+                    } else {
+                        scheduler::suspend_me_for::<()>(Tick(1), None);
+                    }
                 }
                 Err(reason) => {
                     save_status(events, recent, Some(reason)).print();
@@ -1041,6 +1215,9 @@ extern "C" fn worker() {
     }
 }
 pub fn start_usb_adb_thread() {
+    if ENABLE_CDC_ACM {
+        crate::devices::usb_serial::UsbSerialDevice::register_default();
+    }
     let stack = thread::Stack::from_size(192 * 1024).expect("USB worker stack");
     let node = thread::Builder::new(thread::Entry::C(worker))
         .set_stack(stack)

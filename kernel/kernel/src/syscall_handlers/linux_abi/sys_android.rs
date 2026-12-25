@@ -1149,6 +1149,7 @@ pub mod sys_epoll_pwait {
         EventFd(alloc::string::String),
         TimerFd(alloc::string::String),
         Input,
+        UsbSerial,
         Binder(alloc::string::String),
         Other,
     }
@@ -1172,6 +1173,8 @@ pub mod sys_epoll_pwait {
                 } else if path.starts_with("/dev/input/event") {
                     has_input = true;
                     WatchedKind::Input
+                } else if path == "/dev/ttyGS0" {
+                    WatchedKind::UsbSerial
                 } else {
                     WatchedKind::Binder(path)
                 }
@@ -1245,6 +1248,18 @@ pub mod sys_epoll_pwait {
                             if ((*ev_mask & 1) != 0 || *ev_mask == 0)
                                 && crate::devices::input::has_pending_events()
                             { 1 } else { 0 }
+                        }
+                        WatchedKind::UsbSerial => {
+                            let mut rev = 0u32;
+                            if ((*ev_mask & 1) != 0 || *ev_mask == 0)
+                                && crate::devices::usb_serial::has_rx_data()
+                            {
+                                rev |= 1;
+                            }
+                            if (*ev_mask & 4) != 0 && crate::devices::usb_serial::has_tx_space() {
+                                rev |= 4;
+                            }
+                            rev
                         }
                         WatchedKind::Binder(_path) => {
                             #[cfg(android_compat)]

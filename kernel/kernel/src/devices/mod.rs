@@ -45,6 +45,7 @@ mod null;
 #[cfg(spi_core)]
 pub mod spi_core;
 pub mod tty;
+pub mod usb_serial;
 #[cfg(virtio)]
 pub mod virtio;
 mod zero;
