@@ -133,9 +133,7 @@ pub fn init() -> Result<(), Error> {
             if let Ok(dm) = root_inode.create("data_mirror", InodeFileType::Directory, InodeMode::from(0o755)) {
                 for sub in ["data_ce", "data_de", "misc_ce", "misc_de"] {
                     if let Ok(d) = dm.create(sub, InodeFileType::Directory, InodeMode::from(0o755)) {
-                        if let Ok(n) = d.create("null", InodeFileType::Directory, InodeMode::from(0o755)) {
-                            let _ = n.create("0", InodeFileType::Directory, InodeMode::from(0o771));
-                        }
+                        let _ = d.create("null", InodeFileType::Directory, InodeMode::from(0o755));
                     }
                 }
                 if let Ok(cp) = dm.create("cur_profiles", InodeFileType::Directory, InodeMode::from(0o755)) {
