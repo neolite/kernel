@@ -1298,11 +1298,15 @@ pub mod sys_epoll_pwait {
                 return ready;
             }
             let cur_io = EPOLL_IO_GEN.load(Ordering::Acquire);
-            if has_input || cur_io != last_io_gen {
+            let tps = blueos_kconfig::CONFIG_TICKS_PER_SECOND as usize;
+            if cur_io != last_io_gen {
                 last_io_gen = cur_io;
                 sleep_ticks = 1;
+            } else if has_input {
+                sleep_ticks = (tps / 100).max(1);
             } else {
-                sleep_ticks = (sleep_ticks * 2).min(10);
+                let max_sleep = (tps / 10).max(10);
+                sleep_ticks = (sleep_ticks * 2).min(max_sleep);
             }
             let t_before = time::Tick::now().as_micros() as u64;
             scheduler::suspend_me_for::<()>(time::Tick(sleep_ticks), None);
