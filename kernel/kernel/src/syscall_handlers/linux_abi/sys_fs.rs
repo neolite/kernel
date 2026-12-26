@@ -1644,80 +1644,109 @@ pub mod sys_getdents64 {
             return LINUX_EINVAL as usize;
         }
         let mut kbuf = alloc::vec![0u8; count.min(4096)];
-        let n = vfs_syscalls::getdents(fd, kbuf.as_mut_ptr(), kbuf.len());
-        if n <= 0 {
-            if n == 0 {
-                return 0;
-            }
-            return LINUX_EBADF as usize;
-        }
-        let total = n as usize;
-        let mut src_off = 0usize;
-        let mut dst_off = 0usize;
         let name_off = crate::vfs::dirent::Dirent::NAME_OFFSET;
-        let is_selinux_cls = lookup_fd_path(fd)
+        let fd_path = lookup_fd_path(fd);
+        let is_selinux_cls = fd_path
+            .as_deref()
             .is_some_and(|p| p.starts_with("/tmp/.selinux_cls_"));
-        while src_off + name_off <= total {
-            let d_ino = unsafe {
-                core::ptr::read_unaligned(kbuf.as_ptr().add(src_off) as *const libc::ino_t)
-            } as u64;
-            let d_off = unsafe {
-                core::ptr::read_unaligned(
-                    kbuf.as_ptr()
-                        .add(src_off + core::mem::offset_of!(libc::dirent, d_off))
-                        as *const libc::off_t,
-                )
-            } as i64;
-            let bk_reclen = unsafe {
-                core::ptr::read_unaligned(
-                    kbuf.as_ptr()
-                        .add(src_off + core::mem::offset_of!(libc::dirent, d_reclen))
-                        as *const u16,
-                )
-            } as usize;
-            let d_type = unsafe {
-                *kbuf
-                    .as_ptr()
-                    .add(src_off + core::mem::offset_of!(libc::dirent, d_type))
-            };
-            if bk_reclen == 0 || src_off + bk_reclen > total {
-                break;
+        #[cfg(android_compat)]
+        let is_product_apps = fd_path.as_deref().is_some_and(|p| {
+            let trimmed = p.trim_end_matches('/');
+            trimmed.ends_with("/product/priv-app") || trimmed.ends_with("/product/app")
+        });
+        loop {
+            let n = vfs_syscalls::getdents(fd, kbuf.as_mut_ptr(), kbuf.len());
+            if n <= 0 {
+                if n == 0 {
+                    return 0;
+                }
+                return LINUX_EBADF as usize;
             }
-            let name_slice = &kbuf[src_off + name_off..src_off + bk_reclen];
-            let name_len = name_slice
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(name_slice.len());
-            let linux_reclen = (19 + name_len + 1 + 7) & !7;
-            if dst_off + linux_reclen > count {
-                break;
-            }
-            let name_bytes = &name_slice[..name_len];
-            if is_selinux_cls && (name_bytes == b"." || name_bytes == b"..") {
+            let total = n as usize;
+            let mut src_off = 0usize;
+            let mut dst_off = 0usize;
+            while src_off + name_off <= total {
+                let d_ino = unsafe {
+                    core::ptr::read_unaligned(kbuf.as_ptr().add(src_off) as *const libc::ino_t)
+                } as u64;
+                let d_off = unsafe {
+                    core::ptr::read_unaligned(
+                        kbuf.as_ptr()
+                            .add(src_off + core::mem::offset_of!(libc::dirent, d_off))
+                            as *const libc::off_t,
+                    )
+                } as i64;
+                let bk_reclen = unsafe {
+                    core::ptr::read_unaligned(
+                        kbuf.as_ptr()
+                            .add(src_off + core::mem::offset_of!(libc::dirent, d_reclen))
+                            as *const u16,
+                    )
+                } as usize;
+                let d_type = unsafe {
+                    *kbuf
+                        .as_ptr()
+                        .add(src_off + core::mem::offset_of!(libc::dirent, d_type))
+                };
+                if bk_reclen == 0 || src_off + bk_reclen > total {
+                    break;
+                }
+                let name_slice = &kbuf[src_off + name_off..src_off + bk_reclen];
+                let name_len = name_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_slice.len());
+                let linux_reclen = (19 + name_len + 1 + 7) & !7;
+                if dst_off + linux_reclen > count {
+                    break;
+                }
+                let name_bytes = &name_slice[..name_len];
+                if is_selinux_cls && (name_bytes == b"." || name_bytes == b"..") {
+                    src_off += bk_reclen;
+                    continue;
+                }
+                #[cfg(android_compat)]
+                if is_product_apps
+                    && matches!(
+                        name_bytes,
+                        b"SetupWizardPrebuilt"
+                            | b"PrebuiltGmsCore"
+                            | b"Phonesky"
+                            | b"Velvet"
+                            | b"AndroidSystemIntelligence"
+                            | b"WebViewGoogle-Stub"
+                            | b"TrichromeLibrary-Stub"
+                            | b"GoogleRestorePrebuilt"
+                            | b"PartnerSetupPrebuilt"
+                    )
+                {
+                    src_off += bk_reclen;
+                    continue;
+                }
+                let linux_d_type = if name_bytes == b"." || name_bytes == b".." {
+                    4 // DT_DIR
+                } else if d_type != 0 {
+                    d_type
+                } else {
+                    8 // DT_REG fallback for synthetic tmpfs entries
+                };
+                unsafe {
+                    let p = dirp.add(dst_off);
+                    core::ptr::write_bytes(p, 0, linux_reclen);
+                    core::ptr::write_unaligned(p as *mut u64, d_ino);
+                    core::ptr::write_unaligned(p.add(8) as *mut i64, d_off);
+                    core::ptr::write_unaligned(p.add(16) as *mut u16, linux_reclen as u16);
+                    *p.add(18) = linux_d_type;
+                    core::ptr::copy_nonoverlapping(name_slice.as_ptr(), p.add(19), name_len);
+                    *p.add(19 + name_len) = 0;
+                }
+                dst_off += linux_reclen;
                 src_off += bk_reclen;
-                continue;
             }
-            let linux_d_type = if name_bytes == b"." || name_bytes == b".." {
-                4 // DT_DIR
-            } else if d_type != 0 {
-                d_type
-            } else {
-                8 // DT_REG fallback for synthetic tmpfs entries
-            };
-            unsafe {
-                let p = dirp.add(dst_off);
-                core::ptr::write_bytes(p, 0, linux_reclen);
-                core::ptr::write_unaligned(p as *mut u64, d_ino);
-                core::ptr::write_unaligned(p.add(8) as *mut i64, d_off);
-                core::ptr::write_unaligned(p.add(16) as *mut u16, linux_reclen as u16);
-                *p.add(18) = linux_d_type;
-                core::ptr::copy_nonoverlapping(name_slice.as_ptr(), p.add(19), name_len);
-                *p.add(19 + name_len) = 0;
+            if dst_off > 0 {
+                return dst_off;
             }
-            dst_off += linux_reclen;
-            src_off += bk_reclen;
         }
-        dst_off
     }
 }
 
