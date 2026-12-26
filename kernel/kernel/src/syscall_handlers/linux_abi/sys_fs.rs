@@ -1654,6 +1654,10 @@ pub mod sys_getdents64 {
             let trimmed = p.trim_end_matches('/');
             trimmed.ends_with("/product/priv-app") || trimmed.ends_with("/product/app")
         });
+        #[cfg(android_compat)]
+        let is_product_perms = fd_path.as_deref().is_some_and(|p| {
+            p.trim_end_matches('/').ends_with("/product/etc/permissions")
+        });
         loop {
             let n = vfs_syscalls::getdents(fd, kbuf.as_mut_ptr(), kbuf.len());
             if n <= 0 {
@@ -1706,7 +1710,7 @@ pub mod sys_getdents64 {
                     continue;
                 }
                 #[cfg(android_compat)]
-                if is_product_apps
+                if (is_product_apps
                     && matches!(
                         name_bytes,
                         b"SetupWizardPrebuilt"
@@ -1718,7 +1722,13 @@ pub mod sys_getdents64 {
                             | b"TrichromeLibrary-Stub"
                             | b"GoogleRestorePrebuilt"
                             | b"PartnerSetupPrebuilt"
-                    )
+                    ))
+                    || (is_product_perms
+                        && matches!(
+                            name_bytes,
+                            b"NikGapps-split-permissions-google.xml"
+                                | b"split-permissions-google.xml"
+                        ))
                 {
                     src_off += bk_reclen;
                     continue;
