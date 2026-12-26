@@ -808,6 +808,12 @@ pub mod sys_tgkill {
         if sig == 6 || sig == 9 || sig == 11 {
             scheduler::retire_me();
         }
+        // Real-time debugger/unwind signals (33 = LIBUNWINDSTACK_SIGNAL, 35 = BIONIC_SIGNAL_DEBUGGER):
+        // since cross-thread RT signal delivery is not implemented yet, return -ESRCH so
+        // libunwindstack skips immediately instead of blocking 10s per thread waiting for ucontext.
+        if sig == 33 || sig == 35 || sig == 36 {
+            return (-3isize) as usize; // -ESRCH
+        }
         0
     }
 }
