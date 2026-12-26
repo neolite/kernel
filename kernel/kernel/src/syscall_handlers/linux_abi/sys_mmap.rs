@@ -175,11 +175,25 @@ pub fn do_mmap(
                         num_pages,
                         if is_prop { Some(fd) } else { None },
                     ) else {
+                        log::warn!(
+                            "memfd mmap: get_or_alloc_pages_backed failed fd={} path={} len={:#x}",
+                            fd,
+                            key_path,
+                            aligned_len
+                        );
                         return LINUX_ENOMEM;
                     };
                     let map_flags = if target_flags.is_empty() { rw_flags } else { target_flags };
                     if is_fixed {
-                        if aspace.replace_shared_pages(addr, &frames, map_flags).is_err() {
+                        if let Err(e) = aspace.replace_shared_pages(addr, &frames, map_flags) {
+                            log::warn!(
+                                "memfd mmap: replace_shared_pages failed fd={} path={} addr={:#x} len={:#x} err={:?}",
+                                fd,
+                                key_path,
+                                addr,
+                                aligned_len,
+                                e
+                            );
                             return LINUX_ENOMEM;
                         }
                         return addr as isize;
@@ -192,14 +206,53 @@ pub fn do_mmap(
                     } else {
                         addr
                     };
-                    let Some(free_start) =
-                        aspace.find_free_range_from(hint, aligned_len, PAGE_SIZE)
-                    else {
+                    // Retry on EEXIST in case a sibling thread concurrently claimed free_start.
+                    let mut mapped_start = None;
+                    let mut cur_hint = hint;
+                    for _ in 0..8 {
+                        let Some(free_start) =
+                            aspace.find_free_range_from(cur_hint, aligned_len, PAGE_SIZE)
+                        else {
+                            log::warn!(
+                                "memfd mmap: find_free_range_from failed fd={} path={} hint={:#x} len={:#x}",
+                                fd,
+                                key_path,
+                                cur_hint,
+                                aligned_len
+                            );
+                            return LINUX_ENOMEM;
+                        };
+                        match aspace.map_shared_pages(free_start, &frames, map_flags) {
+                            Ok(()) => {
+                                mapped_start = Some(free_start);
+                                break;
+                            }
+                            Err(e) if e == crate::error::code::EEXIST => {
+                                cur_hint = free_start.saturating_add(aligned_len);
+                                continue;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "memfd mmap: map_shared_pages failed fd={} path={} va={:#x} len={:#x} err={:?}",
+                                    fd,
+                                    key_path,
+                                    free_start,
+                                    aligned_len,
+                                    e
+                                );
+                                return LINUX_ENOMEM;
+                            }
+                        }
+                    }
+                    let Some(free_start) = mapped_start else {
+                        log::warn!(
+                            "memfd mmap: exhausted EEXIST retries fd={} path={} len={:#x}",
+                            fd,
+                            key_path,
+                            aligned_len
+                        );
                         return LINUX_ENOMEM;
                     };
-                    if aspace.map_shared_pages(free_start, &frames, map_flags).is_err() {
-                        return LINUX_ENOMEM;
-                    }
                     if aligned_len >= 32 * 1024 * 1024 {
                         log::info!("memfd mmap len={:#x} hint={:#x} mapped={:#x}", aligned_len, addr, free_start);
                     }
