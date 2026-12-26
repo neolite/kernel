@@ -390,7 +390,7 @@ impl BinderDevice {
         offsets: &[u8],
         mut sg_buffers: Vec<SgBuffer>,
         pending_fds: Vec<PendingFd>,
-    ) -> (u64, u64) {
+    ) -> Option<(u64, u64)> {
         let data_aligned = (data.len() + 7) & !7;
         let off_aligned = (offsets.len() + 7) & !7;
         let mut sg_total = 0usize;
@@ -402,11 +402,29 @@ impl BinderDevice {
         let data_addr = {
             let mut regions = self.mmap_regions.irqsave_lock();
             let Some(reg) = regions.get_mut(&pid) else {
-                return (0, 0);
+                log::warn!(
+                    "[binder] RX alloc failed (no mmap) domain={} dst_pid={} sender={} need={}",
+                    self.name,
+                    pid,
+                    sender_pid,
+                    alloc_len
+                );
+                return None;
             };
             match reg.alloc_extent(alloc_len) {
                 Some(addr) => addr,
-                None => return (0, 0),
+                None => {
+                    log::warn!(
+                        "[binder] RX alloc failed (full) domain={} dst_pid={} sender={} need={} live={} size={}",
+                        self.name,
+                        pid,
+                        sender_pid,
+                        alloc_len,
+                        reg.live.len(),
+                        reg.size
+                    );
+                    return None;
+                }
             }
         };
         let offsets_addr = if offsets.is_empty() {
@@ -576,7 +594,7 @@ impl BinderDevice {
                 }
             }
         }
-        (data_addr as u64, offsets_addr as u64)
+        Some((data_addr as u64, offsets_addr as u64))
     }
 }
 
@@ -1230,66 +1248,99 @@ impl Device for BinderDevice {
                                         sw.remove(&tid);
                                     }
                                 }
-                            } else {
-                                if let Some(ctid) = msg.caller_tid {
-                                    self.reply_stacks
-                                        .irqsave_lock()
-                                        .entry(tid)
-                                        .or_default()
-                                        .push((msg.sender_pid as u32, ctid, msg.caller_chain));
-                                }
                             }
                             let payload_len = msg.payload.len() as u64;
                             let offsets_len = msg.offsets.len() as u64;
-                            let (data_buf, off_buf) = self.alloc_and_write_rx(
+                            if let Some((data_buf, off_buf)) = self.alloc_and_write_rx(
                                 pid,
                                 msg.sender_pid as u32,
                                 msg.payload,
                                 &msg.offsets,
                                 msg.sg_buffers,
                                 msg.pending_fds,
-                            );
-                            if !msg.is_reply && (msg.flags & 0x01) != 0 {
-                                self.async_buf_node
+                            ) {
+                                if !msg.is_reply {
+                                    if let Some(ctid) = msg.caller_tid {
+                                        self.reply_stacks
+                                            .irqsave_lock()
+                                            .entry(tid)
+                                            .or_default()
+                                            .push((msg.sender_pid as u32, ctid, msg.caller_chain));
+                                    }
+                                }
+                                if !msg.is_reply && (msg.flags & 0x01) != 0 {
+                                    self.async_buf_node
+                                        .irqsave_lock()
+                                        .insert((pid, data_buf), (pid, msg.target_ptr));
+                                }
+                                let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
+                                #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
+                                let sender_euid =
+                                    crate::syscall_handlers::linux_abi::sys_basic::euid_of_pid(
+                                        msg.sender_pid as u32,
+                                    );
+                                #[cfg(not(all(enable_syscall, syscall_mode = "linux_abi")))]
+                                let sender_euid = 0u32;
+                                let linux_sender_pid = if msg.sender_pid > 1 {
+                                    msg.sender_pid - 1
+                                } else {
+                                    msg.sender_pid
+                                };
+                                let tr = BinderTransactionData {
+                                    target_handle: msg.target_ptr,
+                                    cookie: msg.target_cookie,
+                                    code: msg.code,
+                                    flags: msg.flags,
+                                    sender_pid: linux_sender_pid,
+                                    sender_euid,
+                                    data_size: payload_len,
+                                    offsets_size: offsets_len,
+                                    data_buffer: data_buf,
+                                    offsets_buffer: off_buf,
+                                };
+                                unsafe {
+                                    core::ptr::write_unaligned(
+                                        (bwr.read_buffer as usize + rcons) as *mut u32,
+                                        br_cmd,
+                                    );
+                                    core::ptr::write_unaligned(
+                                        (bwr.read_buffer as usize + rcons + 4)
+                                            as *mut BinderTransactionData,
+                                        tr,
+                                    );
+                                }
+                                rcons += 4 + sz;
+                            } else if msg.is_reply {
+                                unsafe {
+                                    core::ptr::write_unaligned(
+                                        (bwr.read_buffer as usize + rcons) as *mut u32,
+                                        BR_FAILED_REPLY,
+                                    );
+                                }
+                                rcons += 4;
+                            } else if let Some(ctid) = msg.caller_tid {
+                                self.reply_queues
                                     .irqsave_lock()
-                                    .insert((pid, data_buf), (pid, msg.target_ptr));
+                                    .entry(ctid)
+                                    .or_default()
+                                    .push_back(QueuedBinderMsg {
+                                        is_reply: true,
+                                        is_failed_reply: true,
+                                        target_ptr: 0,
+                                        target_cookie: 0,
+                                        code: 0,
+                                        flags: 0,
+                                        sender_pid: 0,
+                                        caller_tid: None,
+                                        caller_chain: Vec::new(),
+                                        payload: Vec::new(),
+                                        offsets: Vec::new(),
+                                        sg_buffers: Vec::new(),
+                                        pending_fds: Vec::new(),
+                                    });
+                                #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
+                                crate::syscall_handlers::linux_abi::sys_android::notify_epoll_io();
                             }
-                            let br_cmd = if msg.is_reply { BR_REPLY } else { BR_TRANSACTION };
-                            #[cfg(all(enable_syscall, syscall_mode = "linux_abi"))]
-                            let sender_euid = crate::syscall_handlers::linux_abi::sys_basic::euid_of_pid(
-                                msg.sender_pid as u32,
-                            );
-                            #[cfg(not(all(enable_syscall, syscall_mode = "linux_abi")))]
-                            let sender_euid = 0u32;
-                            let linux_sender_pid = if msg.sender_pid > 1 {
-                                msg.sender_pid - 1
-                            } else {
-                                msg.sender_pid
-                            };
-                            let tr = BinderTransactionData {
-                                target_handle: msg.target_ptr,
-                                cookie: msg.target_cookie,
-                                code: msg.code,
-                                flags: msg.flags,
-                                sender_pid: linux_sender_pid,
-                                sender_euid,
-                                data_size: payload_len,
-                                offsets_size: offsets_len,
-                                data_buffer: data_buf,
-                                offsets_buffer: off_buf,
-                            };
-                            unsafe {
-                                core::ptr::write_unaligned(
-                                    (bwr.read_buffer as usize + rcons) as *mut u32,
-                                    br_cmd,
-                                );
-                                core::ptr::write_unaligned(
-                                    (bwr.read_buffer as usize + rcons + 4)
-                                        as *mut BinderTransactionData,
-                                    tr,
-                                );
-                            }
-                            rcons += 4 + sz;
                         }
                         }
                     }
