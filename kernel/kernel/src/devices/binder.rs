@@ -682,7 +682,7 @@ impl Device for BinderDevice {
                                     };
                                     off += sz + extra;
                                     let mut payload = Vec::new();
-                                    let dlen = (tr.data_size as usize).min(65536);
+                                    let dlen = (tr.data_size as usize).min(1024 * 1024);
                                     if dlen > 0 && tr.data_buffer != 0 {
                                         payload.resize(dlen, 0);
                                         unsafe {
@@ -694,7 +694,7 @@ impl Device for BinderDevice {
                                         }
                                     }
                                     let mut offsets = Vec::new();
-                                    let olen = (tr.offsets_size as usize).min(4096);
+                                    let olen = (tr.offsets_size as usize).min(65536);
                                     if olen > 0 && tr.offsets_buffer != 0 {
                                         offsets.resize(olen, 0);
                                         unsafe {
@@ -724,7 +724,7 @@ impl Device for BinderDevice {
                                                 )
                                             };
                                             if bo.hdr_type == BINDER_TYPE_PTR {
-                                                let blen = (bo.length as usize).min(65536);
+                                                let blen = (bo.length as usize).min(1024 * 1024);
                                                 let mut bytes = Vec::new();
                                                 if blen > 0 && bo.buffer != 0 {
                                                     bytes.resize(blen, 0);
