@@ -308,7 +308,7 @@ macro_rules! syscall_table {
                         log::debug!("linux_abi: dup(fd={}) -> err={}", ctx.args[0] as i32, ret as isize);
                     } else if (ret as isize) < 0 && val != 293 && val != 227 && val != 203 {
                         let err = ret as isize;
-                        if matches!(err, -2 | -11 | -61 | -110 | -116) {
+                        if matches!(err, -2 | -9 | -11 | -61 | -110 | -116) {
                             log::debug!("linux_abi: {}({}) -> err={}", stringify!($nr), val, err);
                         } else {
                             log::info!(

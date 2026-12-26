@@ -1218,8 +1218,12 @@ impl Device for BinderDevice {
                     // Wait cleanly with 10ms coarse sleep (avoids yield_me() AArch64 SMP bug
                     // and keeps timer iheap churn 5x lower than 2ms polling).
                     if can_deliver_msg && next_msg.is_none() && (in_sync_wait || rcons == 0) {
-                        for _ in 0..15 {
-                            crate::scheduler::suspend_me_for::<()>(crate::time::Tick(10), None);
+                        for iter in 0..20 {
+                            let wait_ticks = if iter < 8 { 1 } else { 5 };
+                            crate::scheduler::suspend_me_for::<()>(
+                                crate::time::Tick(wait_ticks),
+                                None,
+                            );
                             next_msg = pop_next();
                             if next_msg.is_some() {
                                 break;
