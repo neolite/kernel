@@ -1718,8 +1718,6 @@ pub mod sys_getdents64 {
                             | b"Phonesky"
                             | b"Velvet"
                             | b"AndroidSystemIntelligence"
-                            | b"WebViewGoogle-Stub"
-                            | b"TrichromeLibrary-Stub"
                             | b"GoogleRestorePrebuilt"
                             | b"PartnerSetupPrebuilt"
                     ))
